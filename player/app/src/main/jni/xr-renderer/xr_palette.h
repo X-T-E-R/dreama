@@ -22,26 +22,29 @@
 #define PALETTE_W_M                         0.20f
 #define PALETTE_H_M                         0.15f
 
-// Default thumb-web (虎口) hand-mount geometry in OpenXR 1.0 AIM space (derived in xr_palette.c;
-// falls back to grip space only if aim pose is unavailable):
-// - Aim frame is unambiguous across runtimes: -Z pointing forward, +Y up, +X right.
-// - Panel lies nearly parallel to the controller's top face (thumbstick/buttons), extending
-//   forward away from the wrist like a small tablet resting above the thumb-index web.
-// - Panel bottom edge centre sits at aim-frame (0, +3.0 cm, +2.0 cm), extending forward.
-// - Panel normal tilts 20 deg from aim +Y toward +Z: n = (0, cos20, sin20).
-// - Panel up (text up) points forward-up: u = (0, sin20, -cos20); right = aim +X (no roll).
+// Default side-held hand-mount geometry in controller GRIP space (matching
+// xr_hand.c and xr_controller.c; falls back to aim space only if grip is unavailable):
+// - Panel sits beside/in front of the left hand (mirrored across X for the right hand)
+//   like a small tablet held by its lower inner edge, tilted 42 deg toward the user so it
+//   faces the eyes comfortably at chest height while keeping near-ray & poke ergonomic.
+// - Nearest edge is at +4.8 cm (bottom edge centre at x = +14.8 cm for 20 cm width),
+//   clearing controller.room (>= 22.3 mm) and all non-hold hand poses (>= 15.8 mm) by at
+//   least PALETTE_HAND_CLEARANCE_M (1.5 cm).
+// - Panel normal tilts 42 deg from grip +Y toward +Z: n = (0, cos42, sin42).
+// - Panel up (text up) points forward-up: u = (0, sin42, -cos42); right = grip +X (no roll).
 // - Panel centre = bottom + (H/2) * u.
 // - Rigidly attached at predictedDisplayTime with zero multi-frame lag (no eye-correction
 //   pivot and no orientation LPF).
-#define PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT   0.0f
-#define PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT   3.0f
-#define PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT   2.0f
-#define PALETTE_MOUNT_TILT_DEG_DEFAULT      20.0f
+#define PALETTE_HAND_CLEARANCE_M            0.015f
+#define PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT   14.8f
+#define PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT   1.0f
+#define PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT   0.1f
+#define PALETTE_MOUNT_TILT_DEG_DEFAULT      42.0f
 #define PALETTE_MOUNT_SCALE_DEFAULT         1.0f
 
-// Clamping bounds for live mount tuning (debug.dreama.palette.mount)
-#define PALETTE_MOUNT_X_CM_MIN             -10.0f
-#define PALETTE_MOUNT_X_CM_MAX              10.0f
+// Clamping bounds for live mount tuning (debug.dreama.palette.gripmount)
+#define PALETTE_MOUNT_X_CM_MIN             -25.0f
+#define PALETTE_MOUNT_X_CM_MAX              25.0f
 #define PALETTE_MOUNT_Y_CM_MIN             -5.0f
 #define PALETTE_MOUNT_Y_CM_MAX              30.0f
 #define PALETTE_MOUNT_Z_CM_MIN             -30.0f
@@ -209,13 +212,14 @@ typedef struct {
     int modeLogged[2];
 } PaletteTrackingLatch;
 
-// Controller hand-mount tuning parameters in AIM space (default in release, live-tunable in debug).
+// Controller hand-mount tuning parameters in controller GRIP space (default in
+// release, live-tunable in debug via debug.dreama.palette.gripmount).
 typedef struct {
-    float bottomYCm; // aim +Y of bottom edge centre, cm [-5..30], default 3.0
-    float bottomZCm; // aim +Z of bottom edge centre, cm [-30..15] (negative = forward), default +2.0
-    float tiltDeg;   // normal tilt from aim +Y toward +Z, deg [-30..120] (0=flat, 90=upright), default 20
+    float bottomYCm; // grip +Y of bottom edge centre, cm [-5..30], default 1.0
+    float bottomZCm; // grip +Z of bottom edge centre, cm [-30..15] (negative = forward), default +0.1
+    float tiltDeg;   // normal tilt from grip +Y toward +Z, deg [-30..120] (0=flat, 90=upright), default 42
     float sizeScale; // uniform panel size multiplier [0.5..1.5], default 1.0
-    float xCm;       // lateral offset of bottom edge centre, cm [-10..10] (mirrored on right hand), default 0
+    float xCm;       // lateral offset of bottom edge centre, cm [-25..25] (mirrored on right hand), default 14.8
 } PaletteMountParams;
 
 // Diagnostic relative transform aim -> grip (logged as "depth3d: grip-in-aim")
@@ -468,6 +472,16 @@ int paletteShouldSuppressHand(const PaletteState* st, int hand, int handTracking
 // Returns 1 when palette visibility requires both controller models & ray awake (§6.3).
 int paletteShouldShowControllers(const PaletteState* st, const PaletteRenderPose* rp);
 
+// Returns 1 when `hand` should blend into the palette-edge pinch-hold pose in hand mode:
+// the palette is open, hand-mounted (not pinned), visible, fading in/held, and mounted on `hand`.
+int paletteShouldHoldHandPose(const PaletteState* st, const PaletteRenderPose* rp, int hand);
+
+// Samples the palette (and, when includeDock != 0, the transport dock strip directly
+// above its top edge) on a gridSteps x gridSteps grid against [aabbLo, aabbHi] in the
+// same coordinate frame, returning the minimum Euclidean distance in metres (0.0f on intersection).
+float paletteCardDistanceToAabb(XrPosef palettePose, float widthM, float heightM, int includeDock,
+                                Vec3 aabbLo, Vec3 aabbHi, int gridSteps);
+
 // Hand-mount tuning parameter helpers (pure C, allocation-free, host-tested)
 PaletteMountParams paletteDefaultMountParams(void);
 PaletteMountParams paletteClampMountParams(PaletteMountParams params);
@@ -478,6 +492,13 @@ void paletteSetMountParams(PaletteState* st, PaletteMountParams params);
 float paletteWidthM(const PaletteState* st);
 float paletteHeightM(const PaletteState* st);
 void paletteComputeGripInAim(XrPosef aimPose, XrPosef gripPose, PaletteGripInAim* out);
+// Reconstructs a controller GRIP pose when grip drops out and only AIM is valid:
+// composes aimPose * cachedGripInAim for exact zero-jump continuity when a runtime
+// grip-in-aim offset has been seen for this hand, or applies a built-in default
+// aim->grip offset (landing near the ~20-deg aim viewing angle) when grip has never
+// been valid yet.
+XrPosef paletteResolveGripFallbackFromAim(XrPosef aimPose, const XrPosef* cachedGripInAim,
+                                          int hasCachedGripInAim);
 
 // Pure spatial pose calculators
 // Single parameterized hand/palm mount pose function (NULL params = built-in defaults)

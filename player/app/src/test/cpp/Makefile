@@ -25,7 +25,7 @@ ifneq ($(SWR_FLAGS),)
 TESTS += $(OUT)/test_swr_matrix
 endif
 
-.PHONY: test clean hand-preview
+.PHONY: test clean hand-preview palette-hold-preview
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
@@ -138,12 +138,15 @@ $(OUT)/test_screen_ctrl: test_screen_ctrl.c check.h $(SRC)/xr_screen_ctrl.c $(SR
 
 # Controller-mounted & pinnable VR Quick Palette spatial math, pose filter,
 # edge deadzone, hover hysteresis, grip/hand drag, and fade/dimming (§6.3-§6.5)
-$(OUT)/test_palette: test_palette.c check.h $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
+$(OUT)/test_palette: test_palette.c check.h hand_bounds.c hand_bounds.h \
+                     $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
+                     $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h \
                      $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
-                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_immersive_math.h
+                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_immersive_math.h \
+                     ../../main/assets/models/controller.room
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c $(SRC)/xr_palette.c $(SRC)/xr_screen_ctrl.c \
-		$(SRC)/xr_math.c -lm
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c hand_bounds.c $(SRC)/xr_palette.c $(SRC)/xr_hand.c \
+		$(SRC)/xr_roommesh.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # Shared G4/G3 curved overlay surface geometry, layered-float depth math,
 # 64-bin depth histogram 98th percentile, and §6.5 layer budget accounting
@@ -167,11 +170,13 @@ $(OUT)/test_swr_matrix: test_swr_matrix.c check.h $(FFMPEG_AUDIO)/channel_matrix
 # smoothing, the skeleton and its skinning, the mesh, where the hand sits on
 # the grip and how it fits round the bundled controller model, and the hand
 # shader's depth cut
-$(OUT)/test_hand: test_hand.c check.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
+$(OUT)/test_hand: test_hand.c check.h hand_bounds.c hand_bounds.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
+                  $(SRC)/xr_palette.c $(SRC)/xr_palette.h $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
                   $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h \
                   ../../main/assets/models/controller.room
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c $(SRC)/xr_hand.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c hand_bounds.c $(SRC)/xr_hand.c $(SRC)/xr_palette.c \
+		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
 		$(SRC)/xr_shaders.c -lm
 
 # The ray and its dot drawn in the controller models' layer: how far the ray
@@ -189,15 +194,21 @@ $(OUT)/test_pointer: test_pointer.c check.h $(SRC)/xr_pointer_geom.c $(SRC)/xr_p
 # Pictures of the hands in each pose, drawn in software the way the headset
 # draws them, with the bundled controller in hand for the fit. Not a test.
 HAND_PREVIEW_DIR := ../../../build/hand-preview
+PALETTE_HOLD_PREVIEW_DIR := ../../../build/palette-hold-preview
 $(OUT)/hand_preview: hand_preview.c $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
-                     $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h
+                     $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
+                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_shared.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -O2 $(INCLUDES) -o $@ hand_preview.c $(SRC)/xr_hand.c $(SRC)/xr_math.c \
-		$(SRC)/xr_roommesh.c -lm
+		$(SRC)/xr_roommesh.c $(SRC)/xr_palette.c $(SRC)/xr_screen_ctrl.c -lm
 
 hand-preview: $(OUT)/hand_preview
 	@mkdir -p $(HAND_PREVIEW_DIR)
 	./$(OUT)/hand_preview $(HAND_PREVIEW_DIR) ../../main/assets/models/controller.room
+
+palette-hold-preview: $(OUT)/hand_preview
+	@mkdir -p $(PALETTE_HOLD_PREVIEW_DIR)
+	./$(OUT)/hand_preview --palette-hold $(PALETTE_HOLD_PREVIEW_DIR) ../../main/assets/models/controller.room
 
 clean:
 	rm -rf $(OUT)

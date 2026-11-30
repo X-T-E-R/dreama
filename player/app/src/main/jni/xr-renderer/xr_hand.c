@@ -50,6 +50,17 @@ static const float INDEX_POINT[3] = { 0.06f, 0.10f, 0.06f };
 static const float INDEX_ON_TRIGGER[3] = { 0.11f, 1.22f, 0.76f };
 static const float INDEX_FIST[3] = { 0.62f, 1.32f, 0.92f };
 static const float INDEX_PINCH[3] = { 1.37f, 0.39f, 0.59f };
+// Palette edge pinch-hold constants (retune together with THUMB_HOLD /
+// THUMB_HOLD_ARC when swapping the hand mesh, e.g. for the Blender mesh;
+// clearance & penetration tests in test_hand.c / test_palette.c are
+// data-driven): index and middle curl behind the lower inner corner of the
+// side-held card (x=+14.8 cm, y=+1.0 cm, z=+0.1 cm, tilt=42 deg) while ring
+// and little stay relaxed. Index pad sits ~1.1 mm behind the card; middle
+// curls cleanly behind it with zero penetration across all blends.
+static const float INDEX_HOLD[3] = { 1.42f, 0.57f, 0.10f };
+static const float INDEX_HOLD_SPREAD = 0.00f;
+static const float MIDDLE_HOLD[3] = { 1.35f, 0.52f, 0.38f };
+static const float MIDDLE_HOLD_SPREAD = -0.16f;
 // The middle, ring and little fingers relaxed with the grip let go, loose in
 // front of the handle and curled a little more toward the little finger, as
 // an open hand at rest is; and closed round the handle with the grip
@@ -115,6 +126,13 @@ static const ThumbKey THUMB_ON[HAND_SPOTS] = {
     { -0.57f, 0.07f, -0.20f, 0.68f, 0.57f },
 };
 static const ThumbKey THUMB_PINCH = { 0.38f, 0.41f, -0.62f, 0.66f, -0.12f };
+// Palette edge pinch-hold thumb constants (retune together with INDEX_HOLD /
+// MIDDLE_HOLD when swapping hand mesh): thumb pad resting on the front face of
+// the hand-mounted palette near its lower inner corner (~1.2 mm off the card
+// plane), and the upward bow arc lifting it clear of the card edge while moving
+// to or from the stick, buttons or relaxed pose.
+static const ThumbKey THUMB_HOLD = { 0.53f, 0.61f, -0.85f, 0.30f, 0.15f };
+static const ThumbKey THUMB_HOLD_ARC = { -0.25f, 0.25f, 0.15f, -0.15f, -0.10f };
 // A straight mix of two of those can cut through the controller on the way:
 // from loose to a thumb up through the ring, from a thumb up down onto the
 // face through the ring again, and from anywhere into a pinch down through
@@ -359,16 +377,24 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
     }
     float grip = clamp01(in->grip);
 
+    int hold = in->paletteHold != 0;
     // The index lies on the trigger, off it, or where neither is known
-    // somewhere between; a pull says it is on, whatever the sensor says
-    float indexBase = HAND_INDEX_UNKNOWN;
-    if (in->triggerTouch == 1 || trigger > 0.0f) {
-        indexBase = HAND_INDEX_ON_TRIGGER;
+    // somewhere between; a pull says it is on, whatever the sensor says.
+    // While holding the palette, resting on the trigger does not pull the
+    // index off the back of the card, while pulling the trigger still curls it.
+    if (hold) {
+        out->index = trigger;
     }
-    else if (in->triggerTouch == 0) {
-        indexBase = HAND_INDEX_LIFTED;
+    else {
+        float indexBase = HAND_INDEX_UNKNOWN;
+        if (in->triggerTouch == 1 || trigger > 0.0f) {
+            indexBase = HAND_INDEX_ON_TRIGGER;
+        }
+        else if (in->triggerTouch == 0) {
+            indexBase = HAND_INDEX_LIFTED;
+        }
+        out->index = indexBase + (1.0f - indexBase) * trigger;
     }
-    out->index = indexBase + (1.0f - indexBase) * trigger;
     // The other three are the grip's, relaxed with it let go and closed round
     // the handle with it pressed. The middle leads and the little finger
     // follows, so a grip part pressed shows them closing one after another.
@@ -380,7 +406,8 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
     // controller feels it on, shared between two it lies across; on a thumb
     // rest it is drawn on the lower button, which the rest is beside. Where
     // nothing can feel it, it hovers most of the way down over the stick, as
-    // a thumb mostly is.
+    // a thumb mostly is. While holding the palette, an idle thumb rests on the
+    // card's front face rather than hovering over the stick or thumb rest.
     int pressed = 0, touched = 0, felt = 1;
     for (int s = 0; s < HAND_SPOTS; s++) {
         pressed += in->thumbPress[s] != 0;
@@ -398,7 +425,7 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
             out->thumbOn[s] = 0.0f;
         }
     }
-    if (pressed == 0 && touched == 0) {
+    if (!hold && pressed == 0 && touched == 0) {
         if (in->thumbrestTouch == 1) {
             out->thumbOn[HAND_SPOT_LOWER] = 1.0f;
         }
@@ -411,10 +438,12 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
     // thumb known to be off the stick and the buttons: lifted, or on a thumb
     // rest. A thumb on the stick stays there while the index pulls, and
     // where the controller cannot feel the thumb it is never taken as free.
-    // With the grip closed as well it is a fist instead.
+    // With the grip closed as well it is a fist instead. Holding the palette
+    // never air-pinches.
     int thumbFree = pressed == 0 && touched == 0 && felt;
-    out->pinch = thumbFree ? trigger * (1.0f - grip) : 0.0f;
+    out->pinch = (!hold && thumbFree) ? trigger * (1.0f - grip) : 0.0f;
     out->squeeze = smoothstepf(0.90f, 1.0f, grip);
+    out->hold = hold ? 1.0f : 0.0f;
 }
 
 // Within this of its target a weight is there: it lands on it exactly
@@ -450,6 +479,7 @@ void handPoseFilterStep(HandPoseFilter* filter, const HandPose* target, float dt
     }
     p->pinch = follow(p->pinch, target->pinch, dt, HAND_TAU_PINCH_S);
     p->squeeze = follow(p->squeeze, target->squeeze, dt, HAND_TAU_SQUEEZE_S);
+    p->hold = follow(p->hold, target->hold, dt, HAND_TAU_HOLD_S);
 }
 
 // From a to b as t goes from 0 to 1, bowed out by arc: all of it at t = 0.5,
@@ -560,6 +590,36 @@ void handPoseAngles(const HandPose* pose, HandAngles* out) {
         addKey(&arc, THUMB_PINCH_ARC_ON[s], on[s]);
     }
     thumb = mixThumb(thumb, THUMB_PINCH, arc, pinch);
+
+    // Blend into the palette edge pinch-hold pose while the hand-mounted
+    // palette is up: thumb onto the front lower-inner corner whenever it is
+    // not working the stick or face buttons (bowed clear of the edge on the
+    // way), index and middle curled behind the card while not pulled/gripped,
+    // ring and little left relaxed.
+    float hold = clamp01(pose->hold);
+    if (hold > 0.0f) {
+        float ci = clamp01(pose->index);
+        float holdIndex = hold * (1.0f - ci);
+        for (int j = 0; j < 3; j++) {
+            int b = HAND_BONE(HAND_INDEX, j);
+            out->flex[b] = mixf(out->flex[b], INDEX_HOLD[j], holdIndex);
+        }
+        out->spread[HAND_BONE(HAND_INDEX, 0)] =
+                mixf(out->spread[HAND_BONE(HAND_INDEX, 0)], INDEX_HOLD_SPREAD, holdIndex);
+
+        float cm = clamp01(pose->middle);
+        float holdMiddle = hold * (1.0f - cm);
+        for (int j = 0; j < 3; j++) {
+            int b = HAND_BONE(HAND_MIDDLE, j);
+            out->flex[b] = mixf(out->flex[b], MIDDLE_HOLD[j], holdMiddle);
+        }
+        out->spread[HAND_BONE(HAND_MIDDLE, 0)] =
+                mixf(out->spread[HAND_BONE(HAND_MIDDLE, 0)], MIDDLE_HOLD_SPREAD, holdMiddle);
+
+        float holdThumb = hold * (1.0f - down);
+        thumb = mixThumb(thumb, THUMB_HOLD, THUMB_HOLD_ARC, holdThumb);
+    }
+
     out->flex[HAND_BONE(HAND_THUMB, 0)] = thumb.metaFlex;
     out->spread[HAND_BONE(HAND_THUMB, 0)] = thumb.metaSpread;
     out->twist[HAND_BONE(HAND_THUMB, 0)] = thumb.metaTwist;

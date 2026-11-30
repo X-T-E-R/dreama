@@ -4762,6 +4762,7 @@ int overlayCountLocalLayers(const OverlayLayerFlags* f) {
     if (f->transportBar) total += 1;
     if (f->popupCard) total += 1;
     if (f->palette) total += 1;
+    if (f->palette && f->paletteDock) total += 1;
     // §6.5 & §6.7: toast/readout is mutually exclusive with transportBar
     if (f->toastOrReadout && !f->transportBar) total += 1;
     if (f->pointerRay) total += 2;

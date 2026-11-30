@@ -12010,6 +12010,190 @@ static void testSurroundNearLatchSurvivesARestart(void) {
     }
 }
 
+// Mirrors xr_layers.c nativeEndFrame's exact flat local-playback layer assembly order
+// so testFlatModeDockLayerBudget exercises every real slot (room/dimmer, ground ref,
+// glow, stereo video, danmaku + shadow, subtitle, popup/stats overlay, TransportBar,
+// corner handle, cog chrome, palette, dock, models/pointer, stick badge, toast).
+typedef struct {
+    int roomOrDimmer;
+    int groundRef;          // groundGrid + groundContact (+2)
+    int glow;
+    int videoEyes;          // 1 or 2
+    int danmakuShadow;
+    int danmakuEyes;        // 0, 1, or 2
+    int subtitle;
+    int popupOverlay;       // addOverlayLayer (stats / popup card)
+    int transportBar;       // addTransportLayer (screen-attached TransportBar)
+    int cornerHandle;       // addHandleLayer (resize corner bracket)
+    int cogChrome;          // cogPanel + cogButton + cogClock + cogHover (+4)
+    int palette;            // addPaletteLayer
+    int paletteDock;        // addDockLayer (only when palette != 0)
+    int modelsCarryPointer; // 1: OVERLAY_SLOT_MODELS_POINTER; 0: OVERLAY_SLOT_MODELS + beam + dot
+    int stickBadge;         // addStickBadgeLayer
+    int toast;              // addToastLayer
+} FlatFrameDesc;
+
+static int buildFlatFrameSlots(const FlatFrameDesc* d, int* slots, int maxSlots,
+                               int* outDmStart, int* outDmCount, int* outSubIdx,
+                               int* outBarIdx, int* outPopupIdx, int* outPalIdx,
+                               int* outDockIdx, int* outToastIdx, int* outGroundGlowIdx,
+                               int* outGroundGridIdx, int* outCogHoverIdx,
+                               int* outCogBtnIdx, int* outModelsIdx) {
+    int n = 0;
+    *outDmStart = -1; *outDmCount = 0; *outSubIdx = -1;
+    *outBarIdx = -1; *outPopupIdx = -1; *outPalIdx = -1; *outDockIdx = -1;
+    *outToastIdx = -1; *outGroundGlowIdx = -1; *outGroundGridIdx = -1;
+    *outCogHoverIdx = -1; *outCogBtnIdx = -1; *outModelsIdx = -1;
+
+    if (d->roomOrDimmer && n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER;
+    if (d->groundRef) {
+        if (n < maxSlots) { *outGroundGridIdx = n; slots[n++] = OVERLAY_SLOT_GROUND_GRID; }
+        if (n < maxSlots) { *outGroundGlowIdx = n; slots[n++] = OVERLAY_SLOT_GROUND_GLOW; }
+    }
+    if (d->glow && n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER;
+    for (int e = 0; e < d->videoEyes && n < maxSlots; e++) slots[n++] = OVERLAY_SLOT_OTHER;
+    if (d->danmakuShadow && n < maxSlots) slots[n++] = OVERLAY_SLOT_DANMAKU_SHADOW;
+    if (d->danmakuEyes > 0) {
+        *outDmStart = n;
+        for (int e = 0; e < d->danmakuEyes && n < maxSlots; e++) {
+            slots[n++] = OVERLAY_SLOT_DANMAKU;
+            (*outDmCount)++;
+        }
+    }
+    if (d->subtitle && n < maxSlots) { *outSubIdx = n; slots[n++] = OVERLAY_SLOT_SUBTITLE; }
+    if (d->popupOverlay && n < maxSlots) { *outPopupIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+    if (d->transportBar && n < maxSlots) { *outBarIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+    if (d->cornerHandle && n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER;
+    if (d->cogChrome) {
+        if (n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER; // cogPanel
+        if (n < maxSlots) { *outCogBtnIdx = n; slots[n++] = OVERLAY_SLOT_COG_BUTTON; }
+        if (n < maxSlots) slots[n++] = OVERLAY_SLOT_COG_CLOCK;
+        if (n < maxSlots) { *outCogHoverIdx = n; slots[n++] = OVERLAY_SLOT_COG_HOVER; }
+    }
+    if (d->palette && n < maxSlots) {
+        *outPalIdx = n;
+        slots[n++] = OVERLAY_SLOT_OTHER;
+        if (d->paletteDock && n < maxSlots) {
+            *outDockIdx = n;
+            slots[n++] = OVERLAY_SLOT_OTHER;
+        }
+    }
+    if (d->modelsCarryPointer) {
+        if (n < maxSlots) { *outModelsIdx = n; slots[n++] = OVERLAY_SLOT_MODELS_POINTER; }
+    } else {
+        if (n < maxSlots) { *outModelsIdx = n; slots[n++] = OVERLAY_SLOT_MODELS; }
+    }
+    if (d->stickBadge && n < maxSlots) slots[n++] = OVERLAY_SLOT_STICK_BADGE;
+    if (!d->modelsCarryPointer) {
+        if (n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER; // pointer beam quad
+        if (n < maxSlots) slots[n++] = OVERLAY_SLOT_OTHER; // pointer dot quad
+    }
+    if (d->toast && n < maxSlots) { *outToastIdx = n; slots[n++] = OVERLAY_SLOT_TOAST; }
+    return n;
+}
+
+// Flat local playback with the transport dock enabled on the palette alongside the
+// screen-attached TransportBar, popup/stats overlay, danmaku, subtitles, and optional
+// ground-ref / corner handle / cog chrome: verifies the real flat-frame layer assembly
+// stays within the 16-layer hardware ceiling and NEVER drops danmaku or subtitles when
+// palette + dock + bar + danmaku + subtitles are all up.
+static void testFlatModeDockLayerBudget(void) {
+    // 1. OverlayLayerFlags accounting (steady flat worst-case with quad-fallback pointer)
+    OverlayLayerFlags steady = { 0 };
+    steady.roomOrDimmer = 1;
+    steady.glow = 1;
+    steady.videoEyes = 2;
+    steady.danmakuEyes = 2;
+    steady.subtitle = 1;
+    steady.transportBar = 1;
+    steady.popupCard = 1;
+    steady.palette = 1;
+    steady.paletteDock = 1;
+    steady.pointerRay = 1;      // +2 fallback quads
+    steady.controllerModel = 1; // +1
+    CHECK(overlayCountLocalLayers(&steady) == 14);
+    CHECK(overlayCountLocalLayers(&steady) <= OVERLAY_HARD_MAX_LAYERS);
+
+    steady.danmakuShadow = 1;
+    CHECK(overlayCountLocalLayers(&steady) == 15);
+    CHECK(overlayCountLocalLayers(&steady) <= OVERLAY_HARD_MAX_LAYERS);
+
+    // Dock never adds a layer when palette is closed
+    steady.palette = 0;
+    CHECK(overlayCountLocalLayers(&steady) == 13);
+
+    // 2. Real flat-frame assembly through xr_layers.c slot kinds & overlayApplyLayerBudget:
+    //    Case A: Steady flat playback (room + glow + 2 video + dmShadow + 2 danmaku + subtitle +
+    //            popup/overlay + TransportBar + corner handle + palette + dock + models/ptr + toast)
+    //    Case B: Post-adjust linger (Case A + groundGrid + groundContact during 600 ms fade)
+    //    Case C: Screen-adjust active (TransportBar hidden, groundGrid + groundContact + stickBadge)
+    //    Case D: Worst-case with cog chrome (Case B + cogPanel + cogButton + cogClock + cogHover)
+    //    Every case is verified for BOTH modelsCarryPointer=1 (PICO 4 normal) and =0 (quad fallback).
+    const FlatFrameDesc cases[8] = {
+        // Case A (integrated pointer = 15 layers; quad fallback = 17 layers)
+        { 1, 0, 1, 2, 1, 2, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1 },
+        { 1, 0, 1, 2, 1, 2, 1, 1, 1, 1, 0, 1, 1, 0, 0, 1 },
+        // Case B: post-adjust linger with TransportBar + popup + groundGrid + groundContact (17 / 19)
+        { 1, 1, 1, 2, 1, 2, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1 },
+        { 1, 1, 1, 2, 1, 2, 1, 1, 1, 1, 0, 1, 1, 0, 0, 1 },
+        // Case C: active screen adjust with stickBadge + groundRef + popup + palette + dock (16 / 18)
+        { 1, 1, 1, 2, 1, 2, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1 },
+        { 1, 1, 1, 2, 1, 2, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1 },
+        // Case D: cog chrome + TransportBar + popup + groundRef + palette + dock + toast (20 / 22)
+        { 1, 1, 1, 2, 1, 2, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1 },
+        { 1, 1, 1, 2, 1, 2, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1 },
+    };
+    const int expectedRaw[8] = { 15, 17, 17, 19, 16, 18, 20, 22 };
+
+    for (int ci = 0; ci < 8; ci++) {
+        int slots[24];
+        int dmStart, dmCount, subIdx, barIdx, popupIdx, palIdx, dockIdx;
+        int toastIdx, gGlowIdx, gGridIdx, cogHoverIdx, cogBtnIdx, modelsIdx;
+        int n = buildFlatFrameSlots(&cases[ci], slots, 24,
+                                    &dmStart, &dmCount, &subIdx, &barIdx, &popupIdx,
+                                    &palIdx, &dockIdx, &toastIdx, &gGlowIdx, &gGridIdx,
+                                    &cogHoverIdx, &cogBtnIdx, &modelsIdx);
+        CHECK(n == expectedRaw[ci]);
+        int keep[24];
+        int kept = overlayApplyLayerBudget(slots, n, OVERLAY_HARD_MAX_LAYERS, keep);
+        CHECK(kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK(kept == (n <= OVERLAY_HARD_MAX_LAYERS ? n : OVERLAY_HARD_MAX_LAYERS));
+
+        // Core invariant (M5): danmaku (both eyes) and subtitles are NEVER dropped!
+        CHECK(dmCount == 2);
+        CHECK(keep[dmStart] == 1 && keep[dmStart + 1] == 1);
+        CHECK(keep[subIdx] == 1);
+        // Palette, dock, TransportBar (when present), and popup card are NEVER dropped!
+        CHECK(keep[palIdx] == 1 && keep[dockIdx] == 1);
+        if (barIdx >= 0) CHECK(keep[barIdx] == 1);
+        if (popupIdx >= 0) CHECK(keep[popupIdx] == 1);
+        // Models carrying the pointer are NEVER dropped; in quad fallback, beam & dot are kept
+        if (cases[ci].modelsCarryPointer) {
+            CHECK(keep[modelsIdx] == 1);
+        } else {
+            CHECK(keep[toastIdx - 2] == 1 && keep[toastIdx - 1] == 1);
+        }
+        // When over 16 layers, toast drops first; then ground glow, ground grid, models/cog hover
+        if (n > OVERLAY_HARD_MAX_LAYERS) {
+            CHECK(keep[toastIdx] == 0);
+        }
+        if (ci == 3) {
+            // 19 -> 16: toast, ground glow, ground grid dropped; danmaku & subtitle untouched
+            CHECK(keep[gGlowIdx] == 0 && keep[gGridIdx] == 0);
+        }
+        if (ci == 6) {
+            // 20 -> 16 (modelsCarryPointer=1): toast, ground glow, ground grid, cog hover dropped
+            CHECK(keep[gGlowIdx] == 0 && keep[gGridIdx] == 0 && keep[cogHoverIdx] == 0);
+            CHECK(keep[cogBtnIdx] == 1 && keep[modelsIdx] == 1);
+        }
+        if (ci == 7) {
+            // 22 -> 16 (quad fallback): toast, ground glow, ground grid, models, cog hover, cog btn dropped
+            CHECK(keep[gGlowIdx] == 0 && keep[gGridIdx] == 0 && keep[modelsIdx] == 0
+                  && keep[cogHoverIdx] == 0 && keep[cogBtnIdx] == 0);
+        }
+    }
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -12069,5 +12253,6 @@ int main(void) {
     testGreatCircleReviewRound1Fixes();
     testSurroundBandLevelledAtHeadYaw();
     testNearScreenOverlaysSitOnTheScreenPlane();
+    testFlatModeDockLayerBudget();
     return checksDone("xr_overlay");
 }

@@ -309,6 +309,7 @@ typedef struct {
     int toastOrReadout;  // 0 or 1 (mutually exclusive with transportBar per §6.5/§6.7)
     int pointerRay;      // 0 or 1 (2 layers: beam + cursor dot)
     int controllerModel; // 0 or 1 (0 in hand tracking)
+    int paletteDock;     // 0 or 1 (transport dock strip above palette, only when palette != 0)
 } OverlayLayerFlags;
 
 // ---- Disparity, percentage float & comfort ceiling math (§6.10, §6.13) ----

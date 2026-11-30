@@ -582,9 +582,12 @@ typedef struct {
 // EXIT_KNOB_DELAY_NS after it is first focused, as the system menu's quit does.
 #define PROP_START_FAIL "debug.moonlight.xrfail"
 #define EXIT_KNOB_DELAY_NS 5000000000LL
-// Live hand-palette mount tuning in aim space: "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]"
-// Polled at <= 1 Hz in debug builds only (compiled out in release).
-#define PROP_PALETTE_MOUNT "debug.dreama.palette.mount"
+// Live hand-palette mount tuning in controller grip space:
+// "bottomY_cm,bottomZ_cm,tilt_deg,size_scale[,x_cm]"
+// Renamed from debug.dreama.palette.mount when the mount moved from aim to grip
+// space so stale aim-space property values are ignored. Polled at <= 1 Hz in
+// debug builds only (compiled out in release).
+#define PROP_PALETTE_MOUNT "debug.dreama.palette.gripmount"
 #define PALETTE_MOUNT_POLL_NS 1000000000LL
 
 // What the session asks the runtime's performance levels for
@@ -1355,8 +1358,11 @@ typedef struct XrCtx {
     int paletteMountInitDone;
     char lastPaletteMountProp[PROP_VALUE_MAX];
     // Diagnostic aim->grip relative transform logging (once per session + on mount prop change)
+    // and cached per-hand grip-in-aim pose for jump-free grip->aim fallback
     int gripInAimLogged;
     int gripInAimLogPending;
+    XrPosef lastGripInAim[2];
+    int hasLastGripInAim[2];
 
     XrSessionState sessionState;
     int sessionRunning;

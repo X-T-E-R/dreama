@@ -291,6 +291,7 @@ static int handTouch(XrCtx* ctx, XrAction action, int hand) {
 #define HAND_STICK_PRESS 0.15f
 
 static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
+    memset(in, 0, sizeof(*in));
     in->trigger = handFloat(ctx, ctx->triggerAction, hand);
     in->grip = handFloat(ctx, ctx->grabAction, hand);
     in->triggerTouch = handTouch(ctx, ctx->triggerTouchAction, hand);
@@ -319,6 +320,8 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
                      handPressed(ctx, ctx->middleClickAction, hand),
                      ctx->menuBound && handPressed(ctx, ctx->menuAction, hand),
                      in->thumbPress);
+    in->paletteHold = ctx->localMedia
+            && paletteShouldHoldHandPose(&ctx->palette, &ctx->palettePose, hand);
 }
 
 // One hand's pose this frame: the controller read, the weights smoothed,
@@ -343,8 +346,9 @@ static void poseHand(XrCtx* ctx, int hand, float dt) {
             && (aim.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
         Vec3 along = handAimDirection(aim.pose.orientation, hand == HAND_LEFT);
         // Only a pointing index, off the trigger with the hand closed, and
-        // not a loose one with the hand open
-        handSteerIndex(&angles, pose->index, along, handPointing(pose));
+        // never while holding the hand-mounted palette edge
+        handSteerIndex(&angles, pose->index, along,
+                       handPointing(pose) * (1.0f - pose->hold));
     }
     float world[HAND_BONE_COUNT][16];
     handPoseBones(&angles, world);

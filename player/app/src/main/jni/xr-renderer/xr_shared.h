@@ -463,10 +463,14 @@
 // made) instead of pointing (1 the frame it is pressed)
 #define IN_LOCAL_SUMMON (IN_ADJUST_NOMINAL_W_MM + 1)
 // 1 every frame the picture is round the viewer with the bar's controls on the palette's dock:
-// the bar is not drawn, so Java draws the dock and takes no press as one on the bar. 0 on a
-// flat screen, and round the viewer where the dock's chain could not be made (the bar is up)
+// the bar is not drawn, so Java takes no press as one on the bar. 0 on a flat screen, and round
+// the viewer where the dock's chain could not be made (the bar is up)
 #define IN_IMMERSIVE_DOCK (IN_LOCAL_SUMMON + 1)
-#define IN_SLOTS    (IN_IMMERSIVE_DOCK + 1)
+// 1 every frame local playback can show the transport dock strip above the palette (both flat
+// and immersive local playback whenever the dock swapchain is available; 0 for PC streaming or
+// when the dock swapchain failed)
+#define IN_PALETTE_DOCK (IN_IMMERSIVE_DOCK + 1)
+#define IN_SLOTS    (IN_PALETTE_DOCK + 1)
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1

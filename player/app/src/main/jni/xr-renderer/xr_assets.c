@@ -1245,12 +1245,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadPalette(JNIEnv* env, job
     }
 }
 
-// Round the viewer the bar's controls are on a strip over the palette's top
-// edge (the dock, DOCK_TEX_W x DOCK_TEX_H, rows top down like the palette's).
-// Its chain is made on the first sheet, so a session that never goes round
-// the viewer has none; if it cannot be made that is latched, and the bar is
-// drawn round the viewer as before. scrub says whether this sheet's seek
-// track is one a press takes hold of and drags.
+// In local playback (both flat and immersive), the transport dock sits over
+// the palette's top edge (DOCK_TEX_W x DOCK_TEX_H, rows top down like the
+// palette's). Its swapchain is created lazily on the first upload (streaming
+// sessions never allocate one); if creation fails that is latched, and in
+// immersive playback the screen-attached bar stays up as a fallback. scrub
+// says whether this sheet's seek track can be dragged on press.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadDock(JNIEnv* env, jobject thiz,
                                                              jlong handle, jobject sheet,
