@@ -456,7 +456,7 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | Media3 FFmpeg 扩展（JNI 和音频解码器 Java 类） | 1.11.1，[androidx/media](https://github.com/androidx/media) 8c6678b6 | Apache-2.0 | `jni/ffmpeg-audio/ffmpeg_jni.cc`、`src/main/java/androidx/media3/decoder/ffmpeg/` |
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
 | Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `Dreama Host.app/Contents/` |
-| Depth Anything V2 **Small** 权重（Dreama Host 的深度模型；Base / Large 为 CC-BY-NC，不使用） | Hugging Face `depth-anything/Depth-Anything-V2-Small-hf`（固定版本与 SHA-256 见脚本），[DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2) | Apache-2.0 | 不进版本库；用户运行 `host/mac/scripts/fetch-model.sh` 下载并转换成 Core ML，许可原文写在模型旁边 |
+| Depth Anything V2 **Small** 权重（Dreama Host 串流预览版的深度模型；Base / Large 为 CC-BY-NC，不使用） | Hugging Face `depth-anything/Depth-Anything-V2-Small-hf`（固定版本与 SHA-256 见脚本），[DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2) | Apache-2.0 | 不进版本库；用户运行 `host/mac/scripts/fetch-model.sh` 下载并转换成 Core ML，许可原文写在模型旁边 |
 | 模型转换工具：PyTorch、coremltools、Transformers、NumPy | 版本固定在 `host/mac/scripts/` 里，只在转换时装进独立的 venv | BSD-3-Clause / BSD-3-Clause / Apache-2.0 / BSD-3-Clause | 不随应用分发 |
 
 都和本项目的 GPLv3 兼容，许可原文在各自目录里（Maven 依赖的随各自的 jar 和 POM 发布）。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
@@ -494,9 +494,11 @@ host/scripts/build.sh --arch arm64 --config Release
 
 详细架构、端口冲突处理和后续签名公证步骤见 [`host/README.md`](../host/README.md)；Mac 端 Core ML ZipDepth 深度卸载可行性验证见 [`docs/specs/host-depth-offload.md`](specs/host-depth-offload.md)（已被下面的 Dreama Host 取代）。
 
-### Dreama Host 串流主机（`host/mac/`，不依赖 Sunshine）
+### Dreama Host 串流预览版（`host/mac/`，不依赖 Sunshine）
 
-**Dreama Host**（`host/mac/`，Swift，macOS 13+，菜单栏程序）是 Dreama 自己的 Mac 串流主机，不依赖任何第三方串流服务。它截取 Mac 的一块屏幕和系统声音，实时编码成 HEVC（不支持时用 H.264）；同一帧画面同时送进 [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2)（只用 Small，Apache-2.0；Base / Large 是 CC-BY-NC，不能用），在 Mac 的神经网络引擎上算深度。视频、深度、声音一起发给头显，头显不再跑本机深度模型；头显的手柄 / 手势射线变成 Mac 上的鼠标和键盘。线上约定见 [`docs/specs/dreama-host-protocol.md`](specs/dreama-host-protocol.md)，安装和运行见 [`host/mac/README.md`](../host/mac/README.md)。
+> **预览版**：这条链路先以独立应用「Dreama Host 串流预览版」（`Dreama Host Streaming Preview.app`）发布，用来在头显上验证。验证通过后并入上面的伴侣应用 Dreama Host（`host/`），替换它内置的第三方串流引擎，保留伴侣应用的引导、开机启动、WebDAV 共享和配对流程，最后只有一个 Mac 应用。bundle id `dev.dreama.host`、数据目录和协议（下文仍叫 Dreama Host 协议）都不随预览版改名。
+
+**Dreama Host 串流预览版**（`host/mac/`，Swift，macOS 13+，菜单栏程序）是 Dreama 自己的 Mac 串流主机，不依赖任何第三方串流服务。它截取 Mac 的一块屏幕和系统声音，实时编码成 HEVC（不支持时用 H.264）；同一帧画面同时送进 [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2)（只用 Small，Apache-2.0；Base / Large 是 CC-BY-NC，不能用），在 Mac 的神经网络引擎上算深度。视频、深度、声音一起发给头显，头显不再跑本机深度模型；头显的手柄 / 手势射线变成 Mac 上的鼠标和键盘。线上约定见 [`docs/specs/dreama-host-protocol.md`](specs/dreama-host-protocol.md)，安装和运行见 [`host/mac/README.md`](../host/mac/README.md)。
 
 头显原有的电脑串流（给 Windows / Linux 电脑用）和上面的伴侣应用（`host/`）都保持不变。
 

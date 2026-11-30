@@ -1,8 +1,10 @@
-# Dreama Host（Mac）
+# Dreama Host 串流预览版（Mac）
 
-Dreama Host 是独立的 Mac 串流服务器：用 ScreenCaptureKit 采集屏幕和系统声音，用 VideoToolbox 编码 HEVC（不支持时用 H.264），用 Depth Anything V2 Small 在神经网络引擎上算深度，再按 [Dreama Host 协议](../../docs/specs/dreama-host-protocol.md) 发给头显；头显的鼠标、键盘输入注入回 Mac。它不依赖 Sunshine 或 Moonlight，只用系统框架和系统自带的 zlib。
+> **预览版**：这个应用对外叫「Dreama Host 串流预览版」（英文 Dreama Host Streaming Preview），用来在头显上验证这条串流链路。验证通过后，它会并入 Mac 伴侣应用 Dreama Host（`host/`），替换掉那里内置的第三方串流引擎，保留伴侣应用的引导、开机启动、WebDAV 共享和配对流程；到时只剩一个 Mac 应用。在那之前两个应用可以同时装：bundle id（`dev.dreama.host`）、数据目录（`~/Library/Application Support/Dreama Host/`、`~/Library/Logs/Dreama Host/`）和协议名都已经用 Dreama Host 的名字，以后合并时不用迁移。
 
-它是菜单栏应用：没有 Dock 图标，菜单栏里显示状态、已配对设备、串流的屏幕、权限和深度模型。
+Dreama Host 串流预览版是独立的 Mac 串流服务器：用 ScreenCaptureKit 采集屏幕和系统声音，用 VideoToolbox 编码 HEVC（不支持时用 H.264），用 Depth Anything V2 Small 在神经网络引擎上算深度，再按 [Dreama Host 协议](../../docs/specs/dreama-host-protocol.md) 发给头显；头显的鼠标、键盘输入注入回 Mac。它不依赖 Sunshine 或 Moonlight，只用系统框架和系统自带的 zlib。
+
+它是菜单栏应用：没有 Dock 图标，菜单第一行是名字和版本（「Dreama Host 串流预览版 · 版本 …」），下面是状态、已配对设备、串流的屏幕、权限和深度模型。访达、登录项和隐私设置里显示的名字也是「Dreama Host 串流预览版」，`.app` 文件名是 `Dreama Host Streaming Preview.app`。
 
 ## 目录
 
@@ -44,8 +46,8 @@ scripts/fetch-model.sh
 ```sh
 cd host/mac
 swift build -c release                 # 全部产物
-scripts/build-app.sh                   # 打包 build/Dreama Host.app（LSUIElement，ad hoc 签名）
-open "build/Dreama Host.app"
+scripts/build-app.sh                   # 打包 build/Dreama Host Streaming Preview.app（LSUIElement，ad hoc 签名）
+open "build/Dreama Host Streaming Preview.app"
 ```
 
 `build-app.sh --sign "<证书名>"` 可以用自己的开发者证书签名。注意：权限跟着签名走，ad hoc 签名的应用每次重新打包都算新应用，需要重新授权。
@@ -127,7 +129,7 @@ $B/dreama-fake-client --host 127.0.0.1 --port 48117 --pin-file /tmp/dreama-bench
 ## 故障排查
 
 - **菜单显示“服务未能启动（端口可能被占用）”**：别的程序占了 48100。用 `lsof -nP -iTCP:48100 -sTCP:LISTEN` 查看。
-- **头显找不到 Mac**：确认同一网段、路由器没有隔离客户端，以及“系统设置 › 隐私与安全性 › 本地网络”里允许了 Dreama Host。
+- **头显找不到 Mac**：确认同一网段、路由器没有隔离客户端，以及“系统设置 › 隐私与安全性 › 本地网络”里允许了 Dreama Host 串流预览版。
 - **黑屏或拒绝串流**：屏幕录制未允许，或者重新打包后签名变了。到“系统设置 › 隐私与安全性 › 屏幕与系统录音”里删掉旧条目再重新允许。
 - **鼠标键盘没反应**：辅助功能未允许（同上，重新打包后要重新允许）。
 - **没有深度**：菜单看“深度模型”一项；没装就运行 `scripts/fetch-model.sh`，加载失败看日志。深度被头显暂停时显示“已暂停”。
@@ -136,6 +138,6 @@ $B/dreama-fake-client --host 127.0.0.1 --port 48117 --pin-file /tmp/dreama-bench
 
 ## 许可
 
-- Dreama Host 代码：与本仓库相同。
+- Dreama Host 串流预览版的代码：与本仓库相同。
 - Depth Anything V2 Small：Apache-2.0（© Depth Anything 作者）。`fetch-model.sh` 把许可证和 NOTICE 和模型放在一起；分发模型时必须一并附上。Base / Large 为 CC-BY-NC-4.0，不使用。
 - Opus、AAC 编码由 macOS 的 AudioToolbox 提供；DEFLATE 用系统 zlib；不打包第三方库。

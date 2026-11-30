@@ -1,6 +1,7 @@
-/* Dreama Host 用户可见文字（简体中文）。代码只引用键名。 */
+/* Dreama Host 串流预览版的用户可见文字（简体中文）。代码只引用键名。 */
 
-"app.name" = "Dreama Host";
+"app.name" = "Dreama Host 串流预览版";
+"menu.about" = "%@ · 版本 %@";
 
 "status.waiting" = "等待头显连接";
 "status.pairing" = "正在与 %@ 配对";
@@ -46,6 +47,6 @@
 "menu.quit" = "退出";
 
 "alert.launch_at_login_failed.title" = "无法设置登录时自动打开";
-"alert.launch_at_login_failed.body" = "请把 Dreama Host 移到“应用程序”文件夹后再试，或在“系统设置 › 通用 › 登录项”里手动添加。";
+"alert.launch_at_login_failed.body" = "请把 Dreama Host 串流预览版移到“应用程序”文件夹后再试，或在“系统设置 › 通用 › 登录项”里手动添加。";
 
 "button.ok" = "好";

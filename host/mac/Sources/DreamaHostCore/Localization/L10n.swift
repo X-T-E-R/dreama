@@ -5,6 +5,7 @@ import Foundation
 public enum L10n {
     public enum Key: String, CaseIterable, Sendable {
         case appName = "app.name"
+        case aboutLine = "menu.about"                    // "%@ · 版本 %@"
         case statusWaiting = "status.waiting"
         case statusPairing = "status.pairing"            // "正在与 %@ 配对"
         case statusStreaming = "status.streaming"        // "正在串流到 %@"

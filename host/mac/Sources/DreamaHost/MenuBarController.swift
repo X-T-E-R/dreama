@@ -80,6 +80,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        menu.addItem(disabled(L10n.format(.aboutLine, L10n.text(.appName), DreamaHostVersion.string)))
         menu.addItem(disabled(statusLine()))
         if let info = service.streamInfo {
             let stats = service.pipelineSnapshot()

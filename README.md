@@ -40,7 +40,7 @@ Dreama 运行在 VR 头显上（目前主要是 PICO 4）。本机视频、NAS�
 - **DLNA 投屏**：手机上的 B 站、爱奇艺等 App 点「投屏」即可。
 - **AirPlay 屏幕镜像**：iPad / iPhone 控制中心选 Dreama。
 - **电脑串流**：基于 Moonlight，配套 Mac 伴侣应用 *Dreama Host*（`host/`，内置串流引擎、系统声音、免 PIN 配对）。
-- **Dreama Host 串流主机**（`host/mac/`）：Dreama 自己的 Mac 串流主机，不需要 Sunshine / Moonlight。Mac 截屏编码的同时在神经网络引擎上用 Depth Anything V2 Small 逐帧算深度，随画面一起发给头显，头显不用再自己推理；PIN 配对、全程加密，鼠标键盘回传到 Mac。
+- **Dreama Host 串流预览版**（`host/mac/`）：Dreama 自己的 Mac 串流主机，不需要 Sunshine / Moonlight；在头显上验证通过后会并入伴侣应用 Dreama Host，替换它内置的串流引擎，到时只剩一个 Mac 应用。Mac 截屏编码的同时在神经网络引擎上用 Depth Anything V2 Small 逐帧算深度，随画面一起发给头显，头显不用再自己推理；PIN 配对、全程加密，鼠标键盘回传到 Mac。
 - **插件**：QuickJS 沙箱运行的第三方播放源插件（示例和开发工具在 `plugins/`、`tools/plugin-kit/`，文档见 [docs/plugin-dev.md](docs/plugin-dev.md)）。独立仓库的插件：[哔哩哔哩](https://github.com/yexrob/dreama-plugin-bilibili)。
 
 **影院体验**
@@ -68,7 +68,7 @@ Dreama 运行在 VR 头显上（目前主要是 PICO 4）。本机视频、NAS�
 | Quest 2 / Pro / 3 / 3S | 未测，代码按平台抽象，欢迎反馈 |
 | 其他 OpenXR Android 头显 | 未测 |
 
-需要 Android 6.0（API 23）以上。伴侣应用 *Dreama Host*（`host/`）需要 macOS 14 以上；*Dreama Host* 串流主机（`host/mac/`）需要 macOS 13 以上，推荐 Apple 芯片（深度模型跑在神经网络引擎上）。
+需要 Android 6.0（API 23）以上。伴侣应用 *Dreama Host*（`host/`）需要 macOS 14 以上；*Dreama Host 串流预览版*（`host/mac/`）需要 macOS 13 以上，推荐 Apple 芯片（深度模型跑在神经网络引擎上）。
 
 ## 快速开始
 
@@ -113,13 +113,13 @@ host/scripts/build.sh --arch arm64 --config Release
 
 详见 [host/README.md](host/README.md)。
 
-### Dreama Host（`host/mac/`）
+### Dreama Host 串流预览版（`host/mac/`）
 
 ```bash
 cd host/mac
 scripts/fetch-model.sh        # 下载并转换 Depth Anything V2 Small（只支持 Small，Apache-2.0）
 swift build -c release
-scripts/build-app.sh          # 产出：host/mac/build/Dreama Host.app
+scripts/build-app.sh          # 产出：host/mac/build/Dreama Host Streaming Preview.app
 swift test                    # 单元测试和回环端到端测试
 ```
 
@@ -136,7 +136,7 @@ player/        头显应用（Android / OpenXR，Kotlin + Java + C）
   app/src/main/java/com/limelight/local/   播放墙、播放源、播放器、弹幕、字幕、DLNA、AirPlay、SMB…
   app/src/main/jni/xr-renderer/            OpenXR 渲染器：深度扭曲、屏幕、弹幕、字幕、房间
 host/          Mac 伴侣应用 Dreama Host（Swift / SwiftUI）
-  mac/                                     Dreama Host 串流主机，不依赖 Sunshine（截屏、编码、深度模型、加密传输）
+  mac/                                     Dreama Host 串流预览版，不依赖 Sunshine（截屏、编码、深度模型、加密传输），以后并入上面的 Dreama Host
 plugins/       播放源插件：参考实现、Jellyfin
 tools/         插件开发工具 plugin-kit
 proto/         桌面原型（Python）
@@ -154,7 +154,7 @@ scripts/       辅助脚本（测试样片生成、Google Drive WebDAV 等）
       → 按偏移采样全分辨率画面 → OpenXR 双眼合成
 ```
 
-PICO 4（骁龙 XR2 Gen 1）上深度推理默认跑在 CPU（XNNPACK FP16），把 GPU 留给扭曲和合成，每秒约 20 张深度图，画面 72 / 90 Hz。渲染器源自 [MoonlightXR](https://github.com/Gilleece/moonlight-android-xr)。连 Dreama Host 时深度改由 Mac 算好随画面发来（Depth Anything V2 Small，约 23 ms 一张），头显跳过本地推理，默认每帧画面等到它自己的深度再一起显示（多约 40 ms 延迟，可在设置里改成低延迟）；Mac 的深度断了就自动切回本机模型。细节和实测数据见[技术说明](docs/technical-notes.md)。
+PICO 4（骁龙 XR2 Gen 1）上深度推理默认跑在 CPU（XNNPACK FP16），把 GPU 留给扭曲和合成，每秒约 20 张深度图，画面 72 / 90 Hz。渲染器源自 [MoonlightXR](https://github.com/Gilleece/moonlight-android-xr)。连 Dreama Host 串流预览版时深度改由 Mac 算好随画面发来（Depth Anything V2 Small，约 23 ms 一张），头显跳过本地推理，默认每帧画面等到它自己的深度再一起显示（多约 40 ms 延迟，可在设置里改成低延迟）；Mac 的深度断了就自动切回本机模型。细节和实测数据见[技术说明](docs/technical-notes.md)。
 
 ## 路线图
 
@@ -184,7 +184,7 @@ PICO 4（骁龙 XR2 Gen 1）上深度推理默认跑在 CPU（XNNPACK FP16），
 
 Dreama 以 [GNU General Public License v3.0](LICENSE) 发布。
 
-项目包含和依赖的第三方代码各自保留原许可（GPLv3、LGPL-2.1+、Apache-2.0、MIT 等，均与 GPLv3 兼容），完整清单见[技术说明 · 引入的第三方代码](docs/technical-notes.md#引入的第三方代码)和 [host 的第三方声明](host/Sources/Depth3DHost/Resources/THIRD_PARTY_NOTICES.md)。Dreama Host 的深度模型权重不随仓库分发，由用户运行脚本下载，许可和声明见 [host/mac/scripts/model-license/](host/mac/scripts/model-license/)。
+项目包含和依赖的第三方代码各自保留原许可（GPLv3、LGPL-2.1+、Apache-2.0、MIT 等，均与 GPLv3 兼容），完整清单见[技术说明 · 引入的第三方代码](docs/technical-notes.md#引入的第三方代码)和 [host 的第三方声明](host/Sources/Depth3DHost/Resources/THIRD_PARTY_NOTICES.md)。Dreama Host 串流预览版的深度模型权重不随仓库分发，由用户运行脚本下载，许可和声明见 [host/mac/scripts/model-license/](host/mac/scripts/model-license/)。
 
 ## 致谢
 
@@ -192,7 +192,7 @@ Dreama 以 [GNU General Public License v3.0](LICENSE) 发布。
 - [Moonlight](https://github.com/moonlight-stream/moonlight-android)（GPLv3）：串流客户端。
 - [ZipDepth](https://github.com/fabiotosi92/ZipDepth)（MIT）：单目深度模型；[MiDaS](https://github.com/isl-org/MiDaS)（MIT）：备用深度模型。
 - [Sunshine](https://github.com/SunshineStream/Sunshine)（GPLv3）：Mac 端串流引擎。
-- [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2)（Small 模型，Apache-2.0）：Dreama Host 在 Mac 上用的深度模型。
+- [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2)（Small 模型，Apache-2.0）：Dreama Host 串流预览版在 Mac 上用的深度模型。
 - [UxPlay](https://github.com/FDH2/UxPlay)（GPLv3）：AirPlay 接收；接入方式参考 [android-airplay-server](https://github.com/jqssun/android-airplay-server)。
 - [Media3 / ExoPlayer](https://github.com/androidx/media)、[FFmpeg](https://ffmpeg.org/)、[smbj](https://github.com/hierynomus/smbj)、[QuickJS](https://bellard.org/quickjs/) 等开源项目。
 - 灵感来自 B 站 UP 主 Ao_Lei 的 VR 实时 3D 视频。

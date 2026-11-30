@@ -2,7 +2,7 @@
 
 Dreama Host 是 Dreama 自己的 Mac 串流主机：截取 Mac 的一块屏幕和系统声音，用 VideoToolbox 实时编码成 HEVC（不支持时用 H.264），同一帧画面送进 Core ML 上的 Depth Anything V2 Small（Apache-2.0，只用 Small）算深度，视频、深度、声音一起发给头显；头显把手柄或手势射线变成 Mac 上的鼠标和键盘输入发回去。Mac 端不依赖任何第三方串流服务。
 
-头显上原有的电脑串流（GameStream 协议，给 Windows / Linux 电脑用）保持不变，与本约定无关。现有的 Mac 伴侣应用（`host/`，原名 depth3d Host，现在对外也叫 Dreama Host；`docs/specs/host-protocol.md`，内置第三方串流引擎）也不受影响；本约定的 Dreama Host 串流主机是独立的程序（`host/mac/`），两者用不同的 mDNS 服务类型和端口，可以并存。
+头显上原有的电脑串流（GameStream 协议，给 Windows / Linux 电脑用）保持不变，与本约定无关。Mac 伴侣应用 Dreama Host（`host/`，原名 depth3d Host；`docs/specs/host-protocol.md`，目前内置第三方串流引擎）也不受影响。本约定的 Mac 端参考实现（`host/mac/`）目前是独立应用，对外叫「Dreama Host 串流预览版」，在头显上验证通过后会并入伴侣应用 Dreama Host，替换它的串流引擎；协议名、mDNS 服务类型和 bundle id 都不随预览版改名。在那之前两者是不同的程序，用不同的 mDNS 服务类型和端口，可以并存。
 
 本文是 Mac（`host/mac/`）与头显两端共同遵守的线上约定。约定里的「必须」是规范；标「参考做法」的是建议的实现。所有整数为**大端**，浮点为 IEEE 754 binary32 大端，时间单位为纳秒（字段名另有说明的除外）。
 

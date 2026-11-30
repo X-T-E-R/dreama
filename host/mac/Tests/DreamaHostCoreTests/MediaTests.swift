@@ -279,6 +279,8 @@ final class LocalisationAndClockTests: XCTestCase {
         }
         XCTAssertEqual(L10n.text(.pairingReject), "拒绝")
         XCTAssertEqual(L10n.text(.quit), "退出")
+        XCTAssertEqual(L10n.text(.appName), "Dreama Host 串流预览版")
+        XCTAssertEqual(L10n.format(.aboutLine, L10n.text(.appName), "0.1.0"), "Dreama Host 串流预览版 · 版本 0.1.0")
         XCTAssertEqual(L10n.format(.pairingPrompt, "PICO 4", "123 456"), "PICO 4 请求配对 — PIN 123 456")
     }
 
