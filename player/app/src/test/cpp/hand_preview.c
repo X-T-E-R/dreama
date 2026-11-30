@@ -392,7 +392,7 @@ static void drawHand(Image* im, const Camera* cam, const HandPose* pose, int lef
         if (s > 1e-6f) {
             q = axisAngleQuat(vecNorm(axis), atan2f(s, vecDot(fwd, a)));
         }
-        handSteerIndex(&angles, pose->index, handAimDirection(q, left), 1.0f);
+        handSteerIndex(&angles, pose->index, handAimDirection(q, left), handPointing(pose));
     }
     float world[HAND_BONE_COUNT][16], skin[HAND_BONE_COUNT][16];
     handPoseBones(&angles, world);
@@ -484,30 +484,44 @@ typedef struct {
     HandInput input;
 } PoseCase;
 
-// The thumb rest's touch is left unknown throughout, as on PICO's controllers,
-// which have none
+// A controller with touch sensing and no thumb rest, as PICO's are: the
+// trigger, the grip, the index on the trigger and the thumb on the stick, the
+// lower button (A or X) and the upper (B or Y), with nothing pressed
+#define UNK HAND_TOUCH_UNKNOWN
+#define IN(trigger, grip, onTrigger, onStick, onLower, onUpper) \
+    { (trigger), (grip), (onTrigger), { (onStick), (onLower), (onUpper) }, { 0, 0, 0 }, UNK }
+
 static const PoseCase CASES[] = {
-    // Nothing touched or pressed: the three fingers lying on the handle, the
-    // index off the trigger, the thumb lifted up off the face
-    { "relaxed", { 0.0f, 0.0f, 0, 0, 0, HAND_TOUCH_UNKNOWN } },
+    // Nothing touched or pressed: an open hand at rest, the fingers loose in
+    // front of the handle, the thumb loose beside the face
+    { "relaxed", IN(0.0f, 0.0f, 0, 0, 0, 0) },
+    // Pressing the grip closes the middle, ring and little fingers one after
+    // another, from open to round the handle
+    { "grip25", IN(0.0f, 0.25f, 0, 0, 0, 0) },
+    { "grip50", IN(0.0f, 0.5f, 0, 0, 0, 0) },
+    { "grip75", IN(0.0f, 0.75f, 0, 0, 0, 0) },
     // Index on the trigger, thumb on the stick: how the controller is held
-    { "resting", { 0.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    { "resting", IN(0.0f, 0.0f, 1, 1, 0, 0) },
+    // The thumb on each face button, each its own place
+    { "thumb-lower", IN(0.0f, 0.0f, 1, 0, 1, 0) },
+    { "thumb-upper", IN(0.0f, 0.0f, 1, 0, 0, 1) },
     // Grip closed, index off the trigger, thumb on the stick: pointing
-    { "point", { 0.0f, 1.0f, 0, 1, 0, HAND_TOUCH_UNKNOWN } },
+    { "point", IN(0.0f, 1.0f, 0, 1, 0, 0) },
     // Grip and trigger closed with the thumb on the stick: a fist
-    { "fist", { 1.0f, 1.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    { "fist", IN(1.0f, 1.0f, 1, 1, 0, 0) },
     // Grip and trigger closed, the thumb lifted: a thumb up
-    { "thumbup", { 1.0f, 1.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    { "thumbup", IN(1.0f, 1.0f, 1, 0, 0, 0) },
     // Trigger pulled with the thumb on the stick: a click, the thumb stays
-    { "click", { 1.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    { "click", IN(1.0f, 0.0f, 1, 1, 0, 0) },
     // Trigger pulled with the thumb lifted off everything, grip open: a pinch
-    { "pinch", { 1.0f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    { "pinch", IN(1.0f, 0.0f, 1, 0, 0, 0) },
     // Half the trigger with the thumb lifted: half way into the pinch
-    { "halfpinch", { 0.5f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN } },
+    { "halfpinch", IN(0.5f, 0.0f, 1, 0, 0, 0) },
     // Half a trigger, half a grip, thumb on the stick
-    { "half", { 0.5f, 0.5f, 1, 1, 0, HAND_TOUCH_UNKNOWN } },
+    { "half", IN(0.5f, 0.5f, 1, 1, 0, 0) },
     // A runtime with no touch sensing and nothing pressed: the thumb hovers
-    { "notouch", { 0.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0, HAND_TOUCH_UNKNOWN } },
+    // over the stick
+    { "notouch", IN(0.0f, 0.0f, UNK, UNK, UNK, UNK) },
 };
 #define CASE_COUNT ((int)(sizeof(CASES) / sizeof(CASES[0])))
 
@@ -517,7 +531,7 @@ static HandPose poseFor(const HandInput* in) {
     // Run the filter long enough to settle, as the headset would
     HandPoseFilter filter = { 0 };
     HandPose start;
-    HandInput idle = { 0.0f, 0.0f, 0, 0, 0, HAND_TOUCH_UNKNOWN };
+    HandInput idle = IN(0.0f, 0.0f, 0, 0, 0, 0);
     handPoseTarget(&idle, &start);
     handPoseFilterStep(&filter, &start, 0.0f);
     for (int i = 0; i < 90; i++) {
@@ -617,12 +631,17 @@ int main(int argc, char** argv) {
     for (int c = 0; c < CASE_COUNT; c++) {
         renderCase(dir, &CASES[c], withModel);
     }
-    HandInput resting = { 0.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
-    HandInput point = { 0.0f, 1.0f, 0, 1, 0, HAND_TOUCH_UNKNOWN };
-    HandInput pinch = { 1.0f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN };
-    HandInput fist = { 1.0f, 1.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
-    HandInput click = { 1.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
+    HandInput relaxed = IN(0.0f, 0.0f, 0, 0, 0, 0);
+    HandInput resting = IN(0.0f, 0.0f, 1, 1, 0, 0);
+    HandInput lower = IN(0.0f, 0.0f, 1, 0, 1, 0);
+    HandInput upper = IN(0.0f, 0.0f, 1, 0, 0, 1);
+    HandInput point = IN(0.0f, 1.0f, 0, 1, 0, 0);
+    HandInput pinch = IN(1.0f, 0.0f, 1, 0, 0, 0);
+    HandInput fist = IN(1.0f, 1.0f, 1, 1, 0, 0);
+    HandInput click = IN(1.0f, 0.0f, 1, 1, 0, 0);
+    renderPair(dir, "relaxed", &relaxed, &relaxed);
     renderPair(dir, "resting", &resting, &resting);
+    renderPair(dir, "lower-upper", &lower, &upper);
     renderPair(dir, "point-pinch", &point, &pinch);
     renderPair(dir, "fist-resting", &fist, &resting);
     renderPair(dir, "resting-click", &resting, &click);

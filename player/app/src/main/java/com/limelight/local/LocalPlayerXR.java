@@ -2878,6 +2878,9 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean wasOpen = paletteOpenUi;
+        // The 显示 panel may have switched the controller model since: the 「手模式」 row reads
+        // what is drawn now, before this drain's input acts on it
+        syncControllerLookOnWorker(r);
         // The screen adjust's save goes in before the input it came with (see the mailbox)
         PaletteActionResult res = PaletteMailboxKt.applyDrainedPaletteInput(palette, paletteDrained);
         if (paletteDrained.screenDimsSaved) {
@@ -2893,12 +2896,17 @@ public class LocalPlayerXR extends Activity
         danmakuOnUi = palette.getGlobal().getDanmakuOn();
         activeSourceFormatUi = palette.getEffectiveSourceFormat();
 
+        if (res.getHandModeChanged()) {
+            applyHandModeOnWorker(r);
+        }
+
         redrawPaletteOnWorker(r);
 
         boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
                 || res.getScreenChanged() || res.getEnvironmentChanged()
                 || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
-                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged();
+                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged()
+                || res.getHandModeChanged();
         if (editedNow) {
             r.markPaletteEdited();
         }
@@ -3081,6 +3089,29 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /** Takes how the renderer draws the controllers into the palette's 「手模式」 row. */
+    private void syncControllerLookOnWorker(XrRenderer r) {
+        int look = r.getControllerLookState();
+        if (look >= 0 && palette != null) {
+            palette.syncControllerLook((look & XrRenderer.CONTROLLER_LOOK_MODEL_ON) != 0,
+                    (look & XrRenderer.CONTROLLER_LOOK_HANDS) != 0);
+        }
+    }
+
+    /**
+     * 「手模式」 was switched: hands or the controller, the model on either way, drawn at once and
+     * kept for the next session and the settings' 手柄外观.
+     */
+    private void applyHandModeOnWorker(XrRenderer r) {
+        boolean hands = palette.getControllerHands();
+        r.setControllerHandMode(hands);
+        if (globalPaletteStore != null) {
+            com.limelight.local.stream.StreamSettingsMapper.setControllerHandMode(globalPaletteStore, hands);
+        }
+        com.limelight.FileLog.event("hand mode " + (hands ? "on" : "off")
+                + " saved: controller model on, drawn as " + (hands ? "hands" : "the controller"));
+    }
+
     private PaletteStrings buildPaletteStrings() {
         return new PaletteStrings(
                 getString(R.string.vr_palette_tab_3d),
@@ -3234,7 +3265,10 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_quality_pending),
                 getString(R.string.vr_palette_audio_unsupported_notice),
                 getString(R.string.vr_palette_audio_unsupported_skipped),
-                getString(R.string.vr_palette_screen_giant));
+                getString(R.string.vr_palette_screen_giant),
+                getString(R.string.vr_palette_screen_more_hand_mode),
+                getString(R.string.vr_palette_row_hand_mode),
+                getString(R.string.vr_palette_hand_mode_hint));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -3311,6 +3345,16 @@ public class LocalPlayerXR extends Activity
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
             palette.setImmersiveStrings(immersiveStrings);
             palette.seedSourceShape(sourceShape.current());
+            // 「手模式」 starts from the saved look, then follows the renderer each drain
+            if (globalPaletteStore != null) {
+                android.content.SharedPreferences sp = globalPaletteStore.asSharedPreferences();
+                palette.syncControllerLook(PreferenceConfiguration.controllerModelOn(sp),
+                        PreferenceConfiguration.controllerHands(sp));
+            }
+            XrRenderer lookFrom = renderer;
+            if (lookFrom != null) {
+                syncControllerLookOnWorker(lookFrom);
+            }
             activeSourceFormatUi = palette.getEffectiveSourceFormat();
             liveScreenGeometry.applyToPalette(palette);
             paletteHasLastNativeLayout = false;

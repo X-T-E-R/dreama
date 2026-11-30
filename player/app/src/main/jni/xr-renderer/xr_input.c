@@ -136,7 +136,8 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
     // Only Touch has a rest for the thumb beside the buttons
     int thumbrest = strstr(profile, "/oculus/") != NULL;
     touch = touch && full && !simple && ctx->triggerTouchAction != XR_NULL_HANDLE
-            && ctx->thumbTouchAction != XR_NULL_HANDLE;
+            && ctx->stickTouchAction != XR_NULL_HANDLE && ctx->lowerTouchAction != XR_NULL_HANDLE
+            && ctx->upperTouchAction != XR_NULL_HANDLE;
 
     for (int h = 0; h < HAND_COUNT; h++) {
         char path[XR_MAX_PATH_LENGTH];
@@ -189,16 +190,20 @@ static void suggestBindings(XrCtx* ctx, const char* profile, int level, int hapt
         }
 
         // Only for posing the hands drawn in place of the controller model:
-        // the index on the trigger, the thumb on the stick or a button, and
-        // apart from those the thumb on a rest, where a pull still pinches
+        // the index on the trigger, the thumb on the stick, the lower button
+        // or the upper one, each its own so the thumb is drawn on the one it
+        // is on, and apart from those the thumb on a rest, where a pull
+        // still pinches
         if (touch) {
             snprintf(path, sizeof(path), "%s/input/trigger/touch", hands[h]);
             addBinding(ctx, b, &n, ctx->triggerTouchAction, path);
 
             const char* thumb[3] = { "input/thumbstick/touch", lowerTouch[h], upperTouch[h] };
+            XrAction spot[3] = { ctx->stickTouchAction, ctx->lowerTouchAction,
+                                 ctx->upperTouchAction };
             for (int t = 0; t < 3; t++) {
                 snprintf(path, sizeof(path), "%s/%s", hands[h], thumb[t]);
-                addBinding(ctx, b, &n, ctx->thumbTouchAction, path);
+                addBinding(ctx, b, &n, spot[t], path);
             }
             if (thumbrest && ctx->thumbrestTouchAction != XR_NULL_HANDLE) {
                 snprintf(path, sizeof(path), "%s/input/thumbrest/touch", hands[h]);
@@ -356,8 +361,12 @@ int initXrInput(XrCtx* ctx) {
     // Only for posing the hands drawn in place of the controller model
     ctx->triggerTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "triggertouch",
                                          "Finger on the trigger");
-    ctx->thumbTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbtouch",
-                                       "Thumb on the stick or a button");
+    ctx->stickTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "sticktouch",
+                                       "Thumb on the stick");
+    ctx->lowerTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "lowertouch",
+                                       "Thumb on A or X");
+    ctx->upperTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "uppertouch",
+                                       "Thumb on B or Y");
     ctx->thumbrestTouchAction = makeAction(ctx, XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbresttouch",
                                            "Thumb on the thumb rest");
 

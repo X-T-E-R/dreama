@@ -734,13 +734,14 @@ public class PreferenceConfiguration {
         return prefs.getBoolean(VR_SHOW_RAY_PREF_STRING, DEFAULT_VR_SHOW_RAY);
     }
 
-    static boolean controllerModelOn(SharedPreferences prefs) {
+    // Also read by the palette's 「手模式」 row when it is made
+    public static boolean controllerModelOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_CONTROLLER_MODEL_PREF_STRING, DEFAULT_VR_CONTROLLER_MODEL);
     }
 
     // Hands unless the controller was chosen: a value this build does not
     // know reads as the default
-    static boolean controllerHands(SharedPreferences prefs) {
+    public static boolean controllerHands(SharedPreferences prefs) {
         return !VR_CONTROLLER_LOOK_CONTROLLER.equals(
                 prefs.getString(VR_CONTROLLER_LOOK_PREF_STRING, DEFAULT_VR_CONTROLLER_LOOK));
     }
