@@ -666,6 +666,7 @@ typedef struct XrCtx {
     int transportHasContent;
     int transportVisible;
     int localMedia;
+    int sessionKind;
 
     // 0 off, 1 normal, 2 quality, compositor sharpening on the screen layers
     int sharpenMode;
@@ -1719,6 +1720,10 @@ typedef struct XrCtx {
     // without this the press that picks something goes on to click whatever the
     // modal was covering as soon as it closes.
     int triggerSwallowed[SRC_COUNT];
+    // Same for B (middle click) in Dreama Host when B unpins a pinned palette
+    // or undoes a screen adjust: held until B is released so the host desktop
+    // does not see a stray middle-click on the next frame.
+    int middleSwallowed;
     // Diagnostics for the click path, written but never acted on. The analog
     // value is kept as the action reported it, and the low water mark and the
     // dip count run for the length of one press, which is what says whether a
@@ -2787,5 +2792,26 @@ void propFlag(const char* name, int* target);
 void pollCaptureRequest(XrCtx* ctx);
 void writeCapture(XrCtx* ctx, const char* what, const void* data, size_t bytes);
 void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop);
+
+// Session-kind capability predicates derived from ctx->sessionKind (SESSION_KIND_* in xr_shared.h).
+// Moonlight stays strictly isolated on the legacy bar/cog/picker/gamepad path; LOCAL_FILE and
+// DREAMA_HOST share the VR Quick Palette, dimmer, wide screen bounds, and top strip.
+static inline int sessionIsLocalFile(const XrCtx* ctx) {
+    return ctx != NULL && ctx->sessionKind == SESSION_KIND_LOCAL_FILE;
+}
+
+static inline int sessionHasPalette(const XrCtx* ctx) {
+    return ctx != NULL && (ctx->sessionKind == SESSION_KIND_LOCAL_FILE
+            || ctx->sessionKind == SESSION_KIND_DREAMA_HOST);
+}
+
+static inline int sessionIsRemoteDesktop(const XrCtx* ctx) {
+    return ctx != NULL && (ctx->sessionKind == SESSION_KIND_MOONLIGHT
+            || ctx->sessionKind == SESSION_KIND_DREAMA_HOST);
+}
+
+static inline int sessionHasLegacyBar(const XrCtx* ctx) {
+    return ctx != NULL && ctx->sessionKind == SESSION_KIND_MOONLIGHT;
+}
 
 #endif

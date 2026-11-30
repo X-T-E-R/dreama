@@ -6163,6 +6163,7 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
         OVERLAY_SLOT_GROUND_GLOW,
         OVERLAY_SLOT_GROUND_GRID,
         OVERLAY_SLOT_MODELS,
+        OVERLAY_SLOT_STATS,
         OVERLAY_SLOT_COG_HOVER,
         OVERLAY_SLOT_COG_BUTTON,
         OVERLAY_SLOT_COG_CLOCK,

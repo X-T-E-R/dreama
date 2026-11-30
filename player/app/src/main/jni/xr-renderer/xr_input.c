@@ -869,11 +869,12 @@ int updatePlacement(XrCtx* ctx, float distance, float quadWidth, float curvature
     Vec3 origin = { 0.0f, 0.0f, 0.0f };
     Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     int migrated = 0;
-    // M1/R1: For localMedia, allow local wide bounds & canonical origin; PC streaming uses
-    // strict main limits (2..8 m, 30..90 deg, max width 16 m).
-    int reseeded = screenUpdatePlacementForMode(&ps, ctx->localMedia ? origin : headRef,
+    // M1/R1: Palette sessions (LOCAL_FILE & DREAMA_HOST) allow wide bounds & canonical origin;
+    // Moonlight keeps strict streaming limits (2..8 m, 30..90 deg, max width 16 m).
+    int hasPal = sessionHasPalette(ctx);
+    int reseeded = screenUpdatePlacementForMode(&ps, hasPal ? origin : headRef,
                                                 distance, quadWidth, curvature,
-                                                ctx->cylinderSupported, ctx->localMedia,
+                                                ctx->cylinderSupported, hasPal,
                                                 &migrated);
     ctx->placementValid = ps.placementValid;
     ctx->sliderSeen = ps.sliderSeen;
@@ -928,7 +929,7 @@ static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, floa
         return;
     }
     Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
-    int faceActive = screenFaceViewerActive(ctx->localMedia, 0, ctx->screenFaceViewer);
+    int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), 0, ctx->screenFaceViewer);
     ctx->screenPose = screenGiantToggle(&ctx->giantSnap, on, ctx->screenPose, &ctx->screenFaceRef,
                                         head, dist, faceActive);
     screenPlacementForLocal(fov, dist, qCurve, ctx->cylinderSupported,
@@ -1049,7 +1050,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->palettePinToggleRequested = 1;
     }
     if (cmd.hasPassthroughDim) {
-        ctx->passthroughDim = (ctx->localMedia && cmd.passthroughDim) ? 1 : 0;
+        ctx->passthroughDim = (sessionHasPalette(ctx) && cmd.passthroughDim) ? 1 : 0;
     }
     if (cmd.hasSourceFormat && ctx->stereoSourceFormat != cmd.sourceFormat) {
         ctx->stereoSourceFormat = cmd.sourceFormat;
@@ -1073,10 +1074,10 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         }
         int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
         int effectiveOn = cmd.stereoOn;
-        if (ctx->localMedia && ctx->stereoSourceFormat == STEREO_SRC_AUTO && depthGaveUp) {
+        if (sessionHasPalette(ctx) && ctx->stereoSourceFormat == STEREO_SRC_AUTO && depthGaveUp) {
             effectiveOn = 0;
         }
-        if (ctx->localMedia && effectiveOn
+        if (sessionHasPalette(ctx) && effectiveOn
                 && ctx->stereoSourceFormat == STEREO_SRC_AUTO
                 && ctx->stereoMode == DEPTH_MODE_OFF) {
             // Promote to DEPTH_MODE_MODEL lazily on first 3D ON in AUTO mode
@@ -1170,7 +1171,7 @@ void recentreScreen(XrCtx* ctx) {
     XrPosef was = *pose;
     // A1/A2: G2 auto-facing applies to local playback outside rooms only; PC streaming and
     // setting OFF run exact pre-G2 poseRecentred(was).
-    int faceActive = screenFaceViewerActive(ctx->localMedia,
+    int faceActive = screenFaceViewerActive(sessionHasPalette(ctx),
                                             inRoom || roomHangsPicture(ctx),
                                             ctx->screenFaceViewer);
     *pose = screenRecentrePoseFrom(was, faceActive, ctx->screenFaceRef);
@@ -1212,7 +1213,7 @@ void recentreScreen(XrCtx* ctx) {
 static void grabMoveFinished(XrCtx* ctx) {
     Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
     screenGrabMoveFinish(ctx->screenPose, head, &ctx->screenPlacedDistM, &ctx->screenSetDist);
-    if (ctx->localMedia && ctx->screenNominalW > 0.0f && ctx->grabMode == GRAB_MOVE
+    if (sessionHasPalette(ctx) && ctx->screenNominalW > 0.0f && ctx->grabMode == GRAB_MOVE
             && roomEffective(ctx) <= 0 && !immersiveActive(ctx)) {
         // Moved, the screen keeps its width and the distance changed under it: W checked
         // against the screen where it was let go (a 巨幕 W of 50 m pulled in to 0.6 m at
@@ -1350,7 +1351,7 @@ static Vec3 gazeDragCarry(XrCtx* ctx, DragRamp* ramp, Vec3 travel, int64_t nowNs
 // A move just picked the screen up: local playback outside a room squares it
 // up to the head from here on, PC streaming keeps main's drag
 static void startScreenLevel(XrCtx* ctx) {
-    int mode = screenDragOrientMode(ctx->localMedia, roomHangsPicture(ctx),
+    int mode = screenDragOrientMode(sessionHasPalette(ctx), roomHangsPicture(ctx),
                                     ctx->screenFaceViewer);
     if (mode == SCREEN_DRAG_HOLD) {
         ctx->screenLevel.active = 0;
@@ -1584,8 +1585,8 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
     float startFov = screenFovFromPlacement(ctx->grabWidth, d, ctx->grabRadius, curved);
     float targetFlatW = screenFlatWidth(startFov, d) * scale;
     float targetFov = screenFovFromFlatWidth(targetFlatW, d);
-    if (ctx->localMedia) {
-        // R1: Local corner resize stays within 30..90 deg (never jumps if starting outside 30..90)
+    if (sessionHasPalette(ctx)) {
+        // R1: Palette-session corner resize stays within 30..90 deg (never jumps if starting outside 30..90)
         float clampedFov = screenClampLocalSizeTarget(startFov, targetFov);
         screenPlacementForLocal(clampedFov, d, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
@@ -1878,7 +1879,7 @@ static void emitResizeSave(XrCtx* ctx, float* out, int inRoom, int hold) {
     if (!ctx->resizeSavePending || ctx->grabMode == GRAB_RESIZE) {
         return;
     }
-    if (!ctx->localMedia || inRoom || out[IN_ADJUST_SAVED] != 0.0f) {
+    if (!sessionHasPalette(ctx) || inRoom || out[IN_ADJUST_SAVED] != 0.0f) {
         // Not saved here, or the adjust saved this frame already has the screen as it is
         ctx->resizeSavePending = 0;
         return;
@@ -1918,6 +1919,7 @@ static void gazeTrigger(XrCtx* ctx, const InputFrame* f) {
 // Drops whatever the pointer was holding once it stops being watched
 static void releaseInput(XrCtx* ctx, float* out) {
     ctx->buttonsDown = 0;
+    ctx->middleSwallowed = 0;
     ctx->beamVisible = 0;
     // Nothing is being read, so last frame's answer must not stand
     ctx->aimTracked[HAND_LEFT] = 0;
@@ -2001,9 +2003,9 @@ static void releaseInput(XrCtx* ctx, float* out) {
 // same point. u and v are on the bar's frame, which is the picture outside a
 // room and a frame under the room's picture inside one.
 static int furnitureHover(XrCtx* ctx, int hover, float u, float v, const BarFrame* bar) {
-    if (ctx->localMedia) {
-        // Local playback replaces the legacy PC-streaming bottom bar & buttons
-        // with TransportBar + VR Quick Palette (§6.3, §6.5). Corners stay live.
+    if (!sessionHasLegacyBar(ctx)) {
+        // Palette sessions (local playback & Dreama Host) replace the legacy Moonlight
+        // bottom bar & 7 buttons with the VR Quick Palette. Corners stay live.
         return hover == HOVER_BAR ? HOVER_HALO : hover;
     }
     // The button reaches past the left end of the bar's zone, so it is tested
@@ -2830,7 +2832,7 @@ static void cogStartDrag(XrCtx* ctx, InputFrame* f, int h, int face, int row, fl
     ctx->cogDragByGaze = 0;
     ctx->cogDragHand = h;
     ctx->cogDragSizeActive = 0;
-    if (ctx->localMedia && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
+    if (sessionHasPalette(ctx) && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
         Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         float d = screenDistanceFrom(ctx->screenPose, headRef);
         int curved = effectiveCurvature(ctx) > SCREEN_CURVE_EPS && ctx->cylinderSupported;
@@ -3497,7 +3499,8 @@ static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
 }
 
 // Works out which host buttons are down, and logs each trigger transition
-static void updateButtons(XrCtx* ctx, InputFrame* f, int hit, int suppressLeft) {
+static void updateButtons(XrCtx* ctx, InputFrame* f, int hit, int suppressLeft,
+                          int suppressMiddle) {
     int mask = 0;
     if (!suppressLeft) {
         for (int h = 0; h < HAND_COUNT; h++) {
@@ -3512,7 +3515,14 @@ static void updateButtons(XrCtx* ctx, InputFrame* f, int hit, int suppressLeft) 
     if (!ctx->padMode && actionBool(ctx, ctx->rightClickAction, -1)) {
         mask |= VR_BUTTON_RIGHT;
     }
-    if (!ctx->padMode && actionBool(ctx, ctx->middleClickAction, -1)) {
+    int middleRaw = !ctx->padMode && actionBool(ctx, ctx->middleClickAction, -1);
+    if (!middleRaw) {
+        ctx->middleSwallowed = 0;
+    }
+    if (suppressMiddle) {
+        ctx->middleSwallowed = 1;
+    }
+    if (middleRaw && !ctx->middleSwallowed) {
         mask |= VR_BUTTON_MIDDLE;
     }
     // A press only counts while aimed at the screen, but a release always
@@ -3556,17 +3566,25 @@ static void updateButtons(XrCtx* ctx, InputFrame* f, int hit, int suppressLeft) 
 // Winds the thumbstick into scroll clicks while the pointer is on the picture.
 // With the pause off it scrolls with the ray off the picture as well, wherever
 // the host's cursor was left, the way a wheel does, as long as the ray is not
-// on something of ours.
+// on something of ours. In Dreama Host sessions the palette hand's stick owns
+// tab/page navigation while the palette is open, and hovering or adjusting the
+// palette suppresses host scroll altogether.
 static void updateScroll(XrCtx* ctx, InputFrame* f, int hit) {
+    int paletteOpen = ctx->palette.open && ctx->palettePose.visible;
+    int paletteBusy = sessionHasPalette(ctx)
+            && (ctx->palette.dragging || ctx->paletteSliderDragging);
+    int scrollHand = screenRemoteDesktopScrollHand(sessionHasPalette(ctx), paletteOpen,
+                                                   paletteOpHand(&ctx->palette), f->hover,
+                                                   paletteBusy, ctx->screenCtrl.adjustActive);
     // The sticks are the pad's in gamepad mode, and pressed in for the
     // gamepad shortcut they scroll nothing
     XrVector2f stick = { 0.0f, 0.0f };
-    if (!ctx->padMode && !chordHasStickClick(ctx)) {
-        stick = actionVec2(ctx, ctx->scrollAction, -1);
+    if (scrollHand != -2 && !ctx->padMode && !chordHasStickClick(ctx)) {
+        stick = actionVec2(ctx, ctx->scrollAction, scrollHand);
     }
-    int offPicture = !ctx->pointerSleepOn
+    int offPicture = scrollHand != -2 && !ctx->pointerSleepOn
             && (f->hover == HOVER_NONE || f->hover == HOVER_HALO);
-    if ((hit || offPicture) && fabsf(stick.y) > SCROLL_DEADZONE) {
+    if (scrollHand != -2 && (hit || offPicture) && fabsf(stick.y) > SCROLL_DEADZONE) {
         float past = (fabsf(stick.y) - SCROLL_DEADZONE) / (1.0f - SCROLL_DEADZONE);
         ctx->scrollCarry += copysignf(past * SCROLL_CLICKS_PER_SEC * f->dt, stick.y);
     }
@@ -4507,17 +4525,23 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     }
 }
 
-// Applies local-playback screen manipulation, continuous curvature, and §6.4
-// input rules without disturbing PC streaming (!ctx->localMedia).
+// Applies palette-session screen manipulation, continuous curvature, and §6.4
+// input rules without disturbing Moonlight PC streaming (SESSION_KIND_MOONLIGHT).
+// In Dreama Host (remote desktop) sessions, trigger/A stay mapped to host mouse
+// clicks while grip moves/adjusts the screen, Menu pins/toggles the palette, and
+// B unpins a pinned palette or undoes screen adjust (suppressing middle-click).
 static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, int gripValid,
-                                  int gripTracked, int handTracking, int* outSuppressLeft) {
+                                  int gripTracked, int handTracking, int* outSuppressLeft,
+                                  int* outSuppressMiddle) {
     *outSuppressLeft = 0;
+    *outSuppressMiddle = 0;
+    int isRemote = sessionIsRemoteDesktop(ctx);
 
     ScreenInputFrame in;
     memset(&in, 0, sizeof(in));
     in.nowNs = f->now;
     in.dt = f->dt;
-    in.triggerAdjustEnabled = ctx->triggerScreenAdjustOn ? 1 : 0;
+    in.triggerAdjustEnabled = (!isRemote && ctx->triggerScreenAdjustOn) ? 1 : 0;
     // Round the viewer there is no screen to move: the picture is centred on
     // the head and the system's recentre turns it, so the adjust stands down
     // as it does in a room
@@ -4537,7 +4561,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float barScale = localBarScale(ctx);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
-    int barUp = immersiveTransportShown(ctx) && f->hand >= 0;
+    int barUp = ctx->localMedia && immersiveTransportShown(ctx) && f->hand >= 0;
     in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, f->hover,
                                                            ctx->paletteHit.rowAdjustable,
                                                            barUp,
@@ -4551,7 +4575,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
 
     int opH = ctx->palette.open ? paletteOpHand(&ctx->palette) : HAND_RIGHT;
 
-    if (ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByGrip) {
+    if (isRemote) {
+        in.triggerDown = 0;
+    }
+    else if (ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByGrip) {
         in.triggerDown = ctx->triggerDown[HAND_RIGHT] || ctx->triggerDown[HAND_LEFT];
     }
     else if (f->hand >= 0 && f->hand < SRC_COUNT) {
@@ -4590,11 +4617,11 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     }
     // Physical face & system buttons remain on their native Quest/Pico controllers
     if (ctx->profileKind[HAND_RIGHT] == PROFILE_CONTROLLER) {
-        in.btnA = actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
+        in.btnA = isRemote ? 0 : actionBool(ctx, ctx->rightClickAction, HAND_RIGHT);
         in.btnB = ctx->dmZoneOut.consumeB ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
     }
     if (ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER) {
-        in.btnY = actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
+        in.btnY = isRemote ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
         in.btnMenu = actionBool(ctx, ctx->menuAction, HAND_LEFT);
     }
 
@@ -4825,20 +4852,20 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     else if (res.bAction == SCREEN_B_CLOSE_CARD) {
         f->out[IN_LOCAL_B_ACTION] = 1.0f;
     }
-    else if (res.bAction == SCREEN_B_EXIT_PROMPT) {
+    else if (!isRemote && res.bAction == SCREEN_B_EXIT_PROMPT) {
         noticePush(&ctx->notices, TOAST_EXIT_AGAIN, 0);
     }
-    else if (res.bAction == SCREEN_B_EXIT_CONFIRM) {
+    else if (!isRemote && res.bAction == SCREEN_B_EXIT_CONFIRM) {
         f->out[IN_EXIT] = 1.0f;
     }
 
-    if (res.playPause) {
+    if (!isRemote && res.playPause) {
         f->out[IN_LOCAL_PLAY_PAUSE] = 1.0f;
     }
-    if (res.seekDeltaSec != 0) {
+    if (!isRemote && res.seekDeltaSec != 0) {
         f->out[IN_LOCAL_SEEK_SEC] = (float)res.seekDeltaSec;
     }
-    if (res.yToggleDanmaku) {
+    if (!isRemote && res.yToggleDanmaku) {
         f->out[IN_LOCAL_Y_DANMAKU] = 1.0f;
     }
     if (res.menuLongPress) {
@@ -4938,16 +4965,25 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
 
     emitResizeSave(ctx, f->out, in.inRoom, res.adjustActive || res.adjustGliding);
 
-    // Only clicks that began on a control (e.g. visible TransportBar) pass
-    // VR_BUTTON_LEFT to Java; screen clicks use IN_LOCAL_PLAY_PAUSE instead.
-    *outSuppressLeft = screenShouldSuppressLeft(&ctx->screenCtrl, in.externalGrabActive);
+    if (isRemote) {
+        *outSuppressLeft = (ctx->screenCtrl.adjustActive || ctx->screenCtrl.adjustGliding
+                            || ctx->grabMode != GRAB_NONE) ? 1 : 0;
+        *outSuppressMiddle = (res.bAction == SCREEN_B_UNDO_ADJUST
+                              || res.bAction == SCREEN_B_CLOSE_PALETTE) ? 1 : 0;
+    }
+    else {
+        // Only clicks that began on a control (e.g. visible TransportBar) pass
+        // VR_BUTTON_LEFT to Java; screen clicks use IN_LOCAL_PLAY_PAUSE instead.
+        *outSuppressLeft = screenShouldSuppressLeft(&ctx->screenCtrl, in.externalGrabActive);
+        *outSuppressMiddle = 0;
+    }
 }
 
 // G1/A7: Computes controller-attached stick badge world pose after final beam/cursor hit is known
 // so the badge shifts outward by its diameter whenever its disc would cover the eye->cursor line
 // (with 2 cm hysteresis in ctx->stickBadge.occludedShifted).
 static void updateStickBadgePose(XrCtx* ctx, const InputFrame* f) {
-    if (!ctx->localMedia || !ctx->stickBadgeVisible) {
+    if (!sessionHasPalette(ctx) || !ctx->stickBadgeVisible) {
         return;
     }
     int h = ctx->stickBadgeHand;
@@ -5375,7 +5411,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         // Ahead of the early returns too, so the dock never drops out for a frame
         out[IN_IMMERSIVE_DOCK] = (ctx->localMedia && immersiveActive(ctx)
                                   && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
-        out[IN_PALETTE_DOCK] = (ctx->localMedia && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
+        out[IN_PALETTE_DOCK] = (sessionHasPalette(ctx) && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
     }
     // Zero is a real cell, so "nothing picked" has to be said explicitly. Every
     // early return below would otherwise read as a press on the first one. Same
@@ -5421,14 +5457,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     ctx->actionsSynced = 1;
 
     // The pad before anything points, so a switch between the two lands
-    // before the controllers are read for the pointer. Local playback never
-    // enters Xbox gamepad mode (left menu button is reserved for palette).
-    if (!ctx->localMedia) {
+    // before the controllers are read for the pointer. Palette sessions
+    // (local playback and Dreama Host) never enter Xbox gamepad mode
+    // (left menu button is reserved for the palette).
+    if (sessionHasLegacyBar(ctx)) {
         updatePad(ctx);
         updateRumble(ctx, 1);
     }
     else {
-        restPad(ctx, "local playback");
+        restPad(ctx, ctx->localMedia ? "local playback" : "dreama host");
     }
     if (!pointerEnabled) {
         // The pointer is switched off in the settings, so only the pad and
@@ -5441,12 +5478,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     }
 
     // In gamepad mode the stick clicks are the pad's, and while the gamepad
-    // shortcut has one each hand is read as the shortcut leaves it. In local
-    // playback right stick click resets palette rows instead of hiding pointer.
+    // shortcut has one each hand is read as the shortcut leaves it. In palette
+    // sessions right stick click resets palette rows instead of hiding pointer.
     int toggle = chordHasStickClick(ctx)
             ? seenStickClick(ctx, HAND_LEFT) || seenStickClick(ctx, HAND_RIGHT)
             : actionBool(ctx, ctx->toggleAction, -1);
-    if (toggle && !ctx->togglePrev && !ctx->padMode && !ctx->localMedia) {
+    if (toggle && !ctx->togglePrev && !ctx->padMode && sessionHasLegacyBar(ctx)) {
         ctx->pointerOn = !ctx->pointerOn;
         LOGI("pointer %s", ctx->pointerOn ? "on" : "off");
     }
@@ -5540,7 +5577,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     int paletteGripValid = 0;
     int paletteGripTracked = 0;
     int paletteHandTracking = 0;
-    if (ctx->localMedia) {
+    if (sessionHasPalette(ctx)) {
         updateLocalPalettePre(ctx, &f, &paletteGrip, &paletteGripValid, &paletteGripTracked,
                               &paletteHandTracking);
     }
@@ -5562,7 +5599,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     else if (ctx->hintOpen) {
         updateHandHint(ctx, &f);
     }
-    else if (!(ctx->localMedia && ctx->screenCtrl.adjustActive)) {
+    else if (!(sessionHasPalette(ctx) && ctx->screenCtrl.adjustActive)) {
         updateFurniture(ctx, &f);
     }
     dismissKeyboard(ctx, &f);
@@ -5570,9 +5607,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     padPutPanelsAway(ctx, out);
     logInputSnapshot(ctx, &f);
 
-    if (ctx->localMedia) {
+    if (sessionHasPalette(ctx)) {
         updateLocalPalettePost(ctx, &f, paletteHandTracking);
-        updateLocalDanmakuZoneDrag(ctx, &f, paletteHandTracking);
+        if (ctx->localMedia) {
+            updateLocalDanmakuZoneDrag(ctx, &f, paletteHandTracking);
+        }
     }
     // After the palette has had its presses and before the picture has its
     // own, so a press with nothing up round the viewer goes on the bar alone
@@ -5583,8 +5622,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // have been meant as a click
     int offPicture = f.hand >= 0 && (f.hitU[f.hand] < 0.0f || f.hitU[f.hand] > 1.0f
                                      || f.hitV[f.hand] < 0.0f || f.hitV[f.hand] > 1.0f);
-    if (!(ctx->localMedia && (ctx->palette.dragging || ctx->dmZoneDrag.active
-                              || ctx->dmZoneOut.claimRay))) {
+    if (!(sessionHasPalette(ctx) && (ctx->palette.dragging || ctx->dmZoneDrag.active
+                                     || ctx->dmZoneOut.claimRay))) {
         applyGrab(ctx, f.aimPoses, f.aimValid, f.grab, f.hand, f.hover, ctx->hoverCorner,
                   offPicture, f.height, f.curved);
     }
@@ -5600,9 +5639,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     f.bar = barFrame(ctx);
 
     int suppressLeftButton = 0;
-    if (ctx->localMedia) {
+    int suppressMiddleButton = 0;
+    if (sessionHasPalette(ctx)) {
         updateLocalMediaInput(ctx, &f, paletteGrip, paletteGripValid, paletteGripTracked,
-                              paletteHandTracking, &suppressLeftButton);
+                              paletteHandTracking, &suppressLeftButton, &suppressMiddleButton);
     }
 
     // A handle stays lit while it is being dragged, however far the ray has
@@ -5652,15 +5692,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         return;
     }
 
-    // The bar, the button and the picker all sit off the picture, so pointing
-    // at them must not drag the host cursor to the edge
-    int hit = (f.hover == HOVER_SCREEN || f.hover == HOVER_CORNER) && f.hand != SRC_GAZE;
-    // Round the viewer with nothing up there is nothing to point at: no ray,
-    // no dot, and no pointer for Java to wake the bar with by a wave of the
-    // hand, which only a press brings now
-    if (rayHidden) {
-        hit = 0;
-    }
+    // The bar, the button, the picker and the palette all sit off the picture,
+    // so pointing at them must not drag the host cursor to the edge or click
+    // through onto the Mac desktop.
+    int paletteBusy = sessionHasPalette(ctx)
+            && (ctx->palette.dragging || ctx->paletteSliderDragging);
+    int hit = screenRemoteDesktopMouseAllowed(f.hover, f.hand, rayHidden, paletteBusy,
+                                              sessionHasPalette(ctx)
+                                                      && ctx->screenCtrl.adjustActive,
+                                              ctx->grabMode);
     if (!rayHidden && (f.hover == HOVER_BAR || f.hover == HOVER_ENVBUTTON || f.hover == HOVER_PICKER
             || f.hover == HOVER_HINT || f.hover == HOVER_HALO || f.hover == HOVER_COGBUTTON
             || f.hover == HOVER_COGPANEL || f.hover == HOVER_KBBUTTON
@@ -5690,7 +5730,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // it (before, at its centre, whichever way that was), the ray runs into the room. The hit
     // behind the hand (it has gone through a near screen's plane) is the cursor alone: drawn
     // from the hand the ray ran back to it.
-    if (ctx->localMedia && ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByHand && f.headValid) {
+    if (sessionHasPalette(ctx) && ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustByHand
+            && f.headValid) {
         int ah = (ctx->screenAdjustHand >= 0 && ctx->screenAdjustHand < HAND_COUNT
                   && f.aimValid[ctx->screenAdjustHand])
                 ? ctx->screenAdjustHand
@@ -5713,8 +5754,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             ctx->beamDotOnly = !beamEndAhead(f.aimPoses[ah], endPt);
         }
     }
-    updateButtons(ctx, &f, hit, suppressLeftButton);
-    if (!ctx->localMedia) {
+    updateButtons(ctx, &f, hit, suppressLeftButton, suppressMiddleButton);
+    if (sessionIsRemoteDesktop(ctx)) {
         updateScroll(ctx, &f, hit);
     }
     beamIntoRoom(ctx, &f);
@@ -5776,7 +5817,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
     }
     (*env)->GetFloatArrayRegion(env, poseArr, 0, POSE_VALUES, p);
 
-    float maxW = ctx->localMedia ? SCREEN_LOCAL_MAX_WIDTH : SCREEN_STREAM_MAX_WIDTH;
+    float maxW = sessionHasPalette(ctx) ? SCREEN_LOCAL_MAX_WIDTH : SCREEN_STREAM_MAX_WIDTH;
     if (p[7] < SCREEN_MIN_WIDTH || p[7] > maxW || p[8] <= 0.0f) {
         LOGW("stored screen placement out of range, ignoring it");
         return;
@@ -5798,7 +5839,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenPose(JNIEnv* env, job
         // the point it was squared to, saved with it, so the first Height or Tilt nudge after a
         // restart does not swing it. A pose saved without that point (by an earlier build) is
         // restored exactly as those did: re-aimed at the origin.
-        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+        int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
         float ref[FACE_REF_VALUES] = { 0.0f, 0.0f, 0.0f };
         int hasFaceRef = faceRefArr != NULL
@@ -5874,7 +5915,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetScreenFaceViewer(JNIEnv* en
     int next = enabled ? 1 : 0;
     int prev = ctx->screenFaceViewer;
     ctx->screenFaceViewer = next;
-    if (ctx->localMedia && ctx->placementValid && !roomHangsPicture(ctx) && next != prev) {
+    if (sessionHasPalette(ctx) && ctx->placementValid && !roomHangsPicture(ctx) && next != prev) {
         // Off: the offset is read against, and the yaw kept toward, the point the screen faces
         // now. On: it faces the viewer where they are, as the next drag would.
         Vec3 refPos = ctx->screenFaceRef;

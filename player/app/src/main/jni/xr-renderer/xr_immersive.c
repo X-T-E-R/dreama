@@ -75,10 +75,11 @@ int immersiveTransportShown(const XrCtx* ctx) {
 }
 
 int paletteDockShown(const struct XrCtx* ctx) {
-    if (ctx == NULL || !ctx->localMedia) {
+    int hasPal = sessionHasPalette(ctx);
+    if (!hasPal) {
         return 0;
     }
-    return paletteShowDock(paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
+    return paletteShowDock(paletteShowLayer(hasPal, ctx->palettePose.visible,
                                             ctx->paletteArtReady, ctx->palettePose.alpha),
                            ctx->dockArtReady, ctx->dockSwapchain != XR_NULL_HANDLE);
 }

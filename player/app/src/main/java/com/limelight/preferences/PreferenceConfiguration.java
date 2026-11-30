@@ -145,6 +145,9 @@ public class PreferenceConfiguration {
     public static final String VR_SCREEN_POSE_PREF_STRING = "vr_screen_pose";
     // R1: Separate local-playback screen pose key so wide local poses never leak into PC streaming
     public static final String VR_LOCAL_SCREEN_POSE_PREF_STRING = "vr_local_screen_pose";
+    // Separate Dreama Host desktop-stream screen pose key so desktop placement stays isolated
+    // from both local films and Moonlight PC streaming.
+    public static final String VR_DREAMA_HOST_SCREEN_POSE_PREF_STRING = "vr_dreama_host_screen_pose";
     // Nor is this: the cell the environment grid was last left on. Legacy, and
     // only read now to move an old install onto the ids below.
     public static final String VR_ENVIRONMENT_PREF_STRING = "vr_environment";

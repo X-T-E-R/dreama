@@ -1482,7 +1482,10 @@ typedef enum {
     // (xr_pointer_geom.h): the pointer would go with it, so a short frame
     // never gives it up, as it never gave up the ray's own two quads, where
     // the models alone go early
-    OVERLAY_SLOT_MODELS_POINTER = 13
+    OVERLAY_SLOT_MODELS_POINTER = 13,
+    // Informational stats overlay quad (top-left of screen): droppable under
+    // tight layer limits ahead of essential UI (palette, session strip, video).
+    OVERLAY_SLOT_STATS = 14
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).

@@ -1015,4 +1015,13 @@
 #define SUBTITLE_AVOID_MARGIN_DEG    1.0f
 #define SUBTITLE_AVOID_HYST_DEG      1.0f
 
+// Session kind passed to nativeInit / nativeSetSessionKind:
+// MOONLIGHT keeps the legacy 7-button bar, cog panel, picker, and gamepad mode;
+// LOCAL_FILE and DREAMA_HOST share the VR Quick Palette, passthrough dimmer, wide screen bounds,
+// and palette top strip (transport dock vs session strip), while DREAMA_HOST keeps remote-desktop
+// mouse/scroll routing and excludes file-only danmaku, subtitles, transport bar, and VR180/360.
+#define SESSION_KIND_MOONLIGHT       0
+#define SESSION_KIND_LOCAL_FILE      1
+#define SESSION_KIND_DREAMA_HOST     2
+
 #endif

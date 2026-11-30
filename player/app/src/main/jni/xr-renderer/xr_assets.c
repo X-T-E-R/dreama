@@ -146,8 +146,8 @@ int createPointerSwapchain(XrCtx* ctx) {
                        &ctx->paletteSwapchain, &ctx->paletteImages, &ctx->paletteImageCount);
     createArtSwapchain(ctx, DIMMER_TEX, DIMMER_TEX, "create dimmer swapchain",
                        &ctx->dimmerSwapchain, &ctx->dimmerImages, &ctx->dimmerImageCount);
-    // R3: Lightweight ground-reference atlas (1024x1280, local playback only, 0 depth buffer)
-    if (ctx->localMedia) {
+    // R3: Lightweight ground-reference atlas (1024x1280, palette sessions only, 0 depth buffer)
+    if (sessionHasPalette(ctx)) {
         createArtSwapchain(ctx, GROUND_TEX_W, GROUND_TEX_H, "create ground ref swapchain",
                            &ctx->groundSwapchain, &ctx->groundImages, &ctx->groundImageCount);
     }
@@ -338,7 +338,7 @@ static void buildHandleArt(XrCtx* ctx) {
     // - [0..1024, 0..1024): 28 m x 28 m floor grid (1 m cells) with smooth radial fade out by 14 m
     // - [0..512, 1024..1280): soft floor contact glow + bright tapered under-screen bar
     // Both regions are Y-symmetric with zero alpha at borders and premultiplied RGBA8.
-    if (ctx->localMedia && ctx->groundSwapchain != XR_NULL_HANDLE) {
+    if (sessionHasPalette(ctx) && ctx->groundSwapchain != XR_NULL_HANDLE) {
         unsigned char* ground = calloc((size_t)GROUND_TEX_W * GROUND_TEX_H * 4, 1);
         if (ground != NULL) {
             const float halfM = SCREEN_GROUND_GRID_SIZE_M * 0.5f;
@@ -1209,8 +1209,38 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalMedia(JNIEnv* env, job
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx != NULL) {
         ctx->localMedia = on ? 1 : 0;
+        ctx->sessionKind = on ? SESSION_KIND_LOCAL_FILE : SESSION_KIND_MOONLIGHT;
         LOGI("local media %s: keyboard and gamepad buttons %s", on ? "on" : "off",
              on ? "hidden" : "shown");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetSessionKind(JNIEnv* env, jobject thiz,
+                                                                 jlong handle, jint kind) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        ctx->sessionKind = (kind == SESSION_KIND_LOCAL_FILE
+                            || kind == SESSION_KIND_DREAMA_HOST)
+                ? (int)kind : SESSION_KIND_MOONLIGHT;
+        ctx->localMedia = (ctx->sessionKind == SESSION_KIND_LOCAL_FILE) ? 1 : 0;
+        LOGI("session kind %d (localMedia=%d, palette=%d, remoteDesktop=%d)",
+             ctx->sessionKind, ctx->localMedia, sessionHasPalette(ctx),
+             sessionIsRemoteDesktop(ctx));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPerfOverlayVisible(JNIEnv* env, jobject thiz,
+                                                                        jlong handle,
+                                                                        jboolean visible) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        ctx->overlayVisible = visible ? 1 : 0;
     }
 }
 
@@ -1257,7 +1287,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadDock(JNIEnv* env, jobjec
                                                              jboolean scrub) {
     (void)thiz;
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !ctx->localMedia || sheet == NULL || ctx->dockSwapchainFailed) {
+    if (ctx == NULL || !sessionHasPalette(ctx) || sheet == NULL || ctx->dockSwapchainFailed) {
         return;
     }
     const unsigned char* px = (*env)->GetDirectBufferAddress(env, sheet);
@@ -1343,7 +1373,7 @@ JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeUploadStickBadge(JNIEnv* env, jobject thiz,
                                                                    jlong handle, jobject sheet) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !ctx->localMedia || sheet == NULL
+    if (ctx == NULL || !sessionHasPalette(ctx) || sheet == NULL
             || atomic_load_explicit(&ctx->stickBadgeSwapchainFailed, memory_order_relaxed)) {
         return;
     }

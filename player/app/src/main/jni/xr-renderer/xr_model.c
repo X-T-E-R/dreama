@@ -334,7 +334,7 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
                      handPressed(ctx, ctx->middleClickAction, hand),
                      ctx->menuBound && handPressed(ctx, ctx->menuAction, hand),
                      in->thumbPress);
-    in->paletteHold = ctx->localMedia
+    in->paletteHold = sessionHasPalette(ctx)
             && paletteShouldHoldHandPose(&ctx->palette, &ctx->palettePose, hand);
 }
 
@@ -382,7 +382,7 @@ static void poseHand(XrCtx* ctx, int hand, float dt) {
 void updateControllerModels(XrCtx* ctx) {
     int shown[HAND_COUNT] = { 0, 0 };
     int wantModels = ctx->modelOn
-            || (ctx->localMedia && paletteShouldShowControllers(&ctx->palette, &ctx->palettePose));
+            || (sessionHasPalette(ctx) && paletteShouldShowControllers(&ctx->palette, &ctx->palettePose));
     // Hands unless the setting asks for the controller or they could not be
     // made, where the controller stands in for them
     int useHands = !ctx->modelLookController && !ctx->handsFailed;

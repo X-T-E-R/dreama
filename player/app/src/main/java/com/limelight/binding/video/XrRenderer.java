@@ -672,7 +672,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                    boolean handTracking, int sharpenMode, int supersampleMode,
                                    boolean perfOverlay,
                                    boolean ambilight, int ambiLevel, boolean roomLight,
-                                   int envResTier, boolean localMedia,
+                                   int envResTier, int sessionKind,
                                    boolean startStereoLive, int initialSourceFormat,
                                    boolean depthAlignedEligible, boolean depthAlignedSetting,
                                    boolean liveDepthGated, float liveGateFps);
@@ -818,6 +818,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeUploadTransport(long ctx, ByteBuffer pixels);
     private native void nativeSetTransport(long ctx, boolean visible);
     private native void nativeSetLocalMedia(long ctx, boolean on);
+    private native void nativeSetSessionKind(long ctx, int sessionKind);
+    private native void nativeSetPerfOverlayVisible(long ctx, boolean visible);
     // depth3d G2: VR Quick Palette & passthrough dimmer native controls
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
     // Round the viewer the bar's controls drawn over the palette's top edge
@@ -909,6 +911,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private boolean depthThreadStarted;
     private boolean firstDepthCapturePending;
     private volatile boolean localMedia;
+    private volatile int sessionKind = SESSION_KIND_MOONLIGHT;
+    private volatile int initialEnvCell = -1;
+    private volatile boolean initialPassthroughDim;
     private volatile boolean depthAlignedEligible;
     // Zero-allocation timestamp matcher pairing ExoPlayer's video frame metadata
     // (ptsUs, releaseTimeNs) to SurfaceTexture.getTimestamp() on the render thread.
@@ -1109,9 +1114,72 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final long[] gatedIngestNs = new long[GATED_PENDING_MAX];
     private int gatedCount;
 
+    private boolean hasPalette() {
+        return sessionKind == SESSION_KIND_LOCAL_FILE || sessionKind == SESSION_KIND_DREAMA_HOST;
+    }
+
+    private boolean isDreamaHost() {
+        return sessionKind == SESSION_KIND_DREAMA_HOST;
+    }
+
     /** Before start(): this session plays a local file rather than a stream. */
     public void setLocalMedia(boolean on) {
         localMedia = on;
+        sessionKind = on ? SESSION_KIND_LOCAL_FILE : SESSION_KIND_MOONLIGHT;
+    }
+
+    /**
+     * Before start(): sets the session kind (SESSION_KIND_MOONLIGHT, SESSION_KIND_LOCAL_FILE,
+     * or SESSION_KIND_DREAMA_HOST). Keeps {@code localMedia} strictly true only for local files
+     * so file-only features (danmaku, subtitles, transport dock, local depth auto-convergence)
+     * never activate in streaming sessions while Dreama Host still receives the VR palette,
+     * cinema room, and screen controls.
+     */
+    public void setSessionKind(int kind) {
+        sessionKind = (kind == SESSION_KIND_LOCAL_FILE || kind == SESSION_KIND_DREAMA_HOST)
+                ? kind : SESSION_KIND_MOONLIGHT;
+        localMedia = (sessionKind == SESSION_KIND_LOCAL_FILE);
+    }
+
+    /**
+     * Before start(): overrides the starting environment cell (and optional passthrough dim)
+     * without reading or modifying the global Moonlight {@code vr_environment_id} pref.
+     */
+    public void setInitialEnvironment(int envCell, boolean passthroughDim) {
+        if (cellExists(envCell)) {
+            initialEnvCell = envCell;
+            initialPassthroughDim = passthroughDim && envCell == ENV_CELL_PASSTHROUGH;
+        }
+    }
+
+    /** Updates picture grading (brightness, contrast, gamma, saturation) live on any thread. */
+    public void setPicture(int[] picture) {
+        if (picture == null || picture.length < PICTURE_VALUES) {
+            return;
+        }
+        int[] copy = Arrays.copyOf(picture, PICTURE_VALUES);
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPicture(nativeCtx, copy);
+            }
+        }
+        PreferenceConfiguration p = prefConfig;
+        if (p != null) {
+            p.vrPicture = copy;
+        }
+    }
+
+    /** Shows or hides the in-headset performance stats overlay live on any thread. */
+    public void setPerfOverlayEnabled(boolean on) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPerfOverlayVisible(nativeCtx, on);
+            }
+        }
+        PreferenceConfiguration p = prefConfig;
+        if (p != null) {
+            p.enablePerfOverlay = on;
+        }
     }
 
     /**
@@ -1362,7 +1430,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void notifyPalettePlaybackStart() {
-        if (!localMedia) {
+        if (!hasPalette()) {
             return;
         }
         synchronized (nativeLock) {
@@ -1455,7 +1523,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setPassthroughDim(boolean dim) {
-        if (!localMedia) {
+        if (!hasPalette()) {
             return;
         }
         synchronized (nativeLock) {
@@ -1619,7 +1687,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setLocalEnvironment(int envCell, boolean passthroughDim) {
-        if (!localMedia || !cellExists(envCell)) {
+        if (!hasPalette() || !cellExists(envCell)) {
             return;
         }
         synchronized (localEnvLock) {
@@ -1867,6 +1935,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 DepthSize mapSize = depthRoute.size;
                 LimeLog.info("depth3d: depth route " + resolvedDepth.routeSummary()
                         + ", gen1 headset " + gen1 + ", local media " + localMedia
+                        + ", session kind " + sessionKind
                         + ", map " + mapSize
                         + " (" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
                         + "/" + android.os.Build.DEVICE + ")");
@@ -1884,7 +1953,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         prefs.vrHandTracking, prefs.vrSharpening, prefs.vrSupersampling,
                         prefs.enablePerfOverlay,
                         prefs.vrAmbilight, prefs.vrAmbilightLevel, prefs.vrRoomLight,
-                        prefs.vrEnvResTier, localMedia, initialStereoLive, initialSourceFormat,
+                        prefs.vrEnvResTier, sessionKind, initialStereoLive, initialSourceFormat,
                         depthAlignedEligible, prefs.vrDepthAligned,
                         // In nativeInit, before initGl plans the depth staging and the ring's memory
                         liveDepthGate != null, liveDepthGateFps);
@@ -1894,7 +1963,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     return;
                 }
 
-                nativeSetLocalMedia(nativeCtx, localMedia);
+                nativeSetSessionKind(nativeCtx, sessionKind);
                 if (liveDepthGate != null) {
                     // What was asked before the session was up
                     nativeSetDepthGating(nativeCtx, depthGatingOn);
@@ -1910,7 +1979,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     immersiveSent = true;
                 }
                 prefsContext = appContext;
-                if (!localMedia) {
+                if (sessionKind == SESSION_KIND_MOONLIGHT) {
                     int[] streamCells = com.limelight.local.stream.StreamSettingsMapper
                             .readVrStreamCells(prefsContext);
                     nativeSetStreamOptions(nativeCtx, streamCells[0], streamCells[1], streamCells[2]);
@@ -2608,7 +2677,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private boolean runFrameLoop(PreferenceConfiguration prefs) {
         float distance;
         float quadWidth;
-        if (localMedia) {
+        if (hasPalette()) {
             distance = prefs.vrLocalDistanceCm / 100.0f;
             quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
             // The nominal width kept with the stored placement, for the stick's distance to keep.
@@ -2691,7 +2760,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     pendingLocalEnvCell = -1;
                 }
             }
-            if (envReq >= 0 && localMedia) {
+            if (envReq >= 0 && hasPalette()) {
                 environmentChoice = envReq;
                 passthroughOn = envReq == ENV_CELL_PASSTHROUGH;
                 nativeSetPassthroughDim(nativeCtx, envDimReq && passthroughOn);
@@ -3016,33 +3085,42 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * screen.
      */
     private void startEnvironment(PreferenceConfiguration prefs) {
-        panels = new XrPanels(prefsContext, prefs.vrGamepadToggle, !localMedia, streamHostName, prefs);
+        panels = new XrPanels(prefsContext, prefs.vrGamepadToggle,
+                sessionKind == SESSION_KIND_MOONLIGHT, streamHostName, prefs);
 
         SharedPreferences saved = PreferenceManager.getDefaultSharedPreferences(prefsContext);
-        int id = saved.getInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING, -1);
-        if (id < 0) {
-            // An install from before the ids has a cell instead, which only
-            // means anything read against the layout it was written under. The
-            // old key is left where it is, since nothing costs less than a
-            // stale int and an older build can still start on it.
-            int legacy = saved.getInt(PreferenceConfiguration.VR_ENVIRONMENT_PREF_STRING, -1);
-            if (EnvironmentIds.idForLegacyCell(legacy) >= 0) {
-                id = EnvironmentIds.idForLegacyCell(legacy);
+        int cell;
+        boolean dimAtStart;
+        if (initialEnvCell >= 0 && cellExists(initialEnvCell)) {
+            cell = initialEnvCell;
+            dimAtStart = initialPassthroughDim && cell == ENV_CELL_PASSTHROUGH;
+        } else {
+            int id = saved.getInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING, -1);
+            if (id < 0) {
+                // An install from before the ids has a cell instead, which only
+                // means anything read against the layout it was written under. The
+                // old key is left where it is, since nothing costs less than a
+                // stale int and an older build can still start on it.
+                int legacy = saved.getInt(PreferenceConfiguration.VR_ENVIRONMENT_PREF_STRING, -1);
+                if (EnvironmentIds.idForLegacyCell(legacy) >= 0) {
+                    id = EnvironmentIds.idForLegacyCell(legacy);
+                    saved.edit()
+                            .putInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING, id)
+                            .apply();
+                }
+            }
+
+            cell = EnvironmentIds.startCell(id, prefs.vrPassthrough);
+            if (id >= 0 && EnvironmentIds.cellForId(id) < 0) {
+                // A photo or a room this build no longer has. Saying so once and
+                // writing the void back keeps it from being said every launch.
+                FileLog.event("environment id " + id + " is no longer offered, starting in the void");
                 saved.edit()
-                        .putInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING, id)
+                        .putInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING,
+                                EnvironmentIds.idForCell(cell))
                         .apply();
             }
-        }
-
-        int cell = EnvironmentIds.startCell(id, prefs.vrPassthrough);
-        if (id >= 0 && EnvironmentIds.cellForId(id) < 0) {
-            // A photo or a room this build no longer has. Saying so once and
-            // writing the void back keeps it from being said every launch.
-            FileLog.event("environment id " + id + " is no longer offered, starting in the void");
-            saved.edit()
-                    .putInt(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING,
-                            EnvironmentIds.idForCell(cell))
-                    .apply();
+            dimAtStart = prefs.vrPassthroughDim && cell == ENV_CELL_PASSTHROUGH;
         }
         environmentChoice = cell;
         passthroughOn = cell == ENV_CELL_PASSTHROUGH;
@@ -3071,7 +3149,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         };
         screenInchUnit = prefsContext.getString(R.string.vr_screen_unit_inch);
         screenReadoutCache.reset();
-        if (localMedia) {
+        if (hasPalette()) {
             stickBadgeRenderer = new com.limelight.local.StickBadgeRenderer(
                     prefsContext.getString(R.string.vr_badge_push_far),
                     prefsContext.getString(R.string.vr_badge_pull_near),
@@ -3117,8 +3195,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 BuildConfig.DEBUG && prefs.vrPaletteDebugPoke,
                 BuildConfig.DEBUG && prefs.vrPaletteDebugHandRaise,
                 BuildConfig.DEBUG && prefs.vrPaletteDebugHandPoke);
-        nativeSetPassthroughDim(nativeCtx, localMedia && prefs.vrPassthroughDim && passthroughOn);
-        if (localMedia && !initialStereoLive) {
+        nativeSetPassthroughDim(nativeCtx, hasPalette() && dimAtStart);
+        if (hasPalette() && !initialStereoLive) {
             stereoLive = false;
         }
         cylinderSupportedCached = nativeGetCylinderSupported(nativeCtx);
@@ -3778,35 +3856,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 inputListener.onVrExit();
             }
 
-            if (localMedia) {
+            if (hasPalette()) {
                 boolean adjusting = inputState[IN_ADJUST_ACTIVE] != 0.0f;
                 if (adjusting != screenAdjustActive) {
                     screenAdjustActive = adjusting;
                     inputListener.onVrScreenAdjustChanged(adjusting);
                 }
-                if (inputState[IN_LOCAL_PLAY_PAUSE] != 0.0f) {
-                    inputListener.onVrLocalPlayPause();
-                }
-                int seekSec = (int)inputState[IN_LOCAL_SEEK_SEC];
-                if (seekSec != 0) {
-                    inputListener.onVrLocalSeek(seekSec);
-                }
                 int bAct = (int)inputState[IN_LOCAL_B_ACTION];
                 if (bAct != 0) {
                     inputListener.onVrLocalBack(bAct);
                 }
-                if (inputState[IN_LOCAL_Y_DANMAKU] != 0.0f) {
-                    inputListener.onVrLocalToggleDanmaku();
-                }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
-                }
-                if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
-                    inputListener.onVrLocalSummonControls();
-                }
-                boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
-                if (dockNow != immersiveDock) {
-                    immersiveDock = dockNow;
                 }
                 boolean paletteDockNow = inputState[IN_PALETTE_DOCK] != 0.0f;
                 if (paletteDockNow != paletteDock) {
@@ -3842,93 +3903,112 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
                     inputListener.onVrPaletteLeftHandHint();
                 }
-                com.limelight.local.danmaku.DanmakuLiveScreenGeometry.dispatchInputState(
-                        inputState, lastReportedScreenGeom, inputListener);
-                float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
-                if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
-                    lastReportedContentPhi = contentPhi;
-                    inputListener.onVrContentDepthPhi(contentPhi);
-                }
                 int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
                 if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0
                         || ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession)) {
                     markDepthModelUnavailable();
                 }
-                if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
-                        && danmakuUnavailableNotified.compareAndSet(false, true)) {
-                    inputListener.onVrDanmakuUnavailable();
-                }
-                if (inputState[IN_SUBTITLE_UNAVAILABLE] != 0.0f
-                        && subtitleUnavailableNotified.compareAndSet(false, true)) {
-                    inputListener.onVrSubtitleUnavailable();
-                }
-                float yieldV = inputState[IN_TRANSPORT_YIELD_V];
-                if (Math.abs(yieldV - lastReportedTransportYieldV) >= 0.002f) {
-                    lastReportedTransportYieldV = yieldV;
-                    inputListener.onVrTransportYieldChanged(yieldV);
-                }
-                boolean dmActive = inputState[IN_DMZONE_ACTIVE] != 0.0f;
-                boolean dmHover = inputState[IN_DMZONE_HOVER] != 0.0f;
-                boolean dmSaved = inputState[IN_DMZONE_SAVED] != 0.0f;
-                boolean dmUndone = inputState[IN_DMZONE_UNDONE] != 0.0f;
-                int dmAxis = (int)inputState[IN_DMZONE_AXIS];
-                int dmOvhTenths = (int)inputState[IN_DMZONE_OVERHANG_TENTHS];
-                int dmGapTenths = (int)inputState[IN_DMZONE_GAP_TENTHS];
-                int dmRows = (int)inputState[IN_DMZONE_ROWS];
-                int dmEffPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
-                int dmClampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
-                boolean dmSurroundManual = inputState[IN_DMZONE_SURROUND_MANUAL] != 0.0f;
-                int dmSurroundAzTenths = (int)inputState[IN_DMZONE_SURROUND_AZ_TENTHS];
-                int dmSurroundElevTenths = (int)inputState[IN_DMZONE_SURROUND_ELEV_TENTHS];
-                int dmSurroundRadiusCm = (int)inputState[IN_DMZONE_SURROUND_RADIUS_CM];
-                boolean dmSurroundReset = inputState[IN_DMZONE_SURROUND_RESET] != 0.0f;
-                boolean isSurroundEvent = dmEffPos == DANMAKU_POS_SURROUND
-                        || dmAxis == DMZONE_AXIS_SURROUND_POS
-                        || dmAxis == DMZONE_AXIS_SURROUND_DIST
-                        || dmSurroundReset;
-                if (isSurroundEvent) {
-                    boolean surChanged = dmActive != lastDmZoneActive
-                            || dmHover != lastDmZoneHover
-                            || dmSaved || dmUndone || dmSurroundReset
-                            || (dmActive && (dmAxis != lastDmZoneAxis
-                                    || dmSurroundManual != lastDmSurroundManual
-                                    || dmSurroundAzTenths != lastDmSurroundAzTenths
-                                    || dmSurroundElevTenths != lastDmSurroundElevTenths
-                                    || dmSurroundRadiusCm != lastDmSurroundRadiusCm));
-                    if (surChanged) {
-                        lastDmZoneActive = dmActive;
-                        lastDmZoneHover = dmHover;
-                        lastDmZoneAxis = dmAxis;
-                        lastDmSurroundManual = dmSurroundManual;
-                        lastDmSurroundAzTenths = dmSurroundAzTenths;
-                        lastDmSurroundElevTenths = dmSurroundElevTenths;
-                        lastDmSurroundRadiusCm = dmSurroundRadiusCm;
-                        inputListener.onVrSurroundDanmakuDrag(
-                                dmActive, dmAxis, dmSurroundManual,
-                                dmSurroundAzTenths / 10.0f,
-                                dmSurroundElevTenths / 10.0f,
-                                dmSurroundRadiusCm / 100.0f,
-                                dmSaved, dmUndone, dmHover, dmSurroundReset);
+                if (localMedia) {
+                    if (inputState[IN_LOCAL_PLAY_PAUSE] != 0.0f) {
+                        inputListener.onVrLocalPlayPause();
                     }
-                } else {
-                    boolean dmChanged = dmActive != lastDmZoneActive
-                            || dmHover != lastDmZoneHover
-                            || dmSaved || dmUndone
-                            || (dmActive && (dmAxis != lastDmZoneAxis
-                                    || dmOvhTenths != lastDmZoneOvhTenths
-                                    || dmGapTenths != lastDmZoneGapTenths
-                                    || dmRows != lastDmZoneRows));
-                    if (dmChanged) {
-                        lastDmZoneActive = dmActive;
-                        lastDmZoneHover = dmHover;
-                        lastDmZoneAxis = dmAxis;
-                        lastDmZoneOvhTenths = dmOvhTenths;
-                        lastDmZoneGapTenths = dmGapTenths;
-                        lastDmZoneRows = dmRows;
-                        inputListener.onVrDanmakuZoneDrag(
-                                dmActive, dmAxis,
-                                dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
-                                dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
+                    int seekSec = (int)inputState[IN_LOCAL_SEEK_SEC];
+                    if (seekSec != 0) {
+                        inputListener.onVrLocalSeek(seekSec);
+                    }
+                    if (inputState[IN_LOCAL_Y_DANMAKU] != 0.0f) {
+                        inputListener.onVrLocalToggleDanmaku();
+                    }
+                    if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
+                        inputListener.onVrLocalSummonControls();
+                    }
+                    boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
+                    if (dockNow != immersiveDock) {
+                        immersiveDock = dockNow;
+                    }
+                    com.limelight.local.danmaku.DanmakuLiveScreenGeometry.dispatchInputState(
+                            inputState, lastReportedScreenGeom, inputListener);
+                    float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
+                    if (Math.abs(contentPhi - lastReportedContentPhi) >= 0.01f) {
+                        lastReportedContentPhi = contentPhi;
+                        inputListener.onVrContentDepthPhi(contentPhi);
+                    }
+                    if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
+                            && danmakuUnavailableNotified.compareAndSet(false, true)) {
+                        inputListener.onVrDanmakuUnavailable();
+                    }
+                    if (inputState[IN_SUBTITLE_UNAVAILABLE] != 0.0f
+                            && subtitleUnavailableNotified.compareAndSet(false, true)) {
+                        inputListener.onVrSubtitleUnavailable();
+                    }
+                    float yieldV = inputState[IN_TRANSPORT_YIELD_V];
+                    if (Math.abs(yieldV - lastReportedTransportYieldV) >= 0.002f) {
+                        lastReportedTransportYieldV = yieldV;
+                        inputListener.onVrTransportYieldChanged(yieldV);
+                    }
+                    boolean dmActive = inputState[IN_DMZONE_ACTIVE] != 0.0f;
+                    boolean dmHover = inputState[IN_DMZONE_HOVER] != 0.0f;
+                    boolean dmSaved = inputState[IN_DMZONE_SAVED] != 0.0f;
+                    boolean dmUndone = inputState[IN_DMZONE_UNDONE] != 0.0f;
+                    int dmAxis = (int)inputState[IN_DMZONE_AXIS];
+                    int dmOvhTenths = (int)inputState[IN_DMZONE_OVERHANG_TENTHS];
+                    int dmGapTenths = (int)inputState[IN_DMZONE_GAP_TENTHS];
+                    int dmRows = (int)inputState[IN_DMZONE_ROWS];
+                    int dmEffPos = (int)inputState[IN_DMZONE_EFFECTIVE_POS];
+                    int dmClampMask = (int)inputState[IN_DMZONE_CLAMP_MASK];
+                    boolean dmSurroundManual = inputState[IN_DMZONE_SURROUND_MANUAL] != 0.0f;
+                    int dmSurroundAzTenths = (int)inputState[IN_DMZONE_SURROUND_AZ_TENTHS];
+                    int dmSurroundElevTenths = (int)inputState[IN_DMZONE_SURROUND_ELEV_TENTHS];
+                    int dmSurroundRadiusCm = (int)inputState[IN_DMZONE_SURROUND_RADIUS_CM];
+                    boolean dmSurroundReset = inputState[IN_DMZONE_SURROUND_RESET] != 0.0f;
+                    boolean isSurroundEvent = dmEffPos == DANMAKU_POS_SURROUND
+                            || dmAxis == DMZONE_AXIS_SURROUND_POS
+                            || dmAxis == DMZONE_AXIS_SURROUND_DIST
+                            || dmSurroundReset;
+                    if (isSurroundEvent) {
+                        boolean surChanged = dmActive != lastDmZoneActive
+                                || dmHover != lastDmZoneHover
+                                || dmSaved || dmUndone || dmSurroundReset
+                                || (dmActive && (dmAxis != lastDmZoneAxis
+                                        || dmSurroundManual != lastDmSurroundManual
+                                        || dmSurroundAzTenths != lastDmSurroundAzTenths
+                                        || dmSurroundElevTenths != lastDmSurroundElevTenths
+                                        || dmSurroundRadiusCm != lastDmSurroundRadiusCm));
+                        if (surChanged) {
+                            lastDmZoneActive = dmActive;
+                            lastDmZoneHover = dmHover;
+                            lastDmZoneAxis = dmAxis;
+                            lastDmSurroundManual = dmSurroundManual;
+                            lastDmSurroundAzTenths = dmSurroundAzTenths;
+                            lastDmSurroundElevTenths = dmSurroundElevTenths;
+                            lastDmSurroundRadiusCm = dmSurroundRadiusCm;
+                            inputListener.onVrSurroundDanmakuDrag(
+                                    dmActive, dmAxis, dmSurroundManual,
+                                    dmSurroundAzTenths / 10.0f,
+                                    dmSurroundElevTenths / 10.0f,
+                                    dmSurroundRadiusCm / 100.0f,
+                                    dmSaved, dmUndone, dmHover, dmSurroundReset);
+                        }
+                    } else {
+                        boolean dmChanged = dmActive != lastDmZoneActive
+                                || dmHover != lastDmZoneHover
+                                || dmSaved || dmUndone
+                                || (dmActive && (dmAxis != lastDmZoneAxis
+                                        || dmOvhTenths != lastDmZoneOvhTenths
+                                        || dmGapTenths != lastDmZoneGapTenths
+                                        || dmRows != lastDmZoneRows));
+                        if (dmChanged) {
+                            lastDmZoneActive = dmActive;
+                            lastDmZoneHover = dmHover;
+                            lastDmZoneAxis = dmAxis;
+                            lastDmZoneOvhTenths = dmOvhTenths;
+                            lastDmZoneGapTenths = dmGapTenths;
+                            lastDmZoneRows = dmRows;
+                            inputListener.onVrDanmakuZoneDrag(
+                                    dmActive, dmAxis,
+                                    dmOvhTenths / 10.0f, dmGapTenths / 10.0f, dmRows,
+                                    dmSaved, dmUndone, dmHover, dmEffPos, dmClampMask);
+                        }
                     }
                 }
             }
@@ -3959,6 +4039,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 PreferenceConfiguration.saveLocalScreenDimensions(
                         PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM,
                         nominalW);
+                if (prefConfig != null) {
+                    setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalW);
+                }
+            } else if (isDreamaHost()) {
+                // Dreama Host persists its desktop screen dimensions through onVrScreenDimensionsSaved
+                // into its own per-kind prefs, keeping both local films and Moonlight isolated.
+                float nominalW = inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f;
                 if (prefConfig != null) {
                     setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalW);
                 }
@@ -4435,10 +4522,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         click.release();
     }
 
-    // G1: Draws & uploads the 256x256 controller stick badge strictly on local playback
+    // G1: Draws & uploads the 256x256 controller stick badge in palette sessions
     // and only when quantized stick deflection or limit mask changes (zero render-thread allocs).
     private void updateStickBadge() {
-        if (!localMedia || stickBadgeRenderer == null
+        if (!hasPalette() || stickBadgeRenderer == null
                 || inputState[IN_STICK_BADGE_VISIBLE] == 0.0f) {
             return;
         }
@@ -4462,7 +4549,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             noticeTexts[slot] = notice;
             nativePushNotice(nativeCtx, TOAST_TEXT, slot);
         }
-        if (localMedia && inputState[IN_ADJUST_ACTIVE] != 0.0f
+        if (hasPalette() && inputState[IN_ADJUST_ACTIVE] != 0.0f
                 && toast != null && prefsContext != null) {
             int axis = (int)inputState[IN_ADJUST_AXIS];
             int fovTenths = (int)inputState[IN_ADJUST_FOV_TENTHS];
@@ -4909,13 +4996,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             return;
         }
 
-        boolean hasExplicitPitch = localMedia && prefConfig != null && prefConfig.vrScreenFaceViewer
+        boolean hasExplicitPitch = hasPalette() && prefConfig != null && prefConfig.vrScreenFaceViewer
                 && !EnvironmentIds.isRoomCell(environmentChoice);
         String encoded = ScreenReadout.formatSavedPose(inputState, IN_POSE, hasExplicitPitch,
                 inputState, IN_POSE_FACE_REF, inputState, IN_POSE_NEAR);
-        String key = localMedia
-                ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
-                : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
+        String key;
+        if (localMedia) {
+            key = PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING;
+        } else if (isDreamaHost()) {
+            key = PreferenceConfiguration.VR_DREAMA_HOST_SCREEN_POSE_PREF_STRING;
+        } else {
+            key = PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
+        }
 
         android.content.SharedPreferences.Editor editor =
                 PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
@@ -4942,6 +5034,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (saved == null) {
                 saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
             }
+        } else if (isDreamaHost()) {
+            saved = prefs.getString(PreferenceConfiguration.VR_DREAMA_HOST_SCREEN_POSE_PREF_STRING, null);
         } else {
             saved = prefs.getString(PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING, null);
         }

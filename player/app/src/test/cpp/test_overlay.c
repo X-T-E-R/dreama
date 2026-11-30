@@ -12194,6 +12194,124 @@ static void testFlatModeDockLayerBudget(void) {
     }
 }
 
+// Dreama Host streaming frame layer budget & drop policy:
+// No transport bar, no danmaku, no subtitles; adds the palette, optional session
+// strip (dockSwapchain), models/ray, stats overlay, toast, and optional grip-adjust
+// floor/badge layers. Verifies every realistic state stays strictly <= 16 layers
+// and checks the exact production drop order under tighter hardware caps.
+static void testDreamaHostLayerBudgetAndDropPolicy(void) {
+    typedef struct {
+        int roomOrDimmer;       // 1: cinema room projection OR passthrough dimmer
+        int groundRef;          // 2: floor grid + contact glow (outside room during grip adjust)
+        int glow;               // 1: optional ambilight
+        int videoEyes;          // 2: stereo L+R desktop picture
+        int statsOverlay;       // 1: optional perf stats overlay
+        int palette;            // 1: VR Quick Palette
+        int sessionStrip;       // 1: optional HostSessionStrip in dockSwapchain
+        int modelsCarryPointer; // 1: single models+ray projection layer; 0: bare models + 2 pointer quads
+        int stickBadge;         // 1: grip+stick adjust badge (outside room)
+        int toast;              // 1: toast or screen-adjust readout
+    } HostFrameDesc;
+
+    const HostFrameDesc cases[4] = {
+        // 0. Steady cinema room + palette + session strip + stats + models/pointer + toast = 9 layers
+        { 1, 0, 1, 2, 1, 1, 1, 1, 0, 1 },
+        // 1. Steady cinema room with quad pointer fallback (models + beam + dot) = 11 layers
+        { 1, 0, 1, 2, 1, 1, 1, 0, 0, 1 },
+        // 2. Passthrough + dimmer + grip adjust (groundRef + stickBadge + readout) + integrated pointer = 12 layers
+        { 1, 1, 1, 2, 1, 1, 1, 1, 1, 1 },
+        // 3. Absolute worst case: passthrough + dimmer + grip adjust + quad pointer fallback = 14 layers
+        { 1, 1, 1, 2, 1, 1, 1, 0, 1, 1 },
+    };
+    const int expectedRaw[4] = { 9, 11, 12, 14 };
+
+    for (int ci = 0; ci < 4; ci++) {
+        const HostFrameDesc* d = &cases[ci];
+        int slots[20];
+        int n = 0;
+        int roomIdx = -1, gGridIdx = -1, gGlowIdx = -1, videoLIdx = -1, videoRIdx = -1;
+        int statsIdx = -1, palIdx = -1, stripIdx = -1, modelsIdx = -1, badgeIdx = -1;
+        int beamIdx = -1, dotIdx = -1, toastIdx = -1;
+
+        if (d->roomOrDimmer) { roomIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+        if (d->groundRef) {
+            gGridIdx = n; slots[n++] = OVERLAY_SLOT_GROUND_GRID;
+            gGlowIdx = n; slots[n++] = OVERLAY_SLOT_GROUND_GLOW;
+        }
+        if (d->glow) slots[n++] = OVERLAY_SLOT_OTHER;
+        if (d->videoEyes >= 1) { videoLIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+        if (d->videoEyes >= 2) { videoRIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+        if (d->statsOverlay) { statsIdx = n; slots[n++] = OVERLAY_SLOT_STATS; }
+        if (d->palette) {
+            palIdx = n; slots[n++] = OVERLAY_SLOT_OTHER;
+            if (d->sessionStrip) { stripIdx = n; slots[n++] = OVERLAY_SLOT_OTHER; }
+        }
+        modelsIdx = n;
+        slots[n++] = d->modelsCarryPointer ? OVERLAY_SLOT_MODELS_POINTER : OVERLAY_SLOT_MODELS;
+        if (d->stickBadge) { badgeIdx = n; slots[n++] = OVERLAY_SLOT_STICK_BADGE; }
+        if (!d->modelsCarryPointer) {
+            beamIdx = n; slots[n++] = OVERLAY_SLOT_OTHER;
+            dotIdx = n; slots[n++] = OVERLAY_SLOT_OTHER;
+        }
+        if (d->toast) { toastIdx = n; slots[n++] = OVERLAY_SLOT_TOAST; }
+
+        CHECK(n == expectedRaw[ci]);
+        CHECK(n <= OVERLAY_HARD_MAX_LAYERS);
+
+        // Against the 16-layer hardware ceiling, ZERO layers need to be dropped in any Dreama Host frame.
+        int keep[20];
+        int kept = overlayApplyLayerBudget(slots, n, OVERLAY_HARD_MAX_LAYERS, keep);
+        CHECK(kept == n);
+        for (int i = 0; i < n; i++) {
+            CHECK(keep[i] == 1);
+        }
+
+        // Verify drop policy against tighter runtime caps on the worst-case frame (14 layers):
+        // Drop order must be: toast -> groundGlow -> groundGrid -> bareModels -> statsOverlay -> stickBadge,
+        // while ALWAYS keeping room/dimmer, video L+R, palette, session strip, and pointer!
+        if (ci == 3) {
+            // Cap 13: drops toast only
+            CHECK(overlayApplyLayerBudget(slots, n, 13, keep) == 13);
+            CHECK(keep[toastIdx] == 0);
+            CHECK(keep[gGlowIdx] == 1 && keep[gGridIdx] == 1 && keep[modelsIdx] == 1
+                  && keep[statsIdx] == 1 && keep[badgeIdx] == 1);
+
+            // Cap 11: drops toast, groundGlow, groundGrid
+            CHECK(overlayApplyLayerBudget(slots, n, 11, keep) == 11);
+            CHECK(keep[toastIdx] == 0 && keep[gGlowIdx] == 0 && keep[gGridIdx] == 0);
+            CHECK(keep[modelsIdx] == 1 && keep[statsIdx] == 1 && keep[badgeIdx] == 1);
+
+            // Cap 10: also drops bare controller models (beam & dot quads remain!)
+            CHECK(overlayApplyLayerBudget(slots, n, 10, keep) == 10);
+            CHECK(keep[modelsIdx] == 0 && keep[beamIdx] == 1 && keep[dotIdx] == 1);
+            CHECK(keep[statsIdx] == 1 && keep[badgeIdx] == 1);
+
+            // Cap 9: also drops stats overlay (palette, session strip, video, room, pointer remain!)
+            CHECK(overlayApplyLayerBudget(slots, n, 9, keep) == 9);
+            CHECK(keep[statsIdx] == 0 && keep[badgeIdx] == 1);
+            CHECK(keep[roomIdx] == 1 && keep[videoLIdx] == 1 && keep[videoRIdx] == 1
+                  && keep[palIdx] == 1 && keep[stripIdx] == 1
+                  && keep[beamIdx] == 1 && keep[dotIdx] == 1);
+
+            // Cap 8: also drops stick badge; essential layers still intact
+            CHECK(overlayApplyLayerBudget(slots, n, 8, keep) == 8);
+            CHECK(keep[badgeIdx] == 0);
+            CHECK(keep[roomIdx] == 1 && keep[videoLIdx] == 1 && keep[videoRIdx] == 1
+                  && keep[palIdx] == 1 && keep[stripIdx] == 1
+                  && keep[beamIdx] == 1 && keep[dotIdx] == 1);
+        }
+
+        // Verify integrated models-with-pointer is NEVER dropped even under a tight cap (case 2: 12 -> 8)
+        if (ci == 2) {
+            CHECK(overlayApplyLayerBudget(slots, n, 8, keep) == 8);
+            CHECK(keep[toastIdx] == 0 && keep[gGlowIdx] == 0 && keep[gGridIdx] == 0
+                  && keep[statsIdx] == 0);
+            CHECK(keep[modelsIdx] == 1 && keep[palIdx] == 1 && keep[stripIdx] == 1
+                  && keep[videoLIdx] == 1 && keep[videoRIdx] == 1 && keep[roomIdx] == 1);
+        }
+    }
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -12254,5 +12372,6 @@ int main(void) {
     testSurroundBandLevelledAtHeadYaw();
     testNearScreenOverlaysSitOnTheScreenPlane();
     testFlatModeDockLayerBudget();
+    testDreamaHostLayerBudgetAndDropPolicy();
     return checksDone("xr_overlay");
 }
