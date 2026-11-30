@@ -1478,4 +1478,36 @@
     <!-- In place of the hint while the 显示 panel has the controller model off; neither chip is
          chosen then, and either switches the model back on -->
     <string name="vr_palette_hand_mode_model_off_hint">手柄模型已在显示面板关闭，点开或关恢复显示</string>
+
+    <!-- Dreama Host VR palette & session strip -->
+    <string name="vr_palette_tab_comfort">舒适</string>
+    <string name="vr_palette_tab_stream">串流</string>
+    <string name="vr_palette_row_convergence">会聚</string>
+    <string name="vr_palette_row_depth_source">深度来源</string>
+    <string name="vr_palette_row_room_style">影院房间</string>
+    <string name="vr_palette_room_home_theater">家庭影院</string>
+    <string name="vr_palette_room_grand_cinema">巨幕影厅</string>
+    <string name="vr_palette_room_synthwave">霓虹空间</string>
+    <string name="vr_palette_host_gesture_hint">指着画面按住握把，再推右摇杆：前后调远近 · 左右调大小</string>
+    <string name="vr_palette_row_brightness">亮度</string>
+    <string name="vr_palette_row_contrast">对比度</string>
+    <string name="vr_palette_row_gamma">伽马</string>
+    <string name="vr_palette_row_saturation">饱和度</string>
+    <string name="vr_palette_picture_default">原样</string>
+    <string name="vr_palette_row_depth_align">深度对齐</string>
+    <string name="vr_palette_align_exact">逐帧</string>
+    <string name="vr_palette_align_low_latency">低延迟</string>
+    <string name="vr_palette_row_stats_overlay">统计信息</string>
+    <string name="vr_palette_row_connection">连接状态</string>
+    <string name="vr_palette_action_disconnect">断开连接</string>
+    <string name="vr_palette_action_disconnect_sub">返回投屏页</string>
+    <string name="vr_palette_depth_src_mac">Mac 深度</string>
+    <string name="vr_palette_depth_src_crossfade">Mac 深度 · 切换中</string>
+    <string name="vr_palette_depth_src_device">本机模型</string>
+    <string name="vr_palette_depth_src_loading">本机模型加载中…</string>
+    <string name="vr_palette_depth_src_off">已关闭</string>
+    <string name="vr_palette_depth_align_mac_only_toast">深度对齐已保存，使用 Mac 深度时生效</string>
+    <string name="vr_host_strip_disconnect">断开</string>
+    <string name="vr_host_strip_reconnecting">正在重连…</string>
+    <string name="vr_host_strip_connecting">正在连接…</string>
 </resources>

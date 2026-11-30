@@ -4,16 +4,37 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
 import com.limelight.LimeLog
 import com.limelight.R
+import com.limelight.binding.video.DepthPresets
+import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrLeakDiagnostics
 import com.limelight.binding.video.XrRenderer
 import com.limelight.binding.video.XrShared
 import com.limelight.binding.video.XrStartFailure
+import com.limelight.headset.Headsets
+import com.limelight.local.DreamaHostPaletteStore
+import com.limelight.local.DreamaHostPaletteStrings
+import com.limelight.local.DreamaHostUiState
+import com.limelight.local.HostConnectionQuality
+import com.limelight.local.HostDepthSourceStatus
+import com.limelight.local.HostSessionStrip
+import com.limelight.local.PaletteController
+import com.limelight.local.PaletteDrainedInput
+import com.limelight.local.PaletteEnvironment
+import com.limelight.local.PaletteInputMailbox
+import com.limelight.local.PaletteRenderer
+import com.limelight.local.PaletteSaveDebouncer
+import com.limelight.local.PaletteSessionKind
+import com.limelight.local.PaletteStore
+import com.limelight.local.PaletteStrings
+import com.limelight.local.VideoPaletteOverrides
+import com.limelight.local.applyDrainedPaletteInput
 import com.limelight.local.dreamahost.AudioDelayController
 import com.limelight.local.dreamahost.AudioPacket
 import com.limelight.local.dreamahost.ControlMessage
@@ -53,7 +74,14 @@ import com.limelight.local.dreamahost.gatingWanted
 import com.limelight.local.dreamahost.toLabel
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.stream.AndroidPrefsStore
+import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.PrefsStore
+import com.limelight.local.stream.StreamSettingsMapper
 import com.limelight.preferences.PreferenceConfiguration
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -96,16 +124,48 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + crashHandler)
     private val lock = Any()
 
-    // Under lock
-    private var renderer: XrRenderer? = null
+    // Written under lock; @Volatile so render-thread callbacks read lock-free.
+    @Volatile private var renderer: XrRenderer? = null
     private var decoder: HostVideoDecoder? = null
     private var audio: HostAudioPlayer? = null
     @Volatile private var destroyed = false
 
     private lateinit var endpoint: DreamaHostEndpoint
     private var hostName = ""
-    private lateinit var settings: DreamaHostSettings
+    @Volatile private lateinit var settings: DreamaHostSettings
+    private lateinit var prefsStore: PrefsStore
     private var decoders: DecoderSupport = DecoderSupport.ALL
+
+    // In-headset VR quick palette & session strip (dedicated worker thread, zero render-thread allocs)
+    private val paletteMailbox = PaletteInputMailbox()
+    private val paletteDrained = PaletteDrainedInput()
+    private val paletteSaveDebouncer = PaletteSaveDebouncer()
+    private val pendingHostUiSave = AtomicReference<DreamaHostUiState?>(null)
+    private val disconnectTriggered = AtomicBoolean(false)
+    @Volatile private var paletteWorkerClosed = false
+    @Volatile private var paletteOnRightHandUi = false
+    @Volatile private var paletteDepthModelName: String? = null
+    @Volatile private var stereoLiveUi = true
+    private var paletteThread: HandlerThread? = null
+    @Volatile private var paletteHandler: Handler? = null
+    private var palette: PaletteController? = null
+    private var paletteRenderer: PaletteRenderer? = null
+    private var sessionStrip: HostSessionStrip? = null
+    private var lastPaletteRowMask = -1
+    private var stripHotDisconnectRender = false
+    private var stripDimFallbackRender = false
+    @Volatile private var stripHotDisconnectWorker = false
+    @Volatile private var stripDimFallbackWorker = false
+    private var stripTelemetrySub = ""
+    private var stripTelemetryQuality = HostConnectionQuality.GOOD
+    @Volatile private var reconnectingUi = false
+    private var lastDecodedFps = 0.0
+    private val paletteDrainTask = Runnable { drainPaletteOnWorker() }
+    private val paletteDebounceSaveTask = Runnable { flushDebouncedPaletteSaveOnWorker() }
+    private val stripRedrawTask = Runnable {
+        val r = renderer ?: return@Runnable
+        redrawSessionStripOnWorker(r)
+    }
 
     @Volatile private var session: DreamaHostSession? = null
     /** The session that reached STREAM_STARTED; its later end is handled from its state. */
@@ -171,7 +231,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         endpoint = DreamaHostEndpoint(address, intent.getIntExtra(EXTRA_PORT, DreamaProtocol.DEFAULT_CONTROL_PORT),
             intent.getStringExtra(EXTRA_HOST_ID))
         hostName = intent.getStringExtra(EXTRA_NAME).orEmpty()
-        settings = DreamaHostSettings.read(AndroidPrefsStore.defaultPrefs(this))
+        prefsStore = AndroidPrefsStore.defaultPrefs(applicationContext)
+        settings = DreamaHostSettings.read(prefsStore)
         LibraryScanner.acquirePlaybackHold(playbackToken)
         scope.launch { connectAndStart(first = true) }
     }
@@ -234,6 +295,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         streamingSession = s
         streamStartedAtMs = SystemClock.uptimeMillis()
         connected = true
+        reconnectingUi = false
         depthCore?.let {
             it.connected = true
             it.depthRequested = st.hasDepth
@@ -269,6 +331,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             } else {
                 renderer?.showNotice(getString(R.string.dreama_connected_to, hostName), null)
             }
+            pushHostTelemetryToPalette()
         }
         // An end that came in before this point was not handled by handleState (not streaming yet).
         (s.state.value as? SessionState.Ended)?.let { onStreamingEnded(s, it.reason) }
@@ -297,11 +360,35 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     /** Off the main thread: start() waits for the OpenXR session. */
     private fun startRenderer(st: StreamInfo) {
         val prefs = PreferenceConfiguration.readPreferences(applicationContext)
+        val ui = DreamaHostPaletteStore.read(prefsStore, Headsets.profile(), prefs.vrDepthModel)
+        val defaultConvPct = PreferenceConfiguration.defaultConvergence(prefs.vrDepthModel).coerceIn(10, 90)
+        val defaultSepUnits = PreferenceConfiguration.defaultSeparation(prefs.vrDepthModel)
+        val flatW = ScreenReadout.flatWidthMeters(ui.screenFovDeg, ui.screenDistM)
+
         prefs.enableVrMode = true
         prefs.width = st.width
         prefs.height = st.height
         prefs.fps = st.fps
         prefs.vrDepthMode = XrShared.DEPTH_MODE_MODEL
+        prefs.vrLocalDistanceCm = ScreenReadout.clampLocalDistCm((ui.screenDistM * 100f).roundToInt())
+        prefs.vrLocalScreenSizeCm = ScreenReadout.clampLocalSizeCm((flatW * 100f).roundToInt())
+        prefs.vrLocalNominalWidthMm = (ui.screenNominalWidthM * 1000f).roundToInt().coerceAtLeast(0)
+        prefs.vrCurvature = ui.screenCurvaturePct
+        prefs.vrPicture = ui.pictureArray()
+        prefs.vrConvergence = ui.convergencePct
+        prefs.vrDepthScale = ui.depthLayer.depthScale
+        prefs.vrStereoSeparation = when (ui.depthStrength) {
+            DepthStrength.OFF -> 0
+            DepthStrength.SOFT -> DepthPresets.value(DepthPresets.COMFORT, defaultSepUnits)
+            DepthStrength.STANDARD -> DepthPresets.value(DepthPresets.BALANCED, defaultSepUnits)
+            DepthStrength.STRONG -> DepthPresets.value(DepthPresets.STRONG, defaultSepUnits)
+        }
+        prefs.vrPaletteOnRightHand = ui.paletteOnRightHand
+        prefs.vrPassthroughDim = ui.passthroughDim
+        paletteOnRightHandUi = ui.paletteOnRightHand
+        paletteDepthModelName = prefs.vrDepthModel
+        stereoLiveUi = ui.depthStrength != DepthStrength.OFF
+
         val macDepth = settings.depthSource == DreamaDepthSource.MAC && st.hasDepth
         if (macDepth) {
             // Mac depth is cheap here: take every map the Mac sends (up to the renderer's top rate).
@@ -317,30 +404,34 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             st.hasDepth)?.let { LimeLog.warning("$TAG $it") }
 
         val r = XrRenderer()
-        r.setLocalMedia(false)
+        r.setSessionKind(XrShared.SESSION_KIND_DREAMA_HOST)
+        r.setInitialEnvironment(ui.envCell(), ui.passthroughDim)
+        r.setInitialStereoLive(ui.depthStrength != DepthStrength.OFF)
         r.setStreamHostName(hostName)
         r.setInputListener(this)
         r.setSessionListener(this)
         if (macDepth) {
-            if (settings.depthAlign == DreamaDepthAlign.EXACT) {
-                // 逐帧: frames that carry a Mac depth wait in the renderer's ring for it (xr_depthalign.h)
-                val frameNs = 1_000_000_000L / maxOf(1, st.fps)
-                val est = HoldBoundEstimator(frameNs)
-                holdBound = est
-                gatedMode = true
-                r.setLiveDepthGate(object : XrRenderer.LiveDepthGate {
-                    override fun frameNeedsDepth(ptsUs: Long): Boolean =
-                        depthCore?.frameNeedsDepth(ptsUs) ?: false
+            // Always wire the live depth gate when Mac depth is active so toggling
+            // 「深度对齐：逐帧 / 低延迟」 in the palette takes effect live without reconnecting.
+            val frameNs = 1_000_000_000L / maxOf(1, st.fps)
+            val est = HoldBoundEstimator(frameNs)
+            holdBound = est
+            gatedMode = true
+            r.setLiveDepthGate(object : XrRenderer.LiveDepthGate {
+                override fun frameNeedsDepth(ptsUs: Long): Boolean =
+                    depthCore?.frameNeedsDepth(ptsUs) ?: false
 
-                    override fun depthState(ptsUs: Long): Int =
-                        depthCore?.depthState(ptsUs) ?: XrRenderer.LiveDepthGate.GONE
+                override fun depthState(ptsUs: Long): Int =
+                    depthCore?.depthState(ptsUs) ?: XrRenderer.LiveDepthGate.GONE
 
-                    override fun wantsDeviceDepth(): Boolean =
-                        depthCore?.let { it.source != HostDepthHealth.Source.HOST } ?: false
-                }, st.fps.toFloat())
-                r.setDepthHoldBoundNs(est.boundNs)
-                r.setDepthGating(true)
-                gatingOn = true
+                override fun wantsDeviceDepth(): Boolean =
+                    depthCore?.let { it.source != HostDepthHealth.Source.HOST } ?: false
+            }, st.fps.toFloat())
+            r.setDepthHoldBoundNs(est.boundNs)
+            val exactOn = settings.depthAlign == DreamaDepthAlign.EXACT
+            r.setDepthGating(exactOn)
+            gatingOn = exactOn
+            if (exactOn) {
                 LimeLog.info("$TAG depth align exact: hold bound ${est.boundNs / 1_000_000} ms to start")
             }
             r.setDepthSourceFactory { size, local ->
@@ -383,9 +474,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             r.cleanup()
             return
         }
+        startPaletteWorker(r, ui, defaultConvPct)
         session?.requestKeyframe()
         main.post {
             r.showNotice(getString(R.string.dreama_connected_to, hostName), null)
+            pushHostTelemetryToPalette()
             scheduleStats()
             if (gatedMode) main.postDelayed(gateTick, GATE_PERIOD_MS)
         }
@@ -442,12 +535,16 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         when (state) {
             is SessionState.Reconnecting -> {
                 connected = false
+                reconnectingUi = true
                 depthCore?.connected = false
                 renderer?.showNotice(getString(R.string.dreama_reconnecting), null)
+                pushHostTelemetryToPalette()
             }
             is SessionState.Streaming -> {
                 connected = true
+                reconnectingUi = false
                 depthCore?.connected = true
+                pushHostTelemetryToPalette()
             }
             // Ends before streaming surface as the exception from connect/startStream instead.
             is SessionState.Ended -> if (streamingSession === s) onStreamingEnded(s, state.reason)
@@ -472,7 +569,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         streamStartedAtMs = 0L
         val delay = if (renderer != null || rendererStarting) reconnect.next(kind) else null
         if (delay != null) {
+            reconnectingUi = true
             renderer?.showNotice(getString(R.string.dreama_reconnecting), null)
+            pushHostTelemetryToPalette()
             session = null
             main.postDelayed({ if (!destroyed) scope.launch { reconnectNow() } }, delay)
             return
@@ -511,7 +610,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
     }
 
-    // ---- stats overlay ----
+    // ---- stats overlay & palette telemetry ----
 
     private fun scheduleStats() {
         main.postDelayed(statsTick, STATS_PERIOD_MS)
@@ -520,7 +619,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val statsTick = object : Runnable {
         override fun run() {
             if (destroyed) return
-            if (overlayOn) postStats()
+            postStats()
             main.postDelayed(this, STATS_PERIOD_MS)
         }
     }
@@ -543,17 +642,19 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private fun gateStep(r: XrRenderer, est: HoldBoundEstimator) {
         val now = System.nanoTime()
         val core = depthCore
+        val exactRequested = settings.depthAlign == DreamaDepthAlign.EXACT
         val on = if (core != null) {
             val src = core.tickHealth(now)
             gatingWanted(settings.depthAlign, stream?.hasDepth == true, src, core.shown)
         } else {
-            true
+            exactRequested
         }
         if (on != gatingOn) {
             gatingOn = on
             r.setDepthGating(on)
             LimeLog.info("$TAG depth gating ${if (on) "on" else "off (draining)"}" +
                 " (source ${core?.source}, shown ${core?.shown})")
+            pushHostTelemetryToPalette()
         }
         val n = r.takeGatedDepthLags(gatedLags)
         for (i in 0 until n) est.add(gatedLags[i])
@@ -570,16 +671,18 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             lastGatedWindow = w
             LimeLog.info("$TAG ${w.logLine()}")
         }
-        // The start order on the device: the ring got its memory and is presenting frames for their depth
-        gatedRingCheck.step(if (r.getGatedRingStatus(gatedRingStatus)) gatedRingStatus else null)?.let {
-            if (it.error) LimeLog.severe("$TAG ${it.text}") else LimeLog.info("$TAG ${it.text}")
+        // Only track the gated ring health when 逐帧 is actively requested
+        if (exactRequested) {
+            gatedRingCheck.step(if (r.getGatedRingStatus(gatedRingStatus)) gatedRingStatus else null)?.let {
+                if (it.error) LimeLog.severe("$TAG ${it.text}") else LimeLog.info("$TAG ${it.text}")
+            }
         }
     }
 
     private fun postStats() {
         val r = renderer ?: return
-        val s = session ?: return
-        val st = stream ?: return
+        val s = session
+        val st = stream
         val d = decoder
         val now = SystemClock.uptimeMillis()
         val rendered = d?.rendered?.get() ?: 0L
@@ -587,12 +690,18 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         else 0.0
         lastRendered = rendered
         lastStatsMs = now
+        lastDecodedFps = fps
+
+        pushHostTelemetryToPalette()
+
+        if (!overlayOn || s == null || st == null) return
         val core = depthCore
         val shown = when {
             core != null -> core.shown
             settings.depthSource == DreamaDepthSource.DEVICE || !st.hasDepth -> DepthShown.DEVICE
             else -> DepthShown.NONE
         }
+        val exactActive = gatedMode && settings.depthAlign == DreamaDepthAlign.EXACT
         val a = audio
         val text = DreamaStatsFormatter.format(DreamaStatsFormatter.Input(
             stats = s.stats.value,
@@ -606,8 +715,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             decoderDropped = d?.dropped?.get() ?: 0L,
             audioLate = a?.jitter?.late ?: 0L,
             audioGaps = a?.jitter?.gaps ?: 0L,
-            gated = if (gatedMode) lastGatedWindow else null,
-            gatedRing = if (gatedMode) gatedRingCheck.verdict else GatedRingCheck.Verdict.PENDING,
+            gated = if (exactActive) lastGatedWindow else null,
+            gatedRing = if (exactActive) gatedRingCheck.verdict else GatedRingCheck.Verdict.PENDING,
             planNote = rendererPlan?.let { p ->
                 dreamaPlanNote(this, p, p.note(st.width, st.height, st.fps, st.hasDepth), st.width, st.height, st.fps)
             },
@@ -629,6 +738,519 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     override fun onVrExit() {
         main.post { finish() }
     }
+
+    override fun onVrScreenDimensionsSaved(fovDeg: Float, distM: Float, nominalWidthM: Float) {
+        if (paletteWorkerClosed) return
+        if (paletteMailbox.offerSavedScreenDims(fovDeg, distM, nominalWidthM)) {
+            val h = paletteHandler
+            if (h != null && !paletteWorkerClosed) {
+                h.post(paletteDrainTask)
+            }
+        }
+    }
+
+    override fun onVrPaletteFrame(
+        open: Boolean,
+        pinned: Boolean,
+        handTrackingMode: Boolean,
+        dimFallback: Boolean,
+        hoverX: Float,
+        hoverY: Float,
+        clickState: Int,
+        rowStep: Int,
+        rowReset: Boolean,
+        tabStep: Int,
+        pageStep: Int,
+    ) {
+        trackSessionStripOnRenderThread(open, dimFallback, hoverX, hoverY, clickState)
+        if (paletteWorkerClosed) return
+        if (paletteMailbox.offerFromRenderThread(
+                open, pinned, handTrackingMode, dimFallback,
+                hoverX, hoverY, clickState, rowStep, rowReset, tabStep, pageStep,
+            )
+        ) {
+            val h = paletteHandler
+            if (h != null && !paletteWorkerClosed) {
+                h.post(paletteDrainTask)
+            }
+        }
+    }
+
+    override fun onVrPaletteRaiseToggled(enabled: Boolean, showToast: Boolean) {
+        val r = renderer
+        if (showToast && r != null) {
+            r.showNotice(getString(if (enabled) R.string.vr_toast_raise_on else R.string.vr_toast_raise_off), null)
+        }
+        postToPaletteWorker {
+            PaletteStore.setRaiseToShowEnabled(prefsStore, enabled)
+        }
+    }
+
+    override fun onVrPaletteUntrackedToast() {
+        val r = renderer
+        if (r != null) {
+            r.showNotice(
+                getString(
+                    if (paletteOnRightHandUi) R.string.vr_toast_palette_untracked_right
+                    else R.string.vr_toast_palette_untracked_left,
+                ),
+                null,
+            )
+        }
+    }
+
+    override fun onVrPaletteLeftHandHint() {
+        val r = renderer
+        postToPaletteWorker {
+            if (PaletteStore.consumeLeftHandDiscoveryHint(prefsStore) && r != null) {
+                r.showNotice(
+                    getString(
+                        if (paletteOnRightHandUi) R.string.vr_toast_right_hand_discovery
+                        else R.string.vr_toast_left_hand_discovery,
+                    ),
+                    null,
+                )
+            }
+        }
+    }
+
+    override fun onVrDepthModelUnavailable() {
+        val r = renderer
+        if (r != null) {
+            r.showNotice(getString(R.string.vr_depth_unavailable_toast), null)
+        }
+        postToPaletteWorker {
+            val p = palette ?: return@postToPaletteWorker
+            p.depthModelUnavailable = true
+            val rr = renderer ?: return@postToPaletteWorker
+            applyPaletteStereoOnWorker(rr)
+            redrawPaletteOnWorker(rr)
+        }
+    }
+
+    // ---- VR Quick Palette & Session Strip worker (dedicated single thread) ----
+
+    /** Strictly lock-free, zero-allocation session-strip hover/click tracker on the XR render thread. */
+    private fun trackSessionStripOnRenderThread(
+        open: Boolean,
+        dimFallback: Boolean,
+        hoverX: Float,
+        hoverY: Float,
+        clickState: Int,
+    ) {
+        val r = renderer
+        val onStrip = open && r != null && r.isPaletteDock &&
+            HostSessionStrip.isPalettePoint(hoverX, hoverY)
+        val hotNow = onStrip && HostSessionStrip.onDisconnect(hoverX, HostSessionStrip.dockY(hoverY))
+        if (clickState == 1 && hotNow) {
+            r.triggerPaletteHaptic(XrShared.PALETTE_HAPTIC_TICK)
+            r.playClickSound()
+            disconnectFromPalette()
+        }
+        if (hotNow != stripHotDisconnectRender || dimFallback != stripDimFallbackRender) {
+            stripHotDisconnectRender = hotNow
+            stripDimFallbackRender = dimFallback
+            stripHotDisconnectWorker = hotNow
+            stripDimFallbackWorker = dimFallback
+            val h = paletteHandler
+            if (h != null && !paletteWorkerClosed) {
+                h.post(stripRedrawTask)
+            }
+        }
+    }
+
+    private fun postToPaletteWorker(action: Runnable) {
+        val h = paletteHandler
+        if (h != null && !paletteWorkerClosed) {
+            h.post(action)
+        }
+    }
+
+    private fun startPaletteWorker(r: XrRenderer, ui: DreamaHostUiState, defaultConvPct: Int) {
+        val thread = HandlerThread("dreama-host-palette")
+        thread.start()
+        val handler = Handler(thread.looper)
+        synchronized(lock) {
+            if (destroyed) {
+                thread.quitSafely()
+                return
+            }
+            paletteThread = thread
+            paletteHandler = handler
+            paletteWorkerClosed = false
+        }
+        handler.post {
+            if (paletteWorkerClosed || destroyed) return@post
+            paletteMailbox.reset()
+            val ctrl = PaletteController(
+                initialGlobal = ui.toGlobalPaletteSettings(),
+                initialVideo = VideoPaletteOverrides(),
+                strings = buildPaletteStrings(),
+                cylinderSupported = r.isCylinderSupported,
+                sessionKind = PaletteSessionKind.DREAMA_HOST,
+            )
+            ctrl.hostStrings = buildHostPaletteStrings()
+            ctrl.seedDreamaHostState(ui, settings.depthAlign, settings.statsOverlay, defaultConvPct)
+            palette = ctrl
+            paletteRenderer = PaletteRenderer()
+            sessionStrip = HostSessionStrip(getString(R.string.vr_host_strip_disconnect))
+            syncControllerLookOnWorker(r)
+            applyPaletteStereoOnWorker(r)
+            r.setPicture(ctrl.hostPictureArray())
+            redrawPaletteOnWorker(r)
+            redrawSessionStripOnWorker(r)
+            r.notifyPalettePlaybackStart()
+        }
+    }
+
+    private fun drainPaletteOnWorker() {
+        val p = palette ?: return
+        val r = renderer ?: return
+        if (paletteWorkerClosed || destroyed) return
+        if (!paletteMailbox.drainOnWorker(paletteDrained)) return
+
+        syncControllerLookOnWorker(r)
+        val res = applyDrainedPaletteInput(p, paletteDrained)
+        if (paletteDrained.screenDimsSaved) {
+            DreamaHostPaletteStore.saveScreenDimensions(
+                prefsStore,
+                paletteDrained.savedFovDeg,
+                paletteDrained.savedDistM,
+                paletteDrained.savedNominalWidthM,
+            )
+        }
+        if (res == null) {
+            redrawPaletteOnWorker(r)
+            return
+        }
+
+        if (res.handModeChanged) {
+            val hands = p.controllerHands
+            r.setControllerHandMode(hands)
+            StreamSettingsMapper.setControllerHandMode(prefsStore, hands)
+        }
+        if (res.stereoChanged) {
+            applyPaletteStereoOnWorker(r)
+            pushHostTelemetryToPalette()
+        }
+        if (res.screenGiantChanged) {
+            val g = p.global
+            r.setLocalScreenGiant(
+                g.screenGiant,
+                g.screenFovDeg,
+                g.screenDistM,
+                g.screenCurvaturePct / 100f,
+                p.screenNominalWidthM,
+            )
+        } else if (res.screenChanged) {
+            val g = p.global
+            r.setLocalScreenDimensions(
+                g.screenFovDeg,
+                g.screenDistM,
+                g.screenCurvaturePct / 100f,
+                p.screenNominalWidthM,
+            )
+        }
+        if (res.environmentChanged) {
+            val snap = p.snapshotDreamaHostUiState()
+            r.setLocalEnvironment(snap.envCell(), snap.passthroughDim)
+        }
+        if (res.pictureChanged) {
+            r.setPicture(p.hostPictureArray())
+        }
+        if (res.depthAlignChanged) {
+            val nextAlign = p.hostDepthAlign
+            val updated = DreamaHostSettings.update(prefsStore) { it.copy(depthAlign = nextAlign) }
+            settings = updated
+            if (gatedMode) {
+                main.post {
+                    val rr = renderer
+                    val est = holdBound
+                    if (!destroyed && rr != null && est != null) {
+                        gateStep(rr, est)
+                    }
+                }
+            } else {
+                r.showNotice(getString(R.string.vr_palette_depth_align_mac_only_toast), null)
+            }
+        }
+        if (res.statsOverlayChanged) {
+            val nextStats = p.hostStatsOverlay
+            val updated = DreamaHostSettings.update(prefsStore) { it.copy(statsOverlay = nextStats) }
+            settings = updated
+            overlayOn = nextStats
+            r.setPerfOverlayEnabled(nextStats)
+            if (nextStats) {
+                main.post { if (!destroyed) postStats() }
+            }
+        }
+        if (res.disconnectRequested) {
+            disconnectFromPalette()
+        }
+
+        val editedNow = res.stereoChanged || res.screenChanged || res.environmentChanged ||
+            res.handModeChanged || res.pictureChanged || res.depthAlignChanged || res.statsOverlayChanged
+        if (editedNow) {
+            r.markPaletteEdited()
+        }
+        if (res.hapticKind > XrShared.PALETTE_HAPTIC_NONE) {
+            r.triggerPaletteHaptic(res.hapticKind)
+        }
+        if (res.clickSound) {
+            r.playClickSound()
+        }
+        res.toastMessage?.let { r.showNotice(it, null) }
+
+        redrawPaletteOnWorker(r)
+
+        val saveFlags = paletteSaveDebouncer.onFrameResult(
+            p.isOpen,
+            paletteDrained.clickState,
+            res.saveGlobalSettings,
+            false,
+        )
+        handleHostSaveDirectiveOnWorker(saveFlags, p)
+    }
+
+    private fun handleHostSaveDirectiveOnWorker(flags: Int, p: PaletteController) {
+        val h = paletteHandler
+        if ((flags and PaletteSaveDebouncer.FLAG_FLUSH_GLOBAL) != 0) {
+            h?.removeCallbacks(paletteDebounceSaveTask)
+            val snap = p.snapshotDreamaHostUiState()
+            pendingHostUiSave.set(null)
+            DreamaHostPaletteStore.save(prefsStore, snap)
+        } else if (paletteSaveDebouncer.globalDirty) {
+            pendingHostUiSave.set(p.snapshotDreamaHostUiState())
+        }
+        if ((flags and PaletteSaveDebouncer.FLAG_SCHEDULE_DEBOUNCE) != 0 && h != null) {
+            h.removeCallbacks(paletteDebounceSaveTask)
+            h.postDelayed(paletteDebounceSaveTask, PaletteSaveDebouncer.DEBOUNCE_MS)
+        }
+    }
+
+    private fun flushDebouncedPaletteSaveOnWorker() {
+        val p = palette ?: return
+        val flags = paletteSaveDebouncer.onDebounceTimeout()
+        handleHostSaveDirectiveOnWorker(flags, p)
+    }
+
+    private fun syncControllerLookOnWorker(r: XrRenderer) {
+        val look = r.controllerLookState
+        val p = palette
+        if (look >= 0 && p != null) {
+            p.syncControllerLook(
+                (look and XrRenderer.CONTROLLER_LOOK_MODEL_ON) != 0,
+                (look and XrRenderer.CONTROLLER_LOOK_HANDS) != 0,
+            )
+        }
+    }
+
+    private fun applyPaletteStereoOnWorker(r: XrRenderer) {
+        val p = palette ?: return
+        val params = p.computeStereoParams(paletteDepthModelName)
+        stereoLiveUi = params.on
+        r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO)
+        r.setStereoStrength(params.on, params.separation, params.convergence, params.depthLocal)
+    }
+
+    private fun redrawPaletteOnWorker(r: XrRenderer) {
+        val p = palette ?: return
+        val pr = paletteRenderer ?: return
+        val mask = p.nativeRowMask()
+        if (mask != lastPaletteRowMask) {
+            lastPaletteRowMask = mask
+            r.setPaletteRowMask(mask)
+        }
+        val sheet = pr.drawIfChanged(p)
+        if (sheet != null) {
+            r.postPalette(sheet)
+        }
+    }
+
+    private fun redrawSessionStripOnWorker(r: XrRenderer) {
+        val strip = sessionStrip ?: return
+        val sub = stripTelemetrySub.ifBlank { getString(R.string.vr_host_strip_connecting) }
+        val buf = strip.drawIfChanged(
+            macName = hostName,
+            subtitle = sub,
+            quality = stripTelemetryQuality,
+            hotDisconnect = stripHotDisconnectWorker,
+            dimFallback = stripDimFallbackWorker,
+        )
+        if (buf != null) {
+            r.postDock(buf, false)
+        }
+    }
+
+    /** Computes compact live telemetry for both the session strip and Tab 3, posting to the palette worker. */
+    private fun pushHostTelemetryToPalette() {
+        if (paletteWorkerClosed || destroyed) return
+        val st = stream
+        val stats = session?.stats?.value
+        val core = depthCore
+        val latencyMs = stats?.captureToCompleteMs ?: stats?.rttMs
+        val lossPct = stats?.videoLossPercent ?: 0.0
+        val quality = HostSessionStrip.classifyQuality(
+            connected = connected,
+            reconnecting = reconnectingUi,
+            latencyMs = latencyMs,
+            lossPct = lossPct,
+        )
+        val summary = when {
+            reconnectingUi || !connected -> getString(R.string.vr_host_strip_reconnecting)
+            stats != null -> {
+                val parts = ArrayList<String>(4)
+                if (st != null && st.height > 0) {
+                    parts.add("${st.height}p")
+                }
+                val fpsVal = if (lastDecodedFps >= 1.0) lastDecodedFps else stats.videoFps
+                if (fpsVal >= 1.0) {
+                    parts.add("${fpsVal.roundToInt()} fps")
+                }
+                if (latencyMs != null && latencyMs.isFinite() && latencyMs >= 0.0) {
+                    parts.add(String.format(Locale.US, "%.0f ms", latencyMs))
+                }
+                if (lossPct >= 0.1) {
+                    parts.add(String.format(Locale.US, "丢包 %.1f%%", lossPct))
+                }
+                if (parts.isEmpty()) getString(R.string.vr_host_strip_connecting)
+                else parts.joinToString(" · ")
+            }
+            else -> getString(R.string.vr_host_strip_connecting)
+        }
+        val depthStatus = when {
+            !stereoLiveUi -> HostDepthSourceStatus.OFF
+            core != null -> when (core.shown) {
+                DepthShown.MAC -> HostDepthSourceStatus.MAC
+                DepthShown.CROSSFADE -> HostDepthSourceStatus.CROSSFADE
+                DepthShown.DEVICE -> HostDepthSourceStatus.DEVICE
+                DepthShown.DEVICE_LOADING, DepthShown.NONE -> HostDepthSourceStatus.DEVICE_LOADING
+            }
+            settings.depthSource == DreamaDepthSource.DEVICE || st?.hasDepth == false -> HostDepthSourceStatus.DEVICE
+            else -> HostDepthSourceStatus.DEVICE_LOADING
+        }
+        val depthDetail = if (depthStatus == HostDepthSourceStatus.MAC && stats != null && stats.depthFps >= 1.0) {
+            "${stats.depthFps.roundToInt()} fps"
+        } else {
+            ""
+        }
+        postToPaletteWorker {
+            stripTelemetrySub = summary
+            stripTelemetryQuality = quality
+            val p = palette
+            val r = renderer
+            if (p != null) {
+                p.updateHostTelemetry(depthStatus, depthDetail, summary, quality)
+                if (r != null) {
+                    redrawPaletteOnWorker(r)
+                    redrawSessionStripOnWorker(r)
+                }
+            }
+        }
+    }
+
+    private fun disconnectFromPalette() {
+        if (!disconnectTriggered.compareAndSet(false, true)) return
+        LimeLog.info("$TAG disconnect requested from VR palette")
+        main.post {
+            if (!destroyed) {
+                finish()
+            }
+        }
+    }
+
+    private fun stopPaletteWorker() {
+        paletteWorkerClosed = true
+        val h: Handler?
+        val t: HandlerThread?
+        synchronized(lock) {
+            h = paletteHandler
+            t = paletteThread
+            paletteHandler = null
+            paletteThread = null
+        }
+        if (h != null && t != null) {
+            h.removeCallbacksAndMessages(null)
+            h.post {
+                paletteRenderer?.release()
+                paletteRenderer = null
+                sessionStrip?.release()
+                sessionStrip = null
+                palette = null
+                t.quitSafely()
+            }
+        }
+    }
+
+    private fun buildPaletteStrings(): PaletteStrings = PaletteStrings(
+        tab3d = getString(R.string.vr_palette_tab_3d),
+        tabScreen = getString(R.string.vr_palette_tab_screen),
+        row3dStrength = getString(R.string.vr_palette_row_strength),
+        row3dLayer = getString(R.string.vr_palette_row_layer),
+        strengthOff = getString(R.string.settings_depth_off),
+        strengthSoft = getString(R.string.settings_depth_soft),
+        strengthStandard = getString(R.string.settings_depth_standard),
+        strengthStrong = getString(R.string.settings_depth_strong),
+        layerOff = getString(R.string.vr_palette_layer_off),
+        layerShallow = getString(R.string.vr_palette_layer_shallow),
+        layerMedium = getString(R.string.vr_palette_layer_medium),
+        layerDeep = getString(R.string.vr_palette_layer_deep),
+        rowScreenSize = getString(R.string.vr_palette_row_size),
+        rowScreenDist = getString(R.string.vr_palette_row_dist),
+        rowScreenCurve = getString(R.string.vr_palette_row_curve),
+        rowScreenEnv = getString(R.string.vr_palette_row_env),
+        sizeSmall = getString(R.string.vr_screen_preset_small),
+        sizeMedium = getString(R.string.vr_screen_preset_medium),
+        sizeLarge = getString(R.string.vr_screen_preset_large),
+        sizeGiant = getString(R.string.vr_screen_preset_giant),
+        screenGiant = getString(R.string.vr_palette_screen_giant),
+        curveFlat = getString(R.string.settings_curved_flat_label),
+        curveDisabledInRoom = getString(R.string.vr_curve_disabled_in_room),
+        curveUnsupportedHeadset = getString(R.string.vr_curve_unsupported_headset),
+        screenSizeDisabledInRoom = getString(R.string.vr_screen_size_disabled_in_room),
+        screenDistDisabledInRoom = getString(R.string.vr_screen_dist_disabled_in_room),
+        envPassthrough = getString(R.string.vr_palette_env_passthrough),
+        envDim = getString(R.string.vr_palette_env_dim),
+        envTheater = getString(R.string.vr_palette_env_theater),
+        envVoid = getString(R.string.vr_palette_env_void),
+        screenMoreHandMode = getString(R.string.vr_palette_screen_more_hand_mode),
+        rowHandMode = getString(R.string.vr_palette_row_hand_mode),
+        handModeHint = getString(R.string.vr_palette_hand_mode_hint),
+        handModeModelOffHint = getString(R.string.vr_palette_hand_mode_model_off_hint),
+        danmakuBack = getString(R.string.vr_palette_danmaku_back),
+        toggleOn = getString(R.string.vr_palette_toggle_on),
+        toggleOff = getString(R.string.vr_palette_toggle_off),
+        depthModelUnavailableReason = getString(R.string.vr_depth_unavailable_reason),
+    )
+
+    private fun buildHostPaletteStrings(): DreamaHostPaletteStrings = DreamaHostPaletteStrings(
+        tabComfort = getString(R.string.vr_palette_tab_comfort),
+        tabStream = getString(R.string.vr_palette_tab_stream),
+        row3dConvergence = getString(R.string.vr_palette_row_convergence),
+        row3dDepthSource = getString(R.string.vr_palette_row_depth_source),
+        rowRoomStyle = getString(R.string.vr_palette_row_room_style),
+        roomHomeTheater = getString(R.string.vr_palette_room_home_theater),
+        roomGrandCinema = getString(R.string.vr_palette_room_grand_cinema),
+        roomSynthwave = getString(R.string.vr_palette_room_synthwave),
+        hostScreenGestureHint = getString(R.string.vr_palette_host_gesture_hint),
+        rowBrightness = getString(R.string.vr_palette_row_brightness),
+        rowContrast = getString(R.string.vr_palette_row_contrast),
+        rowGamma = getString(R.string.vr_palette_row_gamma),
+        rowSaturation = getString(R.string.vr_palette_row_saturation),
+        pictureDefault = getString(R.string.vr_palette_picture_default),
+        rowDepthAlign = getString(R.string.vr_palette_row_depth_align),
+        alignExact = getString(R.string.vr_palette_align_exact),
+        alignLowLatency = getString(R.string.vr_palette_align_low_latency),
+        rowStatsOverlay = getString(R.string.vr_palette_row_stats_overlay),
+        rowConnection = getString(R.string.vr_palette_row_connection),
+        actionDisconnect = getString(R.string.vr_palette_action_disconnect),
+        actionDisconnectSub = getString(R.string.vr_palette_action_disconnect_sub),
+        depthSrcMac = getString(R.string.vr_palette_depth_src_mac),
+        depthSrcCrossfade = getString(R.string.vr_palette_depth_src_crossfade),
+        depthSrcDevice = getString(R.string.vr_palette_depth_src_device),
+        depthSrcLoading = getString(R.string.vr_palette_depth_src_loading),
+        depthSrcOff = getString(R.string.vr_palette_depth_src_off),
+    )
 
     // ---- renderer session ----
 
@@ -660,6 +1282,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         if (!this::endpoint.isInitialized) return
         LibraryScanner.releasePlaybackHold(playbackToken)
         main.removeCallbacksAndMessages(null)
+        pendingHostUiSave.getAndSet(null)?.let { DreamaHostPaletteStore.save(prefsStore, it) }
         val r: XrRenderer?
         val d: HostVideoDecoder?
         val a: HostAudioPlayer?
@@ -672,6 +1295,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             decoder = null
             audio = null
         }
+        stopPaletteWorker()
         input.releaseAll()
         input.enabled = false
         session?.stop()
