@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 
 #include "xr_hand.h"
+#include "xr_palette.h"
 #include "xr_roommesh.h"
 
 #define VIEW_PX 420
@@ -392,7 +393,8 @@ static void drawHand(Image* im, const Camera* cam, const HandPose* pose, int lef
         if (s > 1e-6f) {
             q = axisAngleQuat(vecNorm(axis), atan2f(s, vecDot(fwd, a)));
         }
-        handSteerIndex(&angles, pose->index, handAimDirection(q, left), handPointing(pose));
+        handSteerIndex(&angles, pose->index, handAimDirection(q, left),
+                       handPointing(pose) * (1.0f - pose->hold));
     }
     float world[HAND_BONE_COUNT][16], skin[HAND_BONE_COUNT][16];
     handPoseBones(&angles, world);
@@ -489,7 +491,9 @@ typedef struct {
 // lower button (A or X) and the upper (B or Y), with nothing pressed
 #define UNK HAND_TOUCH_UNKNOWN
 #define IN(trigger, grip, onTrigger, onStick, onLower, onUpper) \
-    { (trigger), (grip), (onTrigger), { (onStick), (onLower), (onUpper) }, { 0, 0, 0 }, UNK }
+    { (trigger), (grip), (onTrigger), { (onStick), (onLower), (onUpper) }, { 0, 0, 0 }, UNK, 0 }
+#define IN_HOLD(trigger, grip, onTrigger, onStick, onLower, onUpper) \
+    { (trigger), (grip), (onTrigger), { (onStick), (onLower), (onUpper) }, { 0, 0, 0 }, UNK, 1 }
 
 static const PoseCase CASES[] = {
     // Nothing touched or pressed: an open hand at rest, the fingers loose in
@@ -613,9 +617,566 @@ static void renderPair(const char* dir, const char* name, const HandInput* leftI
     free(im.depth);
 }
 
+// ---------------------------------------------------------------------------
+// Perspective-correct quad card renderer for palette, dock, cinema screen & bar
+
+typedef void (*CardSampler)(float u, float v, int front, float outRgba[4]);
+
+static float sdRoundRect(float x, float y, float x0, float y0, float x1, float y1, float r) {
+    float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1);
+    float hx = 0.5f * (x1 - x0) - r, hy = 0.5f * (y1 - y0) - r;
+    float dx = fabsf(x - cx) - hx;
+    float dy = fabsf(y - cy) - hy;
+    float ox = dx > 0.0f ? dx : 0.0f;
+    float oy = dy > 0.0f ? dy : 0.0f;
+    float outside = sqrtf(ox * ox + oy * oy);
+    float inside = fminf(fmaxf(dx, dy), 0.0f);
+    return outside + inside - r;
+}
+
+static void blendOver(float dst[4], float r, float g, float b, float a) {
+    dst[0] = r * a + dst[0] * (1.0f - a);
+    dst[1] = g * a + dst[1] * (1.0f - a);
+    dst[2] = b * a + dst[2] * (1.0f - a);
+    dst[3] = a + dst[3] * (1.0f - a);
+}
+
+// Palette card texture (PALETTE_TEX_W x PALETTE_TEX_H, matching PaletteRenderer.kt tokens)
+static void samplePaletteCard(float u, float v, int front, float out[4]) {
+    float px = u * (float)PALETTE_TEX_W;
+    float py = v * (float)PALETTE_TEX_H;
+    float sd = sdRoundRect(px, py, 0.0f, 0.0f, (float)PALETTE_TEX_W, (float)PALETTE_TEX_H,
+                           (float)PALETTE_CORNER_PX);
+    if (sd > 0.0f) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    if (!front) {
+        // Distinct cool slate back face so side/back views read clearly
+        out[0] = 0.14f; out[1] = 0.16f; out[2] = 0.21f; out[3] = 0.96f;
+        if (sd > -6.0f) {
+            blendOver(out, 0.45f, 0.50f, 0.62f, 0.70f);
+        }
+        return;
+    }
+    // Dark charcoal panel glass (#121317)
+    out[0] = 0.075f; out[1] = 0.080f; out[2] = 0.098f; out[3] = 0.95f;
+    if (sd > -4.0f) {
+        blendOver(out, 0.75f, 0.78f, 0.85f, 0.28f);
+    }
+    // Top tabs (4 pills) + pin button
+    static const int tabX[4] = { PALETTE_TAB0_X, PALETTE_TAB1_X, PALETTE_TAB2_X, PALETTE_TAB3_X };
+    static const int tabW[4] = { PALETTE_TAB0_W, PALETTE_TAB1_W, PALETTE_TAB2_W, PALETTE_TAB3_W };
+    for (int t = 0; t < PALETTE_TAB_COUNT; t++) {
+        float tx0 = (float)tabX[t];
+        float ty0 = (float)PALETTE_TAB_Y;
+        float tsd = sdRoundRect(px, py, tx0, ty0, tx0 + (float)tabW[t], ty0 + PALETTE_TAB_H, 22.0f);
+        if (tsd <= 0.0f) {
+            if (t == 0) {
+                blendOver(out, 0.94f, 0.66f, 0.34f, 0.92f); // active amber tab
+            }
+            else {
+                blendOver(out, 1.0f, 1.0f, 1.0f, 0.12f);
+            }
+        }
+    }
+    float psd = sdRoundRect(px, py, (float)PALETTE_PIN_X, (float)PALETTE_PIN_Y,
+                            (float)(PALETTE_PIN_X + PALETTE_PIN_SIZE),
+                            (float)(PALETTE_PIN_Y + PALETTE_PIN_SIZE), 22.0f);
+    if (psd <= 0.0f) {
+        blendOver(out, 1.0f, 1.0f, 1.0f, 0.14f);
+    }
+    // 4 setting rows with subtle row cards, label placeholder bars, and amber slider tracks
+    static const float sliderFill[4] = { 0.62f, 0.45f, 0.78f, 0.35f };
+    for (int r = 0; r < PALETTE_MAX_ROWS; r++) {
+        float rx0 = (float)PALETTE_ROW_X;
+        float ry0 = (float)(PALETTE_ROW_Y0 + r * PALETTE_ROW_H + 8);
+        float rx1 = rx0 + (float)PALETTE_ROW_W;
+        float ry1 = ry0 + (float)PALETTE_ROW_H - 16.0f;
+        float rsd = sdRoundRect(px, py, rx0, ry0, rx1, ry1, 20.0f);
+        if (rsd <= 0.0f) {
+            blendOver(out, 1.0f, 1.0f, 1.0f, 0.05f);
+        }
+        // Label bar on left
+        float lsd = sdRoundRect(px, py, rx0 + 28.0f, ry0 + 38.0f,
+                                rx0 + 240.0f, ry0 + 62.0f, 8.0f);
+        if (lsd <= 0.0f) {
+            blendOver(out, 0.90f, 0.91f, 0.94f, 0.65f);
+        }
+        // Slider track + amber fill + thumb
+        float sx0 = rx0 + (float)PALETTE_SLIDER_OFFSET_X;
+        float sx1 = sx0 + (float)PALETTE_SLIDER_W;
+        float sy = 0.5f * (ry0 + ry1);
+        float sFillX = sx0 + (sx1 - sx0) * sliderFill[r];
+        if (sdRoundRect(px, py, sx0, sy - 6.0f, sx1, sy + 6.0f, 6.0f) <= 0.0f) {
+            blendOver(out, 1.0f, 1.0f, 1.0f, 0.22f);
+        }
+        if (sdRoundRect(px, py, sx0, sy - 6.0f, sFillX, sy + 6.0f, 6.0f) <= 0.0f) {
+            blendOver(out, 0.94f, 0.66f, 0.34f, 0.95f);
+        }
+        float dx = px - sFillX, dy = py - sy;
+        if (dx * dx + dy * dy <= 15.0f * 15.0f) {
+            blendOver(out, 0.98f, 0.98f, 0.99f, 1.0f);
+        }
+    }
+}
+
+// TransportDock strip texture (DOCK_TEX_W x DOCK_TEX_H, bottom DOCK_GAP_H transparent)
+static void sampleDockCard(float u, float v, int front, float out[4]) {
+    float px = u * (float)DOCK_TEX_W;
+    float py = v * (float)DOCK_TEX_H;
+    float cardH = (float)(DOCK_TEX_H - DOCK_GAP_H);
+    if (py > cardH) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    float sd = sdRoundRect(px, py, 0.0f, 0.0f, (float)DOCK_TEX_W, cardH, 48.0f);
+    if (sd > 0.0f) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    if (!front) {
+        out[0] = 0.14f; out[1] = 0.16f; out[2] = 0.21f; out[3] = 0.96f;
+        if (sd > -6.0f) {
+            blendOver(out, 0.45f, 0.50f, 0.62f, 0.70f);
+        }
+        return;
+    }
+    out[0] = 0.075f; out[1] = 0.080f; out[2] = 0.098f; out[3] = 0.95f;
+    if (sd > -4.0f) {
+        blendOver(out, 0.75f, 0.78f, 0.85f, 0.28f);
+    }
+    // Play/pause, -10s, +10s button pills
+    const int bx[3] = { DOCK_PLAY_X, DOCK_BACK_X, DOCK_FWD_X };
+    for (int i = 0; i < 3; i++) {
+        float bsd = sdRoundRect(px, py, (float)bx[i], (float)DOCK_BTN_Y0,
+                                (float)(bx[i] + DOCK_BTN_W), (float)DOCK_BTN_Y1, 24.0f);
+        if (bsd <= 0.0f) {
+            if (i == 0) {
+                blendOver(out, 0.94f, 0.66f, 0.34f, 0.95f); // amber play pill
+            }
+            else {
+                blendOver(out, 1.0f, 1.0f, 1.0f, 0.14f);
+            }
+        }
+    }
+    // Pause icon bars inside play pill
+    float pcx = (float)DOCK_PLAY_X + 0.5f * DOCK_BTN_W;
+    float pcy = 0.5f * (DOCK_BTN_Y0 + DOCK_BTN_Y1);
+    if (sdRoundRect(px, py, pcx - 14.0f, pcy - 18.0f, pcx - 4.0f, pcy + 18.0f, 3.0f) <= 0.0f
+            || sdRoundRect(px, py, pcx + 4.0f, pcy - 18.0f, pcx + 14.0f, pcy + 18.0f, 3.0f) <= 0.0f) {
+        blendOver(out, 0.06f, 0.06f, 0.08f, 1.0f);
+    }
+    // Title & time placeholder bars to the right of buttons
+    float infoX0 = (float)(DOCK_FWD_X + DOCK_BTN_W + 32);
+    if (sdRoundRect(px, py, infoX0, 44.0f, infoX0 + 300.0f, 68.0f, 8.0f) <= 0.0f) {
+        blendOver(out, 0.92f, 0.93f, 0.95f, 0.85f);
+    }
+    if (sdRoundRect(px, py, (float)(DOCK_TEX_W - 190), 48.0f,
+                    (float)(DOCK_TEX_W - 36), 66.0f, 6.0f) <= 0.0f) {
+        blendOver(out, 0.65f, 0.67f, 0.72f, 0.80f);
+    }
+    // Seekable progress track with amber fill at 42% + thumb
+    float tx0 = (float)DOCK_TRACK_X0;
+    float tx1 = (float)DOCK_TRACK_X1;
+    float ty = (float)DOCK_TRACK_Y;
+    float fillX = tx0 + (tx1 - tx0) * 0.42f;
+    if (sdRoundRect(px, py, tx0, ty - 8.0f, tx1, ty + 8.0f, 8.0f) <= 0.0f) {
+        blendOver(out, 1.0f, 1.0f, 1.0f, 0.24f);
+    }
+    if (sdRoundRect(px, py, tx0, ty - 8.0f, fillX, ty + 8.0f, 8.0f) <= 0.0f) {
+        blendOver(out, 0.94f, 0.66f, 0.34f, 0.98f);
+    }
+    float dx = px - fillX, dy = py - ty;
+    if (dx * dx + dy * dy <= 16.0f * 16.0f) {
+        blendOver(out, 0.99f, 0.99f, 1.0f, 1.0f);
+    }
+}
+
+// Flat cinema screen background card (for flat-mode composite preview)
+static void sampleCinemaScreen(float u, float v, int front, float out[4]) {
+    (void)front;
+    // Warm cinematic sky/horizon gradient with subtle widescreen vignette
+    float dx = u - 0.5f, dy = v - 0.5f;
+    float vig = 1.0f - 0.55f * (dx * dx + dy * dy);
+    float r = (0.14f + 0.30f * (1.0f - v) + 0.16f * sinf(u * 3.14159f)) * vig;
+    float g = (0.16f + 0.22f * (1.0f - v) + 0.10f * cosf((v - 0.4f) * 4.0f)) * vig;
+    float b = (0.24f + 0.26f * v) * vig;
+    out[0] = r; out[1] = g; out[2] = b; out[3] = 1.0f;
+    if (u < 0.008f || u > 0.992f || v < 0.012f || v > 0.988f) {
+        out[0] = 0.04f; out[1] = 0.04f; out[2] = 0.05f;
+    }
+}
+
+// Screen-attached flat TransportBar card (synced at 42% with dock)
+static void sampleTransportBar(float u, float v, int front, float out[4]) {
+    (void)front;
+    float px = u * 1024.0f, py = v * 128.0f;
+    float sd = sdRoundRect(px, py, 0.0f, 0.0f, 1024.0f, 128.0f, 32.0f);
+    if (sd > 0.0f) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    out[0] = 0.075f; out[1] = 0.080f; out[2] = 0.098f; out[3] = 0.92f;
+    if (sd > -3.0f) {
+        blendOver(out, 0.75f, 0.78f, 0.85f, 0.25f);
+    }
+    // Play button on left
+    if (sdRoundRect(px, py, 24.0f, 24.0f, 104.0f, 104.0f, 20.0f) <= 0.0f) {
+        blendOver(out, 0.94f, 0.66f, 0.34f, 0.95f);
+    }
+    // Progress track synced to 42%
+    float tx0 = 140.0f, tx1 = 960.0f, ty = 64.0f;
+    float fillX = tx0 + (tx1 - tx0) * 0.42f;
+    if (sdRoundRect(px, py, tx0, ty - 7.0f, tx1, ty + 7.0f, 7.0f) <= 0.0f) {
+        blendOver(out, 1.0f, 1.0f, 1.0f, 0.24f);
+    }
+    if (sdRoundRect(px, py, tx0, ty - 7.0f, fillX, ty + 7.0f, 7.0f) <= 0.0f) {
+        blendOver(out, 0.94f, 0.66f, 0.34f, 0.98f);
+    }
+    float dx = px - fillX, dy = py - ty;
+    if (dx * dx + dy * dy <= 14.0f * 14.0f) {
+        blendOver(out, 0.99f, 0.99f, 1.0f, 1.0f);
+    }
+}
+
+// Perspective-correct rasteriser for a 3D quad card (writes depth where alpha >= 0.5,
+// matching xr_model.c's palette/dock depth proxy so front fingers render over and back
+// fingers are occluded behind the card)
+static void drawQuadCard(Image* im, const Camera* cam, XrPosef pose, float wM, float hM,
+                         CardSampler sampler) {
+    Vec3 r = quatRotate(pose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+    Vec3 u = quatRotate(pose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+    Vec3 n = quatRotate(pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    Vec3 c = { pose.position.x, pose.position.y, pose.position.z };
+    int front = vecDot(vecSub(cam->eye, c), n) >= 0.0f;
+
+    // Corners: 0=top-left (u=0,v=0), 1=top-right (1,0), 2=bot-right (1,1), 3=bot-left (0,1)
+    float hw = 0.5f * wM, hh = 0.5f * hM;
+    Vec3 corners[4] = {
+        { c.x - r.x * hw + u.x * hh, c.y - r.y * hw + u.y * hh, c.z - r.z * hw + u.z * hh },
+        { c.x + r.x * hw + u.x * hh, c.y + r.y * hw + u.y * hh, c.z + r.z * hw + u.z * hh },
+        { c.x + r.x * hw - u.x * hh, c.y + r.y * hw - u.y * hh, c.z + r.z * hw - u.z * hh },
+        { c.x - r.x * hw - u.x * hh, c.y - r.y * hw - u.y * hh, c.z - r.z * hw - u.z * hh },
+    };
+    float uv[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    Vec3 s[4];
+    float invW[4];
+    for (int k = 0; k < 4; k++) {
+        float w;
+        s[k] = project(cam, corners[k], &w);
+        if (w <= 1e-4f) {
+            return;
+        }
+        invW[k] = 1.0f / w;
+    }
+    static const int tris[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+    for (int ti = 0; ti < 2; ti++) {
+        int i0 = tris[ti][0], i1 = tris[ti][1], i2 = tris[ti][2];
+        float area = (s[i1].x - s[i0].x) * (s[i2].y - s[i0].y)
+                - (s[i2].x - s[i0].x) * (s[i1].y - s[i0].y);
+        if (fabsf(area) < 1e-9f) {
+            continue;
+        }
+        int minX = (int)floorf(fminf(s[i0].x, fminf(s[i1].x, s[i2].x)));
+        int maxX = (int)ceilf(fmaxf(s[i0].x, fmaxf(s[i1].x, s[i2].x)));
+        int minY = (int)floorf(fminf(s[i0].y, fminf(s[i1].y, s[i2].y)));
+        int maxY = (int)ceilf(fmaxf(s[i0].y, fmaxf(s[i1].y, s[i2].y)));
+        if (minX < cam->x0) minX = cam->x0;
+        if (minY < cam->y0) minY = cam->y0;
+        if (maxX > cam->x0 + cam->w - 1) maxX = cam->x0 + cam->w - 1;
+        if (maxY > cam->y0 + cam->h - 1) maxY = cam->y0 + cam->h - 1;
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                float px = x + 0.5f, py = y + 0.5f;
+                float w0 = ((s[i1].x - px) * (s[i2].y - py) - (s[i2].x - px) * (s[i1].y - py)) / area;
+                float w1 = ((s[i2].x - px) * (s[i0].y - py) - (s[i0].x - px) * (s[i2].y - py)) / area;
+                float w2 = ((s[i0].x - px) * (s[i1].y - py) - (s[i1].x - px) * (s[i0].y - py)) / area;
+                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+                    continue;
+                }
+                float z = w0 * s[i0].z + w1 * s[i1].z + w2 * s[i2].z;
+                size_t at = (size_t)y * im->w + x;
+                if (z >= im->depth[at]) {
+                    continue;
+                }
+                float q = w0 * invW[i0] + w1 * invW[i1] + w2 * invW[i2];
+                float uu = (w0 * uv[i0][0] * invW[i0] + w1 * uv[i1][0] * invW[i1]
+                            + w2 * uv[i2][0] * invW[i2]) / q;
+                float vv = (w0 * uv[i0][1] * invW[i0] + w1 * uv[i1][1] * invW[i1]
+                            + w2 * uv[i2][1] * invW[i2]) / q;
+                float rgba[4];
+                sampler(uu, vv, front, rgba);
+                if (rgba[3] < 0.02f) {
+                    continue;
+                }
+                if (rgba[3] >= 0.5f) {
+                    im->depth[at] = z;
+                }
+                float a = rgba[3];
+                for (int ch = 0; ch < 3; ch++) {
+                    im->rgb[at * 3 + ch] = rgba[ch] * a + im->rgb[at * 3 + ch] * (1.0f - a);
+                }
+            }
+        }
+    }
+}
+
+static void drawPaletteAndDock(Image* im, const Camera* cam, XrPosef palPose, int withDock) {
+    drawQuadCard(im, cam, palPose, PALETTE_W_M, PALETTE_H_M, samplePaletteCard);
+    if (withDock) {
+        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+        Vec3 up = quatRotate(palPose.orientation, (Vec3){ 0.0f, 0.5f * (PALETTE_H_M + dockH), 0.0f });
+        XrPosef dockPose = palPose;
+        dockPose.position.x += up.x;
+        dockPose.position.y += up.y;
+        dockPose.position.z += up.z;
+        drawQuadCard(im, cam, dockPose, PALETTE_W_M, dockH, sampleDockCard);
+    }
+}
+
+// Draws a thin glowing cyan near-ray beam from start to end
+static void drawRaySegment(Image* im, const Camera* cam, Vec3 start, Vec3 end) {
+    Vec3 dir = vecSub(end, start);
+    float len = sqrtf(vecDot(dir, dir));
+    if (len < 1e-4f) {
+        return;
+    }
+    Vec3 mid = { 0.5f * (start.x + end.x), 0.5f * (start.y + end.y), 0.5f * (start.z + end.z) };
+    Vec3 xAxis = { dir.x / len, dir.y / len, dir.z / len };
+    Vec3 toEye = vecNorm(vecSub(cam->eye, mid));
+    Vec3 yAxis = vecNorm(vecCross(toEye, xAxis));
+    Vec3 zAxis = vecCross(xAxis, yAxis);
+    XrPosef p;
+    p.position.x = mid.x;
+    p.position.y = mid.y;
+    p.position.z = mid.z;
+    p.orientation = quatFromBasis(xAxis, yAxis, zAxis);
+    // Tiny translucent ribbon via custom inline raster
+    float hw = 0.5f * len, hh = 0.0016f;
+    Vec3 corners[4] = {
+        { mid.x - xAxis.x * hw + yAxis.x * hh, mid.y - xAxis.y * hw + yAxis.y * hh, mid.z - xAxis.z * hw + yAxis.z * hh },
+        { mid.x + xAxis.x * hw + yAxis.x * hh, mid.y + xAxis.y * hw + yAxis.y * hh, mid.z + xAxis.z * hw + yAxis.z * hh },
+        { mid.x + xAxis.x * hw - yAxis.x * hh, mid.y + xAxis.y * hw - yAxis.y * hh, mid.z + xAxis.z * hw - yAxis.z * hh },
+        { mid.x - xAxis.x * hw - yAxis.x * hh, mid.y - xAxis.y * hw - yAxis.y * hh, mid.z - xAxis.z * hw - yAxis.z * hh },
+    };
+    Vec3 s[4];
+    for (int k = 0; k < 4; k++) {
+        float w;
+        s[k] = project(cam, corners[k], &w);
+        if (w <= 1e-4f) return;
+    }
+    static const int tris[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+    for (int ti = 0; ti < 2; ti++) {
+        int i0 = tris[ti][0], i1 = tris[ti][1], i2 = tris[ti][2];
+        float area = (s[i1].x - s[i0].x) * (s[i2].y - s[i0].y)
+                - (s[i2].x - s[i0].x) * (s[i1].y - s[i0].y);
+        if (fabsf(area) < 1e-9f) continue;
+        int minX = (int)floorf(fminf(s[i0].x, fminf(s[i1].x, s[i2].x)));
+        int maxX = (int)ceilf(fmaxf(s[i0].x, fmaxf(s[i1].x, s[i2].x)));
+        int minY = (int)floorf(fminf(s[i0].y, fminf(s[i1].y, s[i2].y)));
+        int maxY = (int)ceilf(fmaxf(s[i0].y, fmaxf(s[i1].y, s[i2].y)));
+        if (minX < cam->x0) minX = cam->x0;
+        if (minY < cam->y0) minY = cam->y0;
+        if (maxX > cam->x0 + cam->w - 1) maxX = cam->x0 + cam->w - 1;
+        if (maxY > cam->y0 + cam->h - 1) maxY = cam->y0 + cam->h - 1;
+        for (int y = minY; y <= maxY; y++) {
+            for (int x = minX; x <= maxX; x++) {
+                float px = x + 0.5f, py = y + 0.5f;
+                float w0 = ((s[i1].x - px) * (s[i2].y - py) - (s[i2].x - px) * (s[i1].y - py)) / area;
+                float w1 = ((s[i2].x - px) * (s[i0].y - py) - (s[i0].x - px) * (s[i2].y - py)) / area;
+                float w2 = ((s[i0].x - px) * (s[i1].y - py) - (s[i1].x - px) * (s[i0].y - py)) / area;
+                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                float z = w0 * s[i0].z + w1 * s[i1].z + w2 * s[i2].z;
+                size_t at = (size_t)y * im->w + x;
+                if (z >= im->depth[at]) continue;
+                float a = 0.55f;
+                im->rgb[at * 3 + 0] = 0.65f * a + im->rgb[at * 3 + 0] * (1.0f - a);
+                im->rgb[at * 3 + 1] = 0.88f * a + im->rgb[at * 3 + 1] * (1.0f - a);
+                im->rgb[at * 3 + 2] = 1.00f * a + im->rgb[at * 3 + 2] * (1.0f - a);
+            }
+        }
+    }
+    (void)p;
+}
+
+static Camera makeAspectCamera(Vec3 eye, Vec3 at, Vec3 up, float vFovDeg, int x0, int y0,
+                               int w, int h) {
+    Camera cam = cameraLookAt(eye, at, up, vFovDeg, x0, y0, w, h);
+    float aspect = (float)w / (float)h;
+    cam.proj[0] /= aspect;
+    return cam;
+}
+
+static void renderPaletteHoldPreviews(const char* dir) {
+    // Left grip held naturally at chest height, tilted slightly back (+10 deg)
+    XrPosef leftGrip = gripPose(1);
+    XrPosef rightGrip = gripPose(0);
+    rightGrip.position.x = 0.22f;
+    rightGrip.position.y = 1.07f;
+    rightGrip.position.z = -0.30f;
+
+    XrPosef palPose = paletteComputeHandBasePose(leftGrip, 0, 0);
+    Vec3 palCenter = { palPose.position.x, palPose.position.y, palPose.position.z };
+    Vec3 cornerFocus = poseApply(leftGrip, (Vec3){ 0.048f, 0.020f, -0.015f });
+    Vec3 up = { 0.0f, 1.0f, 0.0f };
+    Vec3 eye = { 0.0f, 1.56f, 0.04f };
+
+    HandInput holdIn = IN_HOLD(0.0f, 0.0f, 0, 0, 0, 0);
+    HandInput rightPointIn = IN(0.0f, 1.0f, 0, 1, 0, 0);
+    HandPose leftHold = poseFor(&holdIn);
+    HandPose rightPoint = poseFor(&rightPointIn);
+    Vec3 aimL = { 0.0f, -0.10f, -0.995f };
+    Vec3 aimR = vecNorm(vecSub(palCenter, (Vec3){ rightGrip.position.x, rightGrip.position.y, rightGrip.position.z }));
+
+    char path[512];
+
+    // 1. Hand mode with palette held — FIRST-PERSON view
+    {
+        int W = 840, H = 640;
+        Image im = imageMake(W, H, 0.09f, 0.10f, 0.13f);
+        Vec3 target = { palCenter.x - 0.01f, palCenter.y + 0.015f, palCenter.z };
+        Camera cam = makeAspectCamera(eye, target, up, 36.0f, 0, 0, W, H);
+        drawPaletteAndDock(&im, &cam, palPose, 1);
+        drawHand(&im, &cam, &leftHold, 1, leftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &cam, &leftHold, 1, leftGrip, &aimL, PASS_HAND_COLOUR);
+        drawHand(&im, &cam, &rightPoint, 0, rightGrip, &aimR, PASS_HAND_DEPTH);
+        drawHand(&im, &cam, &rightPoint, 0, rightGrip, &aimR, PASS_HAND_COLOUR);
+        Vec3 rayStart = poseApply(rightGrip, (Vec3){ -0.02f, 0.04f, -0.04f });
+        Vec3 rayEnd = poseApply(palPose, (Vec3){ 0.02f, -0.01f, 0.004f });
+        drawRaySegment(&im, &cam, rayStart, rayEnd);
+        snprintf(path, sizeof(path), "%s/hand-palette-first-person.png", dir);
+        if (writePng(path, &im)) printf("  %s\n", path);
+        free(im.rgb); free(im.depth);
+    }
+
+    // 2. Hand mode with palette held — SIDE views (left: full side profile, right: close-up edge-on pinch profile)
+    {
+        int W = 960, H = 520;
+        Image im = imageMake(W, H, 0.09f, 0.10f, 0.13f);
+        // Panel A: full side view from left-outer side (-X) looking across hand + card edge
+        Vec3 sideEye = { leftGrip.position.x - 0.44f, palCenter.y + 0.04f, palCenter.z + 0.05f };
+        Camera camA = makeAspectCamera(sideEye, (Vec3){ leftGrip.position.x + 0.06f, palCenter.y + 0.015f, palCenter.z },
+                                       up, 36.0f, 0, 0, W / 2, H);
+        drawPaletteAndDock(&im, &camA, palPose, 1);
+        drawHand(&im, &camA, &leftHold, 1, leftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &camA, &leftHold, 1, leftGrip, &aimL, PASS_HAND_COLOUR);
+
+        // Panel B: true edge-on close-up along the card plane (slightly left of the edge looking along +X)
+        Vec3 closeEye = { cornerFocus.x - 0.19f, cornerFocus.y + 0.015f, cornerFocus.z + 0.06f };
+        Camera camB = makeAspectCamera(closeEye, cornerFocus, up, 32.0f, W / 2, 0, W / 2, H);
+        clearDepth(&im);
+        drawPaletteAndDock(&im, &camB, palPose, 1);
+        drawHand(&im, &camB, &leftHold, 1, leftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &camB, &leftHold, 1, leftGrip, &aimL, PASS_HAND_COLOUR);
+
+        snprintf(path, sizeof(path), "%s/hand-palette-side.png", dir);
+        if (writePng(path, &im)) printf("  %s\n", path);
+        free(im.rgb); free(im.depth);
+    }
+
+    // 3. Hand mode with palette held — TOP view (left: pure top-down, right: back-3/4 showing curled index+middle behind card)
+    {
+        int W = 960, H = 520;
+        Image im = imageMake(W, H, 0.09f, 0.10f, 0.13f);
+        // Panel A: pure overhead view from directly above (+Y)
+        Vec3 topEye = { palCenter.x - 0.03f, palCenter.y + 0.56f, palCenter.z + 0.02f };
+        Camera camA = makeAspectCamera(topEye, (Vec3){ palCenter.x - 0.03f, palCenter.y, palCenter.z },
+                                       (Vec3){ 0.0f, 0.0f, -1.0f }, 36.0f, 0, 0, W / 2, H);
+        drawPaletteAndDock(&im, &camA, palPose, 1);
+        drawHand(&im, &camA, &leftHold, 1, leftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &camA, &leftHold, 1, leftGrip, &aimL, PASS_HAND_COLOUR);
+
+        // Panel B: back-3/4 view from behind the card showing curled index & middle cradling the back
+        Vec3 backEye = { palCenter.x - 0.06f, palCenter.y - 0.16f, palCenter.z - 0.44f };
+        Camera camB = makeAspectCamera(backEye, (Vec3){ palCenter.x - 0.03f, palCenter.y + 0.01f, palCenter.z },
+                                       up, 40.0f, W / 2, 0, W / 2, H);
+        clearDepth(&im);
+        drawPaletteAndDock(&im, &camB, palPose, 1);
+        drawHand(&im, &camB, &leftHold, 1, leftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &camB, &leftHold, 1, leftGrip, &aimL, PASS_HAND_COLOUR);
+
+        snprintf(path, sizeof(path), "%s/hand-palette-top.png", dir);
+        if (writePng(path, &im)) printf("  %s\n", path);
+        free(im.rgb); free(im.depth);
+    }
+
+    // 4. Controller mode with palette + dock (3 views: first-person, front-3/4 showing ring gap, top)
+    {
+        int W = 1260, H = 460;
+        int pw = W / 3;
+        Image im = imageMake(W, H, 0.09f, 0.10f, 0.13f);
+        Camera cams[3];
+        // View 1: wearer's first-person view
+        cams[0] = makeAspectCamera(eye, (Vec3){ palCenter.x - 0.03f, palCenter.y + 0.015f, palCenter.z },
+                                   up, 38.0f, 0, 0, pw, H);
+        // View 2: elevated front-left 3/4 view showing tracking ring gap clearly in depth
+        cams[1] = makeAspectCamera((Vec3){ leftGrip.position.x - 0.24f, palCenter.y + 0.24f, palCenter.z + 0.36f },
+                                   (Vec3){ leftGrip.position.x + 0.07f, palCenter.y + 0.01f, palCenter.z },
+                                   up, 40.0f, pw, 0, pw, H);
+        // View 3: overhead top-down view showing >= 2.2 cm horizontal clearance
+        cams[2] = makeAspectCamera((Vec3){ palCenter.x - 0.03f, palCenter.y + 0.58f, palCenter.z + 0.02f },
+                                   (Vec3){ palCenter.x - 0.03f, palCenter.y, palCenter.z },
+                                   (Vec3){ 0.0f, 0.0f, -1.0f }, 38.0f, 2 * pw, 0, pw, H);
+        for (int i = 0; i < 3; i++) {
+            clearDepth(&im);
+            drawPaletteAndDock(&im, &cams[i], palPose, 1);
+            drawModel(&im, &cams[i], 1, leftGrip);
+        }
+        snprintf(path, sizeof(path), "%s/controller-palette.png", dir);
+        if (writePng(path, &im)) printf("  %s\n", path);
+        free(im.rgb); free(im.depth);
+    }
+
+    // 5. Flat-mode cinema playback: flat screen + screen-attached TransportBar + palette WITH dock
+    {
+        int W = 960, H = 640;
+        Image im = imageMake(W, H, 0.05f, 0.055f, 0.075f);
+        // Raise left hand slightly as when glancing at the palette during flat cinema playback
+        XrPosef flatLeftGrip = leftGrip;
+        flatLeftGrip.position.x = -0.17f;
+        flatLeftGrip.position.y = 1.18f;
+        flatLeftGrip.position.z = -0.44f;
+        XrPosef flatRightGrip = rightGrip;
+        flatRightGrip.position.x = 0.21f;
+        flatRightGrip.position.y = 1.17f;
+        flatRightGrip.position.z = -0.34f;
+        XrPosef flatPalPose = paletteComputeHandBasePose(flatLeftGrip, 0, 0);
+        Vec3 flatPalCenter = { flatPalPose.position.x, flatPalPose.position.y, flatPalPose.position.z };
+        Vec3 flatAimR = vecNorm(vecSub(flatPalCenter, (Vec3){ flatRightGrip.position.x, flatRightGrip.position.y, flatRightGrip.position.z }));
+
+        Camera cam = makeAspectCamera(eye, (Vec3){ 0.0f, 1.38f, -1.20f }, up, 62.0f, 0, 0, W, H);
+        // Distant flat cinema screen (2.6 m away, 2.3 x 1.29 m)
+        XrPosef screenPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.80f, -2.60f } };
+        drawQuadCard(&im, &cam, screenPose, 2.30f, 1.29f, sampleCinemaScreen);
+        // Screen-attached flat TransportBar directly below the cinema screen (synced at 42%)
+        XrPosef barPose = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.04f, -2.52f } };
+        drawQuadCard(&im, &cam, barPose, 1.44f, 0.18f, sampleTransportBar);
+        // Foreground held palette WITH TransportDock strip above it (also at 42%)
+        drawPaletteAndDock(&im, &cam, flatPalPose, 1);
+        drawHand(&im, &cam, &leftHold, 1, flatLeftGrip, &aimL, PASS_HAND_DEPTH);
+        drawHand(&im, &cam, &leftHold, 1, flatLeftGrip, &aimL, PASS_HAND_COLOUR);
+        drawHand(&im, &cam, &rightPoint, 0, flatRightGrip, &flatAimR, PASS_HAND_DEPTH);
+        drawHand(&im, &cam, &rightPoint, 0, flatRightGrip, &flatAimR, PASS_HAND_COLOUR);
+        Vec3 rayStart = poseApply(flatRightGrip, (Vec3){ -0.02f, 0.04f, -0.04f });
+        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+        Vec3 dockHit = poseApply(flatPalPose, (Vec3){ -0.01f, 0.5f * (PALETTE_H_M + dockH) - 0.006f, 0.004f });
+        drawRaySegment(&im, &cam, rayStart, dockHit);
+        snprintf(path, sizeof(path), "%s/flat-palette-with-dock.png", dir);
+        if (writePng(path, &im)) printf("  %s\n", path);
+        free(im.rgb); free(im.depth);
+    }
+}
+
 int main(int argc, char** argv) {
-    const char* dir = argc > 1 ? argv[1] : "hand-preview";
-    const char* modelPath = argc > 2 ? argv[2] : NULL;
+    int paletteHoldMode = 0;
+    int argBase = 1;
+    if (argc > 1 && strcmp(argv[1], "--palette-hold") == 0) {
+        paletteHoldMode = 1;
+        argBase = 2;
+    }
+    const char* dir = argc > argBase ? argv[argBase] : "hand-preview";
+    const char* modelPath = argc > argBase + 1 ? argv[argBase + 1] : NULL;
     crcInit();
     mkdir(dir, 0755);
     if (!handMeshBuild(handVerts, HAND_MESH_VERTS_MAX, handIdx16, HAND_MESH_INDICES_MAX,
@@ -628,6 +1189,10 @@ int main(int argc, char** argv) {
     }
     printf("hand mesh: %d vertices, %d triangles\n", handVertexCount, handIndexCount / 3);
     int withModel = modelPath != NULL && loadModel(modelPath);
+    if (paletteHoldMode) {
+        renderPaletteHoldPreviews(dir);
+        return 0;
+    }
     for (int c = 0; c < CASE_COUNT; c++) {
         renderCase(dir, &CASES[c], withModel);
     }
