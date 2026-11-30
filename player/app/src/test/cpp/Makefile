@@ -10,7 +10,8 @@ AUDIO := ../../main/jni/xr-audio
 INCLUDES := -Istubs -I$(SRC)
 OUT := build
 
-TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/test_atlas $(OUT)/test_roommesh \
+TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/test_gated_replay \
+         $(OUT)/test_atlas $(OUT)/test_roommesh \
          $(OUT)/test_layout $(OUT)/test_audio $(OUT)/test_rate $(OUT)/test_gate \
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
@@ -25,7 +26,7 @@ ifneq ($(SWR_FLAGS),)
 TESTS += $(OUT)/test_swr_matrix
 endif
 
-.PHONY: test clean hand-preview
+.PHONY: test clean hand-preview replay
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
@@ -51,6 +52,28 @@ $(OUT)/test_depthalign: test_depthalign.c check.h $(SRC)/xr_depthalign.c $(SRC)/
                         $(SRC)/xr_depthmap.c $(SRC)/xr_depthmap.h $(SRC)/xr_shared.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_depthalign.c $(SRC)/xr_depthalign.c $(SRC)/xr_depthmap.c -lm
+
+# Dreama Host's 逐帧 depth through the real gated ring, in the headset's start
+# and loop order: synthetic arrivals and the ones recorded from a Mac (data/)
+$(OUT)/test_gated_replay: test_gated_replay.c gated_replay.c check.h $(SRC)/xr_depthalign.c \
+                          $(SRC)/xr_depthalign.h $(SRC)/xr_depthmap.c $(SRC)/xr_depthmap.h \
+                          $(SRC)/xr_shared.h data/dreama_host_1080p60.trace
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_gated_replay.c $(SRC)/xr_depthalign.c $(SRC)/xr_depthmap.c -lm
+
+# Replays any recorded trace (DreamaHostAppInteropTest, DREAMA_INTEROP_TRACE_OUT):
+#     make -C app/src/test/cpp replay TRACE=/path/to/trace [HZ=72 DECODE_MS=6 READY=1]
+HZ ?= 72
+DECODE_MS ?= 6
+READY ?= 1
+$(OUT)/gated_replay: gated_replay.c $(SRC)/xr_depthalign.c $(SRC)/xr_depthalign.h $(SRC)/xr_depthmap.c \
+                     $(SRC)/xr_depthmap.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ gated_replay.c $(SRC)/xr_depthalign.c $(SRC)/xr_depthmap.c -lm
+
+replay: $(OUT)/gated_replay
+	@test -n "$(TRACE)" || (echo "make replay TRACE=/path/to/trace" && exit 2)
+	./$(OUT)/gated_replay "$(TRACE)" $(HZ) $(DECODE_MS) $(READY)
 
 # Reads the atlases that ship as well, relative to this directory
 $(OUT)/test_atlas: test_atlas.c check.h $(SRC)/xr_atlas.c $(SRC)/xr_atlas.h

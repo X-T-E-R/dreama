@@ -22,6 +22,10 @@ import java.util.concurrent.CopyOnWriteArrayList
  * settings screen describes, and runs what arrives through the player's pure pieces: parameter sets for
  * the decoder, frameId → pts → frameId, Mac depth picked for each frame, Opus csd and the jitter buffer.
  * Input is not asked for, so the Mac's pointer is never moved.
+ *
+ * With DREAMA_INTEROP_TRACE_OUT=/path/to/trace the first stream's arrival times (video frames, which of them
+ * announced a depth, and the depths) are written there for the renderer's own gated ring to replay
+ * (app/src/test/cpp/gated_replay.c: make -C app/src/test/cpp replay TRACE=/path/to/trace).
  */
 class DreamaHostAppInteropTest {
     @Test
@@ -39,7 +43,7 @@ class DreamaHostAppInteropTest {
         var pinAsked = 0
 
         // 1) Pair (PIN from the host's test file) and stream briefly.
-        val first = run(host!!, port, identity, trust, decoders, prefs, streamMs = 6000, simulateGated = true) { req ->
+        val first = run(host!!, port, identity, trust, decoders, prefs, streamMs = 6000, recordGated = true) { req ->
             pinAsked++
             val f = File(pinFile!!)
             val deadline = System.currentTimeMillis() + req.timeoutSec * 1000L
@@ -65,20 +69,37 @@ class DreamaHostAppInteropTest {
 
     private class Result(val hostId: String)
 
+    private class VideoArrival(val frameId: Long, val hasDepth: Boolean, val arrivalNs: Long)
+
+    /** gated_replay.c's trace: times in µs from the first video frame; no addresses, ids or keys. */
+    private fun writeTrace(out: File, st: StreamInfo, video: List<VideoArrival>, depth: Map<Long, Long>) {
+        val t0 = video.minOf { it.arrivalNs }
+        val sb = StringBuilder("# dreama-host gated trace v1\n")
+        sb.append("stream ${st.width} ${st.height} ${st.fps} ${st.depthWidth} ${st.depthHeight} ${st.depthFps}\n")
+        for (v in video.sortedBy { it.arrivalNs }) {
+            sb.append("v ${v.frameId} ${if (v.hasDepth) 1 else 0} ${(v.arrivalNs - t0) / 1000}\n")
+        }
+        for ((id, ns) in depth.entries.sortedBy { it.value }) {
+            sb.append("d $id ${(ns - t0) / 1000}\n")
+        }
+        out.parentFile?.mkdirs()
+        out.writeText(sb.toString())
+    }
+
     private fun run(
         host: String, port: Int, identity: ClientIdentity, trust: TrustStore, decoders: DecoderSupport,
-        prefs: MapPrefsStore, streamMs: Long = 3000, simulateGated: Boolean = false, pin: PinProvider,
+        prefs: MapPrefsStore, streamMs: Long = 3000, recordGated: Boolean = false, pin: PinProvider,
     ): Result {
         val video = CopyOnWriteArrayList<VideoAccessUnit>()
         val depth = CopyOnWriteArrayList<DepthFrame>()
         val audio = CopyOnWriteArrayList<AudioPacket>()
-        // Local arrival times, for the gated ring model
-        val videoArrival = CopyOnWriteArrayList<GatedDepthSim.VideoArrival>()
+        // Local arrival times, for the gated ring's replay
+        val videoArrival = CopyOnWriteArrayList<VideoArrival>()
         val depthArrival = java.util.concurrent.ConcurrentHashMap<Long, Long>()
         val session = DreamaHostSession(identity, trust, "PICO 4 app interop", decoders.clientCaps(input = false),
             object : DreamaHostListener {
                 override fun onVideoFrame(unit: VideoAccessUnit) {
-                    videoArrival.add(GatedDepthSim.VideoArrival(unit.frameId, unit.hasDepth, System.nanoTime()))
+                    videoArrival.add(VideoArrival(unit.frameId, unit.hasDepth, System.nanoTime()))
                     video.add(unit)
                 }
                 override fun onDepthFrame(frame: DepthFrame) {
@@ -145,16 +166,20 @@ class DreamaHostAppInteropTest {
                 core.fillFrom(depth.last(), out)
                 assertTrue(out.all { it.isFinite() })
 
-                if (simulateGated) {
-                    // 逐帧 on the Mac's default stream: the gated ring model fed this run's arrivals
+                if (recordGated) {
+                    // 逐帧 on the Mac's default stream: this run's arrivals, for the renderer's ring to replay
                     assertTrue("the Mac's default stream, not its aligned mode", !request.aligned)
                     val span = (videoArrival.last().arrivalNs - videoArrival.first().arrivalNs) / 1_000_000
                     assertTrue("≥ 5 s of arrivals: $span ms", span >= 5000)
-                    val sim = GatedDepthSim(stream.fps).run(videoArrival, depthArrival)
-                    println("app-interop: gated (Mac default, ${stream.fps} fps, depth ${stream.depthFps} fps): $sim")
                     val announcedN = videoArrival.count { it.hasDepth }
-                    assertTrue(sim.presented >= videoArrival.size * 9 / 10)
-                    assertTrue("fallbacks ${sim.fallback} of $announcedN announced", sim.fallback <= announcedN / 10)
+                    val came = videoArrival.count { it.hasDepth && depthArrival.containsKey(it.frameId) }
+                    println("app-interop: ${videoArrival.size} frames over $span ms, $announcedN announced a " +
+                        "depth, $came of them came")
+                    assertTrue("announced depths that came: $came of $announcedN", came >= announcedN * 9 / 10)
+                    System.getenv("DREAMA_INTEROP_TRACE_OUT")?.takeIf { it.isNotBlank() }?.let { path ->
+                        writeTrace(File(path), stream, videoArrival, depthArrival)
+                        println("app-interop: gated trace written (${videoArrival.size} frames)")
+                    }
                 }
             }
 
