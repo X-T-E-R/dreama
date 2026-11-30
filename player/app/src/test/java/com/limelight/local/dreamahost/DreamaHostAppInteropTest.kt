@@ -71,11 +71,17 @@ class DreamaHostAppInteropTest {
 
     private class VideoArrival(val frameId: Long, val hasDepth: Boolean, val arrivalNs: Long)
 
-    /** gated_replay.c's trace: times in µs from the first video frame; no addresses, ids or keys. */
+    /**
+     * gated_replay.c's trace: times in µs from the first video frame; no addresses, ids or keys. The header's
+     * depth rate is the one received (maps per second over the video span), then the Mac's cap (0 = none).
+     */
     private fun writeTrace(out: File, st: StreamInfo, video: List<VideoArrival>, depth: Map<Long, Long>) {
         val t0 = video.minOf { it.arrivalNs }
+        val spanNs = video.maxOf { it.arrivalNs } - t0
+        val depthFps = if (spanNs > 0) Math.round(depth.size * 1e9 / spanNs) else 0L
         val sb = StringBuilder("# dreama-host gated trace v1\n")
-        sb.append("stream ${st.width} ${st.height} ${st.fps} ${st.depthWidth} ${st.depthHeight} ${st.depthFps}\n")
+        sb.append("stream ${st.width} ${st.height} ${st.fps} ${st.depthWidth} ${st.depthHeight} $depthFps " +
+            "${st.depthFps}\n")
         for (v in video.sortedBy { it.arrivalNs }) {
             sb.append("v ${v.frameId} ${if (v.hasDepth) 1 else 0} ${(v.arrivalNs - t0) / 1000}\n")
         }

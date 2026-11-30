@@ -337,10 +337,16 @@ int depthAlignInitRingSlots(int eligible, int videoW, int videoH, int depthW, in
 #define DEPTH_ALIGN_GATED_STATE_ACTIVE   3  // holding frames for their own depth
 #define DEPTH_ALIGN_GATED_STATE_MISSING  4  // asked for and the model is up, but no memory was planned
 #define DEPTH_ALIGN_GATED_STATE_OVER_CAP 5  // asked for, the source does not fit the VRAM cap
+#define DEPTH_ALIGN_GATED_STATE_GL_FAILED 6 // asked for and planned, its GL objects could not be made
 // What the live depth-gated ring is doing, for the one-time log and the
-// player's on-device check (XrRenderer.getGatedRingStatus).
+// player's on-device check (XrRenderer.getGatedRingStatus). overCap: the plan
+// did not fit the VRAM cap; glFailed: the ring cannot be used (set with
+// overCap too, or alone for a GL or allocation failure).
 int depthAlignGatedState(int liveGated, int depthModelReady, int ringSlots, int minSlots,
-                         int ringFailed, int inUse);
+                         int overCap, int glFailed, int inUse);
+// nativeInit: the state before the first render loop (WAITING when asked for,
+// so the player never reads OFF for a ring that is on its way).
+int depthAlignGatedInitState(int liveDepthGated);
 const char* depthAlignGatedStateName(int state);
 // Hold (ms, bucket floor) at the given percentile of a window's held frames, or -1 with none.
 int depthAlignGatedHoldPercentileMs(const DepthAlignStats* st, int percent);

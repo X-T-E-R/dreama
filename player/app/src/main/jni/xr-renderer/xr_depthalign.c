@@ -1198,20 +1198,32 @@ int depthAlignInitRingSlots(int eligible, int videoW, int videoH, int depthW, in
 }
 
 int depthAlignGatedState(int liveGated, int depthModelReady, int ringSlots, int minSlots,
-                         int ringFailed, int inUse) {
+                         int overCap, int glFailed, int inUse) {
     if (!liveGated) {
         return DEPTH_ALIGN_GATED_STATE_OFF;
     }
     if (!depthModelReady) {
         return DEPTH_ALIGN_GATED_STATE_WAITING;
     }
-    if (ringSlots <= 0) {
-        return ringFailed ? DEPTH_ALIGN_GATED_STATE_OVER_CAP : DEPTH_ALIGN_GATED_STATE_MISSING;
+    if (overCap) {
+        return DEPTH_ALIGN_GATED_STATE_OVER_CAP;
     }
-    if (ringSlots < minSlots || ringFailed) {
+    if (glFailed) {
+        // Planned (or would have been), but its textures, programs or buffers failed
+        return DEPTH_ALIGN_GATED_STATE_GL_FAILED;
+    }
+    if (ringSlots <= 0) {
+        return DEPTH_ALIGN_GATED_STATE_MISSING;
+    }
+    if (ringSlots < minSlots) {
+        // Fits, but not with the slots this rate needs
         return DEPTH_ALIGN_GATED_STATE_OVER_CAP;
     }
     return inUse ? DEPTH_ALIGN_GATED_STATE_ACTIVE : DEPTH_ALIGN_GATED_STATE_READY;
+}
+
+int depthAlignGatedInitState(int liveDepthGated) {
+    return liveDepthGated ? DEPTH_ALIGN_GATED_STATE_WAITING : DEPTH_ALIGN_GATED_STATE_OFF;
 }
 
 const char* depthAlignGatedStateName(int state) {
@@ -1222,6 +1234,7 @@ const char* depthAlignGatedStateName(int state) {
         case DEPTH_ALIGN_GATED_STATE_ACTIVE: return "active";
         case DEPTH_ALIGN_GATED_STATE_MISSING: return "MISSING (no ring memory planned)";
         case DEPTH_ALIGN_GATED_STATE_OVER_CAP: return "over the VRAM cap";
+        case DEPTH_ALIGN_GATED_STATE_GL_FAILED: return "GL setup FAILED (textures, programs or buffers)";
         default: return "?";
     }
 }

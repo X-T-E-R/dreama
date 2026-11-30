@@ -23,7 +23,10 @@
 // (DREAMA_INTEROP_TRACE_OUT) against a real Mac host:
 //
 //   # dreama-host gated trace v1
-//   stream <w> <h> <fps> <depthW> <depthH> <depthFps>
+//   stream <w> <h> <fps> <depthW> <depthH> <depthFps> [<depthCap>]
+//                  depthFps: depth maps received per second over the trace's
+//                  video span, rounded; depthCap: the Mac's STREAM_STARTED
+//                  depthFps (0 = no cap; older traces leave it out)
 //   v <frameId> <hasDepth 0|1> <arrival us>     one per video frame received
 //   d <frameId> <arrival us>                    one per depth map received
 //
@@ -55,7 +58,8 @@ typedef struct {
 } ReplayFrame;
 
 typedef struct {
-    int width, height, fps, depthW, depthH, depthFps;
+    int width, height, fps, depthW, depthH, depthFps, depthCap;
+    int depthMaps;        // d lines read
     int count;
     ReplayFrame frames[REPLAY_MAX_FRAMES];
 } ReplayTrace;
@@ -137,8 +141,8 @@ static int replayLoad(const char* path, ReplayTrace* t) {
             }
         }
         else if (line[0] == 's') {
-            sscanf(line, "stream %d %d %d %d %d %d", &t->width, &t->height, &t->fps,
-                   &t->depthW, &t->depthH, &t->depthFps);
+            sscanf(line, "stream %d %d %d %d %d %d %d", &t->width, &t->height, &t->fps,
+                   &t->depthW, &t->depthH, &t->depthFps, &t->depthCap);
         }
     }
     // Depths second, matched by frameId (they may come before their frame)
@@ -146,6 +150,7 @@ static int replayLoad(const char* path, ReplayTrace* t) {
     while (fgets(line, sizeof(line), f) != NULL) {
         long long id, us;
         if (line[0] == 'd' && sscanf(line + 1, "%lld %lld", &id, &us) == 2) {
+            t->depthMaps++;
             for (int i = 0; i < t->count; i++) {
                 if (t->frames[i].frameId == id) {
                     if (t->frames[i].depthNs < 0) t->frames[i].depthNs = (int64_t)us * 1000;

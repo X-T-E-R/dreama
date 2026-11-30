@@ -43,6 +43,7 @@ import com.limelight.local.dreamahost.HostDepthHealth
 import com.limelight.local.dreamahost.HostInfo
 import com.limelight.local.dreamahost.PinProvider
 import com.limelight.local.dreamahost.ReconnectPolicy
+import com.limelight.local.dreamahost.RendererPlan
 import com.limelight.local.dreamahost.SessionState
 import com.limelight.local.dreamahost.StartStreamRequest
 import com.limelight.local.dreamahost.StreamInfo
@@ -145,6 +146,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val gatedRingCheck = GatedRingCheck()
     private val gatedRingStatus = LongArray(GatedRingCheck.STATUS_SIZE)
     private var gatingOn = false
+    // What the renderer was started for: its size, rate, depth and 逐帧 ring stay with the first stream
+    @Volatile private var rendererPlan: RendererPlan? = null
 
     private val input: DreamaInputMapper = DreamaInputMapper(
         send = { e -> session?.sendInput(e) },
@@ -256,7 +259,16 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             // A new stream: the gated ring forgets the last one's frames and the depths they waited for
             renderer?.resetLiveDepthGate()
             session?.requestKeyframe()
-            renderer?.showNotice(getString(R.string.dreama_connected_to, hostName), null)
+            // The renderer keeps the size, rate, depth and ring it was started for: say when this one differs
+            val plan = rendererPlan
+            val note = plan?.note(st.width, st.height, st.fps, st.hasDepth) ?: RendererPlan.Note.NONE
+            if (plan != null && note != RendererPlan.Note.NONE) {
+                plan.logLine(note, st.width, st.height, st.fps, st.hasDepth)?.let { LimeLog.warning("$TAG $it") }
+                renderer?.showNotice(getString(R.string.dreama_notice_reconnect_needed),
+                    dreamaPlanNote(this, plan, note, st.width, st.height, st.fps))
+            } else {
+                renderer?.showNotice(getString(R.string.dreama_connected_to, hostName), null)
+            }
         }
         // An end that came in before this point was not handled by handleState (not streaming yet).
         (s.state.value as? SessionState.Ended)?.let { onStreamingEnded(s, it.reason) }
@@ -298,6 +310,11 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
         prefs.enablePerfOverlay = settings.statsOverlay
         overlayOn = prefs.enablePerfOverlay
+        val plan = RendererPlan(st.width, st.height, st.fps, macSource = settings.depthSource == DreamaDepthSource.MAC,
+            hasDepth = st.hasDepth, exact = settings.depthAlign == DreamaDepthAlign.EXACT)
+        rendererPlan = plan
+        plan.logLine(plan.note(st.width, st.height, st.fps, st.hasDepth), st.width, st.height, st.fps,
+            st.hasDepth)?.let { LimeLog.warning("$TAG $it") }
 
         val r = XrRenderer()
         r.setLocalMedia(false)
@@ -590,7 +607,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             audioLate = a?.jitter?.late ?: 0L,
             audioGaps = a?.jitter?.gaps ?: 0L,
             gated = if (gatedMode) lastGatedWindow else null,
-            gatedRingFailed = gatedMode && gatedRingCheck.failed,
+            gatedRing = if (gatedMode) gatedRingCheck.verdict else GatedRingCheck.Verdict.PENDING,
+            planNote = rendererPlan?.let { p ->
+                dreamaPlanNote(this, p, p.note(st.width, st.height, st.fps, st.hasDepth), st.width, st.height, st.fps)
+            },
         ), dreamaStatsLabels(this), dreamaGatedLabels(this))
         r.setOverlayText(text)
     }

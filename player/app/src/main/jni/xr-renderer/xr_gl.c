@@ -1458,14 +1458,16 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
 
     if (liveGated) {
         int gstate = depthAlignGatedState(1, ctx->depthModelGlReady, ctx->alignRingSlots,
-                                          minSlotsNow, ctx->alignRingGlFailed, useRing);
+                                          minSlotsNow, ctx->alignRingOverCap,
+                                          ctx->alignRingGlFailed, useRing);
         atomic_store_explicit(&ctx->gatedRingState, gstate, memory_order_release);
         atomic_store_explicit(&ctx->gatedRingPresented,
                               (long long)ctx->alignRing.gatedPresentedTotal, memory_order_relaxed);
         if (gstate != ctx->gatedRingLoggedState
                 && (gstate == DEPTH_ALIGN_GATED_STATE_ACTIVE
                     || gstate == DEPTH_ALIGN_GATED_STATE_MISSING
-                    || gstate == DEPTH_ALIGN_GATED_STATE_OVER_CAP)) {
+                    || gstate == DEPTH_ALIGN_GATED_STATE_OVER_CAP
+                    || gstate == DEPTH_ALIGN_GATED_STATE_GL_FAILED)) {
             // Once per change into a state that matters: on, or asked for and not there
             int bad = gstate != DEPTH_ALIGN_GATED_STATE_ACTIVE;
             ctx->gatedRingLoggedState = gstate;

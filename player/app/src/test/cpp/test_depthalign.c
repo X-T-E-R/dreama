@@ -1289,6 +1289,7 @@ typedef struct {
     int modelReady;     // ctx->depthModelGlReady
     int slots;          // ctx->alignRingSlots
     int ringFailed;     // ctx->alignRingGlFailed
+    int overCap;        // ctx->alignRingOverCap
     DepthAlignRing ring;
 } StartOrderCtx;
 
@@ -1308,6 +1309,7 @@ static void startOrderInitDepthModel(StartOrderCtx* c, int videoW, int videoH) {
     c->slots = depthAlignInitRingSlots(c->eligible, videoW, videoH, 518, 294, c->fps,
                                        &w, &h, &bytes, &overCap);
     c->ringFailed = c->eligible && c->slots <= 0;
+    c->overCap = c->ringFailed;
     if (c->slots > 0) {
         depthAlignSetCapacity(&c->ring, c->slots);
     }
@@ -1333,7 +1335,7 @@ static int startOrderSync(StartOrderCtx* c, int stereoActive, int* useRingOut) {
     depthAlignGatedNoteInUse(&c->ring, useRing);
     if (useRingOut != NULL) *useRingOut = useRing;
     return depthAlignGatedState(c->liveGated, c->modelReady, c->slots, minSlots,
-                                c->ringFailed, useRing);
+                                c->overCap, c->ringFailed, useRing);
 }
 
 static void testStartOrderGatedRingGetsItsMemory(void) {
@@ -1385,7 +1387,11 @@ static void testStartOrderGatedRingGetsItsMemory(void) {
     CHECK(depthAlignInitEligible(1, 1, 0) == 1);
     CHECK(depthAlignInitEligible(1, 0, 0) == 0);
     CHECK(depthAlignInitEligible(0, 1, 0) == 0);
-    CHECK(depthAlignGatedState(0, 1, 8, 6, 0, 1) == DEPTH_ALIGN_GATED_STATE_OFF);
+    CHECK(depthAlignGatedState(0, 1, 8, 6, 0, 0, 1) == DEPTH_ALIGN_GATED_STATE_OFF);
+    // nativeInit: WAITING from the start when asked for, so the player never
+    // reads OFF for a ring on its way (GatedRingCheck treats OFF as not in place)
+    CHECK(depthAlignGatedInitState(1) == DEPTH_ALIGN_GATED_STATE_WAITING);
+    CHECK(depthAlignGatedInitState(0) == DEPTH_ALIGN_GATED_STATE_OFF);
 }
 
 // The order the first device build had: the gate was turned on by a setter
@@ -1411,10 +1417,27 @@ static void testStartOrderLateSetterIsCaught(void) {
     // Too big for the VRAM cap is told apart from missing
     startOrderNativeInit(&c, 0, 0, 1, 60.0f, 60);
     startOrderInitDepthModel(&c, 7680, 4320);
-    CHECK(c.slots == 0 && c.ringFailed == 1);
+    CHECK(c.slots == 0 && c.ringFailed == 1 && c.overCap == 1);
     c.gatingOn = 1;
     CHECK(startOrderSync(&c, 1, &useRing) == DEPTH_ALIGN_GATED_STATE_OVER_CAP);
     CHECK(useRing == 0);
+
+    // Planned and in budget, then ensureAlignRingGl (or the seed buffer) failed:
+    // its own state, not the VRAM cap
+    startOrderNativeInit(&c, 0, 0, 1, 60.0f, 60);
+    startOrderInitDepthModel(&c, 1920, 1080);
+    CHECK(c.slots >= DEPTH_ALIGN_MIN_SLOTS_HIGH_FPS && c.overCap == 0);
+    c.ringFailed = 1;
+    c.gatingOn = 1;
+    CHECK(startOrderSync(&c, 1, &useRing) == DEPTH_ALIGN_GATED_STATE_GL_FAILED);
+    CHECK(useRing == 0);
+    // The seed buffer failure leaves no slots: still a GL/allocation failure, not missing
+    CHECK(depthAlignGatedState(1, 1, 0, 6, 0, 1, 0) == DEPTH_ALIGN_GATED_STATE_GL_FAILED);
+    // Fits, but with fewer slots than the rate needs: over the cap
+    CHECK(depthAlignGatedState(1, 1, 3, 6, 0, 0, 0) == DEPTH_ALIGN_GATED_STATE_OVER_CAP);
+    CHECK(depthAlignGatedState(1, 1, 0, 6, 0, 0, 0) == DEPTH_ALIGN_GATED_STATE_MISSING);
+    CHECK(strcmp(depthAlignGatedStateName(DEPTH_ALIGN_GATED_STATE_GL_FAILED),
+                 depthAlignGatedStateName(DEPTH_ALIGN_GATED_STATE_OVER_CAP)) != 0);
     CHECK(strcmp(depthAlignGatedStateName(DEPTH_ALIGN_GATED_STATE_ACTIVE), "active") == 0);
 }
 

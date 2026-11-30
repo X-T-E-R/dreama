@@ -303,10 +303,37 @@ class DreamaHostAppStateTest {
         val w = GatedDepthWindow(300, 300, 0, 0, 0, 0, -1, -1, 0, 0, 33_000)
         val text = DreamaStatsFormatter.format(
             DreamaStatsFormatter.Input(StreamStats(videoFps = 60.0), 60.0, 1920, 1080, "HEVC",
-                DepthSourceLabel.MAC, 0, 0, 0, 0, gated = w, gatedRingFailed = true),
+                DepthSourceLabel.MAC, 0, 0, 0, 0, gated = w, gatedRing = GatedRingCheck.Verdict.NOT_IN_PLACE),
             labels, gl,
         )
         assertTrue(text, text.contains("深度 逐帧没有生效\n"))
         assertFalse(text, text.contains("逐帧 100%"))
+
+        // Each reason its own line; a reason without its own text says the general one
+        val gl2 = gl.copy(overCap = "超出显存上限", glFailed = "显存资源没有建好")
+        fun withRing(v: GatedRingCheck.Verdict, l: GatedDepthWindow.Labels) = DreamaStatsFormatter.format(
+            DreamaStatsFormatter.Input(StreamStats(videoFps = 60.0), 60.0, 1920, 1080, "HEVC",
+                DepthSourceLabel.MAC, 0, 0, 0, 0, gated = w, gatedRing = v), labels, l)
+        assertTrue(withRing(GatedRingCheck.Verdict.OVER_CAP, gl2).contains("深度 超出显存上限\n"))
+        assertTrue(withRing(GatedRingCheck.Verdict.GL_FAILED, gl2).contains("深度 显存资源没有建好\n"))
+        assertTrue(withRing(GatedRingCheck.Verdict.GL_FAILED, gl).contains("深度 逐帧没有生效\n"))
+        // In place (or not known yet): the window's rates
+        assertTrue(withRing(GatedRingCheck.Verdict.ACTIVE, gl2).contains("深度 逐帧 100%"))
+        assertTrue(withRing(GatedRingCheck.Verdict.PENDING, gl2).contains("深度 逐帧 100%"))
+    }
+
+    @Test
+    fun statsTextSaysWhenTheStreamIsNotTheOneTheRendererStartedFor() {
+        val labels = DreamaStatsFormatter.Labels("画面", "延迟", "深度", "网络") { it.name }
+        val text = DreamaStatsFormatter.format(
+            DreamaStatsFormatter.Input(StreamStats(videoFps = 60.0), 60.0, 2560, 1440, "HEVC",
+                DepthSourceLabel.MAC, 0, 0, 0, 0, planNote = "退出后重新连接"),
+            labels,
+        )
+        assertTrue(text, text.contains("\n退出后重新连接\n"))
+        val none = DreamaStatsFormatter.format(
+            DreamaStatsFormatter.Input(StreamStats(videoFps = 60.0), 60.0, 2560, 1440, "HEVC",
+                DepthSourceLabel.MAC, 0, 0, 0, 0), labels)
+        assertEquals(4, none.lines().size)
     }
 }

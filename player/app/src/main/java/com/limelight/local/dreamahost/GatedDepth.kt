@@ -136,8 +136,24 @@ data class GatedDepthWindow(
 
     private fun pct(n: Long) = String.format(Locale.ROOT, "%.0f%%", percent(n))
 
+    /**
+     * notInPlace / overCap / glFailed: the overlay's line when 逐帧 was asked for and the ring is not there
+     * ([GatedRingCheck.Verdict] NOT_IN_PLACE, OVER_CAP, GL_FAILED); an empty one falls back to notInPlace.
+     */
     data class Labels(val exact: String, val held: String, val fallback: String, val between: String,
-                      val hold: String, val notInPlace: String = "")
+                      val hold: String, val notInPlace: String = "", val overCap: String = "",
+                      val glFailed: String = "") {
+        /** The line for a ring that is not in place, or null when the verdict is not a failure. */
+        fun ringLine(verdict: GatedRingCheck.Verdict): String? {
+            val text = when (verdict) {
+                GatedRingCheck.Verdict.NOT_IN_PLACE -> notInPlace
+                GatedRingCheck.Verdict.OVER_CAP -> overCap.ifEmpty { notInPlace }
+                GatedRingCheck.Verdict.GL_FAILED -> glFailed.ifEmpty { notInPlace }
+                GatedRingCheck.Verdict.PENDING, GatedRingCheck.Verdict.ACTIVE -> return null
+            }
+            return text.ifEmpty { null }
+        }
+    }
 
     companion object {
         const val SIZE = 11
@@ -166,9 +182,11 @@ fun gatingWanted(mode: DreamaDepthAlign, macDepth: Boolean, source: HostDepthHea
  * presenting frames for their own depth. [step] takes XrRenderer.getGatedRingStatus's four numbers (state,
  * ring slots, in use, frames presented this session) and returns a line to log when the verdict changes:
  * once when the ring is seen holding frames, once (as an error) when it was asked for and is not there.
+ * The player steps it only when 逐帧 was asked for, so a renderer that reads OFF (started without the
+ * gate) is not in place too.
  */
 class GatedRingCheck {
-    enum class Verdict { PENDING, ACTIVE, NOT_IN_PLACE, OVER_CAP }
+    enum class Verdict { PENDING, ACTIVE, NOT_IN_PLACE, OVER_CAP, GL_FAILED }
 
     class Line(val error: Boolean, val text: String)
 
@@ -181,8 +199,9 @@ class GatedRingCheck {
         val slots = status[1]
         val presented = status[3]
         val next = when {
-            state == STATE_MISSING -> Verdict.NOT_IN_PLACE
+            state == STATE_OFF || state == STATE_MISSING -> Verdict.NOT_IN_PLACE
             state == STATE_OVER_CAP -> Verdict.OVER_CAP
+            state == STATE_GL_FAILED -> Verdict.GL_FAILED
             state == STATE_ACTIVE && presented > 0 -> Verdict.ACTIVE
             else -> return null
         }
@@ -191,26 +210,35 @@ class GatedRingCheck {
         return when (next) {
             Verdict.ACTIVE -> Line(false,
                 "depth gated ring active on the headset: $slots slots, $presented frames presented so far")
-            Verdict.NOT_IN_PLACE -> Line(true,
+            Verdict.NOT_IN_PLACE -> Line(true, if (state == STATE_OFF) {
+                "depth gated ring NOT in place: asked for, but the renderer was started without the gate " +
+                    "(state off); frames are shown without waiting for their depth"
+            } else {
                 "depth gated ring NOT in place: asked for, but the renderer planned no ring memory " +
-                    "(start order); frames are shown without waiting for their depth")
+                    "(start order); frames are shown without waiting for their depth"
+            })
             Verdict.OVER_CAP -> Line(true,
                 "depth gated ring NOT in place: the stream is too large for the ring's VRAM cap " +
                     "($slots slots); frames are shown without waiting for their depth")
+            Verdict.GL_FAILED -> Line(true,
+                "depth gated ring NOT in place: planned, but its GL textures, programs or buffers " +
+                    "could not be made; frames are shown without waiting for their depth")
             Verdict.PENDING -> null
         }
     }
 
     /** Whether 逐帧 was asked for and cannot be in place (for the stats overlay). */
     val failed: Boolean
-        get() = verdict == Verdict.NOT_IN_PLACE || verdict == Verdict.OVER_CAP
+        get() = verdict == Verdict.NOT_IN_PLACE || verdict == Verdict.OVER_CAP || verdict == Verdict.GL_FAILED
 
     companion object {
         const val STATUS_SIZE = 4
 
         // XrRenderer.GATED_RING_* (xr_depthalign.h DEPTH_ALIGN_GATED_STATE_*)
+        const val STATE_OFF = 0
         const val STATE_ACTIVE = 3
         const val STATE_MISSING = 4
         const val STATE_OVER_CAP = 5
+        const val STATE_GL_FAILED = 6
     }
 }

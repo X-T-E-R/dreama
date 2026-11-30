@@ -98,6 +98,13 @@ static void testRecordedMacStream(const char* path) {
         return;
     }
     CHECK(t.width > 0 && t.height > 0 && t.fps > 0);
+    // The header carries the depth rate the trace really has (not the Mac's cap, 0 = none)
+    {
+        int64_t first = t.frames[0].arrivalNs, last = t.frames[t.count - 1].arrivalNs;
+        double measured = last > first ? t.depthMaps * 1e9 / (double)(last - first) : 0.0;
+        CHECK(t.depthFps > 0);
+        CHECK(fabs(t.depthFps - measured) <= 1.0);
+    }
     ReplayResult r;
     CHECK(replayRun(&t, TICK_72HZ, DECODE_NS, 1, &r));
     CHECK(r.slots >= DEPTH_ALIGN_MIN_SLOTS_HIGH_FPS);

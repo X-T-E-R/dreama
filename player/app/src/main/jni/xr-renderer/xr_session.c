@@ -1308,7 +1308,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // Off until the player says the Mac's depth is flowing (XrRenderer.setDepthGating)
     atomic_init(&ctx->depthAlignedGatingOn, liveDepthGated ? 0 : 1);
     atomic_init(&ctx->gatedRingPresented, 0);
-    atomic_init(&ctx->gatedRingState, DEPTH_ALIGN_GATED_STATE_OFF);
+    // WAITING from the start when asked for: the player never reads OFF for a ring on its way
+    atomic_init(&ctx->gatedRingState, depthAlignGatedInitState(liveDepthGated));
     ctx->gatedRingLoggedState = DEPTH_ALIGN_GATED_STATE_OFF;
     if (liveDepthGated) {
         LOGI("depth align: live depth-gated ring asked for at init (%.0f fps, %dx%d)",

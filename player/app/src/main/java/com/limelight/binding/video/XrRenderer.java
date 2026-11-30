@@ -986,8 +986,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile boolean depthGatingOn;
     private volatile long depthHoldBoundNs = 33_000_000L;
 
-    /** Before start(): turns on the live depth-gated ring for this session, off until setDepthGating(true). */
+    /**
+     * Before start(): turns on the live depth-gated ring for this session, off
+     * until setDepthGating(true). The ring's memory is planned from what
+     * nativeInit is given, so a call after start() cannot take effect: it is
+     * logged as an error and ignored (getGatedRingStatus then reads OFF, which
+     * the player's GatedRingCheck reports as not in place).
+     */
     public void setLiveDepthGate(LiveDepthGate gate, float contentFps) {
+        if (startClaimed.get()) {
+            LimeLog.severe("depth3d: setLiveDepthGate called after start(); ignored, the gated"
+                    + " ring is planned at nativeInit (call it before start)");
+            return;
+        }
         liveDepthGate = gate;
         liveDepthGateFps = contentFps;
     }
@@ -1042,10 +1053,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * native renderer. out holds 4: state (GATED_RING_*), ring slots, ring in
      * use now (0/1), frames the ring has presented this session. Lets the
      * player check, on the device, that the start order gave the ring its memory.
+     * Read whenever the renderer runs, so a session started without the gate
+     * reads OFF rather than nothing.
      */
     public boolean getGatedRingStatus(long[] out) {
         synchronized (nativeLock) {
-            return nativeCtx != 0 && liveDepthGate != null && nativeGetGatedRingStatus(nativeCtx, out);
+            return nativeCtx != 0 && nativeGetGatedRingStatus(nativeCtx, out);
         }
     }
 
@@ -1056,6 +1069,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     public static final int GATED_RING_ACTIVE = 3;
     public static final int GATED_RING_MISSING = 4;
     public static final int GATED_RING_OVER_CAP = 5;
+    public static final int GATED_RING_GL_FAILED = 6;
 
     /**
      * Any thread: a new stream on the same session (a reconnect). The gated

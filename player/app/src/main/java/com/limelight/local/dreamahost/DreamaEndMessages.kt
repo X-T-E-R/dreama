@@ -141,8 +141,10 @@ object DreamaStatsFormatter {
         val audioGaps: Long,
         /** The last 5 s window of the gated depth ring (逐帧), null when it is not in use. */
         val gated: GatedDepthWindow? = null,
-        /** 逐帧 was asked for and the renderer's ring is not in place (GatedRingCheck.failed). */
-        val gatedRingFailed: Boolean = false,
+        /** 逐帧 was asked for: what GatedRingCheck makes of the renderer's ring (PENDING otherwise). */
+        val gatedRing: GatedRingCheck.Verdict = GatedRingCheck.Verdict.PENDING,
+        /** This stream is not the one the renderer was started for (RendererPlan), localized; null when it is. */
+        val planNote: String? = null,
     )
 
     fun format(i: Input, l: Labels, gatedLabels: GatedDepthWindow.Labels? = null): String {
@@ -159,10 +161,14 @@ object DreamaStatsFormatter {
             append(l.depth).append(' ').append(l.sourceName(i.depthSource)).append(lag).append("  ")
                 .append(String.format(Locale.US, "%.0f fps", s.depthFps)).append("  ")
                 .append(ms(s.depthCaptureToCompleteMs)).append('\n')
-            if (i.gatedRingFailed && gatedLabels != null && gatedLabels.notInPlace.isNotEmpty()) {
-                append(l.depth).append(' ').append(gatedLabels.notInPlace).append('\n')
+            val ringLine = gatedLabels?.ringLine(i.gatedRing)
+            if (ringLine != null) {
+                append(l.depth).append(' ').append(ringLine).append('\n')
             } else if (i.gated != null && gatedLabels != null && i.gated.presented > 0) {
                 append(l.depth).append(' ').append(i.gated.overlayLine(gatedLabels)).append('\n')
+            }
+            if (!i.planNote.isNullOrEmpty()) {
+                append(i.planNote).append('\n')
             }
             append(l.network).append(' ')
                 .append(String.format(Locale.US, "loss %.1f%%", s.videoLossPercent))

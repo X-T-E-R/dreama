@@ -165,6 +165,7 @@ int initDepthModel(XrCtx* ctx) {
     ctx->alignRingSlots = 0;
     ctx->alignRingW = 0;
     ctx->alignRingH = 0;
+    ctx->alignRingOverCap = 0;
     int ringEligible = atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_acquire);
     if (ringEligible) {
         float initFps = ctx->streamFps > 0 ? (float)ctx->streamFps : 30.0f;
@@ -177,10 +178,11 @@ int initDepthModel(XrCtx* ctx) {
         ctx->alignRingSlots = depthAlignInitRingSlots(ringEligible, ctx->videoWidth, ctx->videoHeight,
                                                       w, h, initFps,
                                                       &ctx->alignRingW, &ctx->alignRingH,
-                                                      &plannedBytes, NULL);
+                                                      &plannedBytes, &ctx->alignRingOverCap);
         if (ctx->alignRingSlots <= 0) {
             ctx->alignRingSlots = 0;
             ctx->alignRingGlFailed = 1;
+            ctx->alignRingOverCap = 1;
             LOGEV("depth align bypassed: source %dx%d @ %.0f fps needs %.1f MiB (> %.0f MiB VRAM cap)",
                   ctx->videoWidth, ctx->videoHeight, initFps,
                   (double)plannedBytes / (1024.0 * 1024.0),

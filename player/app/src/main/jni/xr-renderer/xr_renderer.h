@@ -936,6 +936,8 @@ typedef struct XrCtx {
     int depthTauAlignedMs;
     int alignRingGlReady;
     int alignRingGlFailed;
+    // Set with alignRingGlFailed when the ring did not fit the VRAM cap (not a GL failure)
+    int alignRingOverCap;
     int alignRingInitStage;
     int alignRingMemLogged;
     int alignRingW;

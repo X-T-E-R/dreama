@@ -190,6 +190,39 @@ class GatedDepthTest {
         assertTrue(l2!!.error)
         assertTrue(l2.text, l2.text.contains("VRAM"))
         assertEquals(GatedRingCheck.Verdict.OVER_CAP, big.verdict)
+        assertTrue(big.failed)
+    }
+
+    @Test
+    fun ringCheckFlagsARendererStartedWithoutTheGate() {
+        // 逐帧 asked for (the player steps the check only then), the renderer reads OFF: a late
+        // setLiveDepthGate, which XrRenderer now ignores, or a gate that never reached nativeInit
+        val c = GatedRingCheck()
+        val line = c.step(status(XrRendererStates.OFF, slots = 0, inUse = 0))
+        assertNotNull(line)
+        assertTrue(line!!.error)
+        assertTrue(line.text, line.text.contains("NOT in place") && line.text.contains("without the gate"))
+        assertEquals(GatedRingCheck.Verdict.NOT_IN_PLACE, c.verdict)
+        assertTrue(c.failed)
+    }
+
+    @Test
+    fun ringCheckTellsAGlFailureFromTheVramCap() {
+        val c = GatedRingCheck()
+        val line = c.step(status(XrRendererStates.GL_FAILED, slots = 8, inUse = 0))
+        assertNotNull(line)
+        assertTrue(line!!.error)
+        assertTrue(line.text, line.text.contains("GL"))
+        assertFalse(line.text, line.text.contains("VRAM"))
+        assertEquals(GatedRingCheck.Verdict.GL_FAILED, c.verdict)
+        assertTrue(c.failed)
+        val labels = GatedDepthWindow.Labels("逐帧", "等过", "回退", "无深度", "等待", notInPlace = "没有生效",
+            overCap = "超出上限", glFailed = "没有建好")
+        assertEquals("没有建好", labels.ringLine(GatedRingCheck.Verdict.GL_FAILED))
+        assertEquals("超出上限", labels.ringLine(GatedRingCheck.Verdict.OVER_CAP))
+        assertEquals("没有生效", labels.ringLine(GatedRingCheck.Verdict.NOT_IN_PLACE))
+        assertNull(labels.ringLine(GatedRingCheck.Verdict.ACTIVE))
+        assertNull(labels.ringLine(GatedRingCheck.Verdict.PENDING))
     }
 
     @Test
@@ -197,14 +230,22 @@ class GatedDepthTest {
         assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_ACTIVE, GatedRingCheck.STATE_ACTIVE)
         assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_MISSING, GatedRingCheck.STATE_MISSING)
         assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_OVER_CAP, GatedRingCheck.STATE_OVER_CAP)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_OFF, GatedRingCheck.STATE_OFF)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_GL_FAILED, GatedRingCheck.STATE_GL_FAILED)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_OFF, XrRendererStates.OFF)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_WAITING, XrRendererStates.WAITING)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_READY, XrRendererStates.READY)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_GL_FAILED, XrRendererStates.GL_FAILED)
     }
 
     /** XrRenderer.GATED_RING_* without loading the renderer's class for every case. */
     private object XrRendererStates {
+        const val OFF = 0
         const val WAITING = 1
         const val READY = 2
         const val ACTIVE = 3
         const val MISSING = 4
         const val OVER_CAP = 5
+        const val GL_FAILED = 6
     }
 }

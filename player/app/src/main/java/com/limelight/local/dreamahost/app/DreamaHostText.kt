@@ -6,6 +6,7 @@ import com.limelight.local.dreamahost.DepthSourceLabel
 import com.limelight.local.dreamahost.GatedDepthWindow
 import com.limelight.local.dreamahost.DreamaEndKind
 import com.limelight.local.dreamahost.DreamaStatsFormatter
+import com.limelight.local.dreamahost.RendererPlan
 
 /** The Chinese message for each way a Dreama Host session can end (strings_depth3d.xml). */
 fun DreamaEndKind.messageRes(): Int = when (this) {
@@ -56,4 +57,16 @@ fun dreamaGatedLabels(context: Context) = GatedDepthWindow.Labels(
     between = context.getString(R.string.dreama_stats_gated_between),
     hold = context.getString(R.string.dreama_stats_gated_hold),
     notInPlace = context.getString(R.string.dreama_stats_gated_not_in_place),
+    overCap = context.getString(R.string.dreama_stats_gated_over_cap),
+    glFailed = context.getString(R.string.dreama_stats_gated_gl_failed),
 )
+
+/** The overlay's (and the notice's) line for a stream this renderer was not started for, null for NONE. */
+fun dreamaPlanNote(context: Context, plan: RendererPlan, note: RendererPlan.Note,
+                   width: Int, height: Int, fps: Int): String? = when (note) {
+    RendererPlan.Note.NONE -> null
+    RendererPlan.Note.STREAM_CHANGED -> context.getString(R.string.dreama_stats_plan_stream_changed,
+        RendererPlan.shortForm(width, height, fps), plan.shortForm())
+    RendererPlan.Note.DEPTH_LATE -> context.getString(R.string.dreama_stats_plan_depth_late)
+    RendererPlan.Note.EXACT_NO_DEPTH -> context.getString(R.string.dreama_stats_plan_exact_no_depth)
+}
