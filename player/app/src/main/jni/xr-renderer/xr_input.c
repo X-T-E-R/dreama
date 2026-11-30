@@ -4214,9 +4214,9 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     in.sliderDragging = ctx->paletteSliderDragging;
     in.sliderHand = ctx->paletteSliderHand;
     in.renderPose = ctx->palettePose;
-    // The dock over the top edge round the viewer is hit as the palette's own
-    // face, as it is drawn this frame
-    paletteSetDock(&ctx->palette, immersiveDockShown(ctx), ctx->dockScrub);
+    // The transport dock over the palette's top edge (both flat and immersive local
+    // playback) is hit as the palette's own face, as it is drawn this frame
+    paletteSetDock(&ctx->palette, paletteDockShown(ctx), ctx->dockScrub);
 
     PalettePostGlueOut out;
     paletteGluePostStep(&ctx->palette, &in, &out);
@@ -5363,6 +5363,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         // Ahead of the early returns too, so the dock never drops out for a frame
         out[IN_IMMERSIVE_DOCK] = (ctx->localMedia && immersiveActive(ctx)
                                   && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
+        out[IN_PALETTE_DOCK] = (ctx->localMedia && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
     }
     // Zero is a real cell, so "nothing picked" has to be said explicitly. Every
     // early return below would otherwise read as a press on the first one. Same

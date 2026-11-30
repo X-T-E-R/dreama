@@ -661,12 +661,12 @@ static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     pushLayer(ctx, layers, &layers->palette);
 }
 
-// Round the viewer the bar's controls are on a strip over the palette's top
-// edge, in its plane, as wide as it and DOCK_TEX_H of its texels tall, so a
-// point on it is the palette's own px and a py above 0 (paletteFaceVMin). It
+// The transport dock strip over the palette's top edge (both flat and immersive
+// local playback), in its plane, as wide as it and DOCK_TEX_H of its texels tall,
+// so a point on it is the palette's own px and a py above 0 (paletteFaceVMin). It
 // fades and grows with the palette, whose colour scale it shares.
 static void addDockLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!immersiveDockShown(ctx)) {
+    if (!paletteDockShown(ctx)) {
         return;
     }
     float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
@@ -2072,7 +2072,7 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
         float palH = paletteHeightM(&ctx->palette) * s;
         sc->proxy[sc->proxyCount++] = pointerPaletteProxy(ctx->palettePose.pose, palW, palH,
                                                           PALETTE_CORNER_PX, PALETTE_TEX_W);
-        if (immersiveDockShown(ctx)) {
+        if (paletteDockShown(ctx)) {
             float dockH = paletteDockHeightM(&ctx->palette) * s;
             Vec3 up = { 0.0f, 0.5f * (palH + dockH), 0.0f };
             sc->proxy[sc->proxyCount++] = pointerDockProxy(

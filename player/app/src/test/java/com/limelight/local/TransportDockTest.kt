@@ -100,4 +100,39 @@ class TransportDockTest {
         assertEquals(TransportDock.HOT_TRACK, TransportDock.hotAt(500f, XrShared.DOCK_TRACK_Y.toFloat(), false, false))
         assertEquals(TransportDock.HOT_NONE, TransportDock.hotAt(Float.NaN, Float.NaN, false, false))
     }
+
+    @Test
+    fun flatBarAndPaletteDockScrubSync() {
+        val durationMs = 120_000L
+        val playerPosMs = 30_000L
+
+        // Idle: neither scrubbing -> NaN scrub fraction and player position passes through
+        assertTrue(TransportDock.effectiveScrubFraction(false, Float.NaN, false, Float.NaN).isNaN())
+        assertEquals(
+            playerPosMs,
+            TransportDock.effectivePositionMs(playerPosMs, durationMs, false, Float.NaN, false, Float.NaN)
+        )
+
+        // Scrubbing the flat screen-attached bar drives the palette dock's live scrub indicator
+        assertEquals(0.75f, TransportDock.effectiveScrubFraction(false, Float.NaN, true, 0.75f), 1e-6f)
+        assertEquals(
+            90_000L,
+            TransportDock.effectivePositionMs(playerPosMs, durationMs, false, Float.NaN, true, 0.75f)
+        )
+
+        // Scrubbing the palette dock drives the flat screen-attached bar's live position too
+        assertEquals(0.40f, TransportDock.effectiveScrubFraction(true, 0.40f, false, Float.NaN), 1e-6f)
+        assertEquals(
+            48_000L,
+            TransportDock.effectivePositionMs(playerPosMs, durationMs, true, 0.40f, false, Float.NaN)
+        )
+
+        // Out-of-range scrub fractions clamp to [0, 1]; zero duration falls back to playerPosMs
+        assertEquals(0f, TransportDock.effectiveScrubFraction(true, -0.2f, false, Float.NaN), 0f)
+        assertEquals(1f, TransportDock.effectiveScrubFraction(false, Float.NaN, true, 1.5f), 0f)
+        assertEquals(
+            playerPosMs,
+            TransportDock.effectivePositionMs(playerPosMs, 0L, true, 0.5f, false, Float.NaN)
+        )
+    }
 }

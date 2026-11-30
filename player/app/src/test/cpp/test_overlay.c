@@ -12010,6 +12010,85 @@ static void testSurroundNearLatchSurvivesARestart(void) {
     }
 }
 
+// Flat local playback with the transport dock enabled on the palette alongside the
+// screen-attached control bar: verifies the worst-case layer count stays within the
+// 16-layer hardware ceiling and the drop ladder preserves video, palette, dock & pointer.
+static void testFlatModeDockLayerBudget(void) {
+    // 1. Steady flat playback worst-case with quad-fallback pointer (room + glow + 2 video +
+    //    2 danmaku + subtitle + transportBar + popupCard + palette + paletteDock + 2 ray + model)
+    OverlayLayerFlags steady = { 0 };
+    steady.roomOrDimmer = 1;
+    steady.glow = 1;
+    steady.videoEyes = 2;
+    steady.danmakuEyes = 2;
+    steady.subtitle = 1;
+    steady.transportBar = 1;
+    steady.popupCard = 1;
+    steady.palette = 1;
+    steady.paletteDock = 1;
+    steady.pointerRay = 1;      // +2 fallback quads
+    steady.controllerModel = 1; // +1
+    CHECK(overlayCountLocalLayers(&steady) == 14);
+    CHECK(overlayCountLocalLayers(&steady) <= OVERLAY_HARD_MAX_LAYERS);
+
+    // Adding optional danmakuShadow still fits within 16 with zero drops
+    steady.danmakuShadow = 1;
+    CHECK(overlayCountLocalLayers(&steady) == 15);
+    CHECK(overlayCountLocalLayers(&steady) <= OVERLAY_HARD_MAX_LAYERS);
+
+    // Dock never adds a layer when palette is closed
+    steady.palette = 0;
+    CHECK(overlayCountLocalLayers(&steady) == 13);
+
+    // 2. Production drop-ladder check for flat mode with palette + dock + screen-attached bar:
+    //    With models carrying the pointer (normal PICO 4 runtime), even the full screen-adjust
+    //    scene with dock is 15 layers (<= 16, zero drops).
+    enum {
+        F_DIMMER = 0, F_GROUND_GRID, F_CONTACT_GLOW, F_AMBI_GLOW,
+        F_VIDEO_L, F_VIDEO_R, F_DM_SHADOW, F_DM_L, F_DM_R,
+        F_SUBTITLE, F_PALETTE, F_DOCK, F_MODELS_PTR, F_STICK_BADGE, F_TOAST, F_COUNT
+    };
+    int flat15[F_COUNT];
+    flat15[F_DIMMER]       = OVERLAY_SLOT_OTHER;
+    flat15[F_GROUND_GRID]  = OVERLAY_SLOT_GROUND_GRID;
+    flat15[F_CONTACT_GLOW] = OVERLAY_SLOT_GROUND_GLOW;
+    flat15[F_AMBI_GLOW]    = OVERLAY_SLOT_OTHER;
+    flat15[F_VIDEO_L]      = OVERLAY_SLOT_OTHER;
+    flat15[F_VIDEO_R]      = OVERLAY_SLOT_OTHER;
+    flat15[F_DM_SHADOW]    = OVERLAY_SLOT_DANMAKU_SHADOW;
+    flat15[F_DM_L]         = OVERLAY_SLOT_DANMAKU;
+    flat15[F_DM_R]         = OVERLAY_SLOT_DANMAKU;
+    flat15[F_SUBTITLE]     = OVERLAY_SLOT_SUBTITLE;
+    flat15[F_PALETTE]      = OVERLAY_SLOT_OTHER;
+    flat15[F_DOCK]         = OVERLAY_SLOT_OTHER;
+    flat15[F_MODELS_PTR]   = OVERLAY_SLOT_MODELS_POINTER;
+    flat15[F_STICK_BADGE]  = OVERLAY_SLOT_STICK_BADGE;
+    flat15[F_TOAST]        = OVERLAY_SLOT_TOAST;
+    int keep[24];
+    CHECK(overlayApplyLayerBudget(flat15, F_COUNT, 16, keep) == F_COUNT);
+    for (int i = 0; i < F_COUNT; i++) {
+        CHECK(keep[i] == 1);
+    }
+
+    // With quad pointer fallback (+2 ray quads, models alone -> 17 raw layers),
+    // budget 16 drops ONLY toast and preserves video, palette, dock, stick badge & pointer!
+    int flat17[17];
+    for (int i = 0; i < F_COUNT; i++) flat17[i] = flat15[i];
+    flat17[F_MODELS_PTR] = OVERLAY_SLOT_MODELS;
+    flat17[15] = OVERLAY_SLOT_OTHER; // beam quad
+    flat17[16] = OVERLAY_SLOT_OTHER; // dot quad
+    CHECK(overlayApplyLayerBudget(flat17, 17, 16, keep) == 16);
+    CHECK(keep[F_TOAST] == 0);
+    CHECK(keep[F_VIDEO_L] == 1 && keep[F_VIDEO_R] == 1);
+    CHECK(keep[F_PALETTE] == 1 && keep[F_DOCK] == 1);
+    CHECK(keep[15] == 1 && keep[16] == 1);
+
+    // Even under a tight 12-layer runtime, palette, dock, video and pointer are never dropped
+    CHECK(overlayApplyLayerBudget(flat15, F_COUNT, 12, keep) == 12);
+    CHECK(keep[F_PALETTE] == 1 && keep[F_DOCK] == 1 && keep[F_MODELS_PTR] == 1);
+    CHECK(keep[F_VIDEO_L] == 1 && keep[F_VIDEO_R] == 1);
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -12069,5 +12148,6 @@ int main(void) {
     testGreatCircleReviewRound1Fixes();
     testSurroundBandLevelledAtHeadYaw();
     testNearScreenOverlaysSitOnTheScreenPlane();
+    testFlatModeDockLayerBudget();
     return checksDone("xr_overlay");
 }

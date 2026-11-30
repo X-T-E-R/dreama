@@ -209,10 +209,10 @@ int immersiveActive(const struct XrCtx* ctx);
 // there, unless the dock could not be made (immersiveBarShown)
 int immersiveTransportShown(const struct XrCtx* ctx);
 
-// Whether the dock over the palette's top edge is drawn and hit tested this
-// frame: round the viewer in local playback, with the palette drawn and the
-// dock's first sheet up
-int immersiveDockShown(const struct XrCtx* ctx);
+// Whether the transport dock strip over the palette's top edge is drawn,
+// hit-tested and covered by a pointer depth proxy this frame: local playback
+// (both flat and immersive), with the palette drawn and the dock's first sheet up
+int paletteDockShown(const struct XrCtx* ctx);
 
 // Whether the compositor's sphere shows the flat picture's image this frame,
 // which the flat pass then keeps drawing as usual, in 2D

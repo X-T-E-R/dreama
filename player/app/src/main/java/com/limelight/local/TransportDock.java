@@ -15,12 +15,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
- * Round the viewer (a 180° / 360° picture) the bar's controls are not on a strip floating in
- * the picture but on the dock, a strip over the palette's top edge drawn here and shown with
- * the palette by the renderer (addPaletteLayer in xr_layers.c): play or pause, back and
- * forward 10 s, the title, the time, and the seek track; or, after an error, its reason with
- * 重试 and 返回. The texture is DOCK_TEX_W x DOCK_TEX_H, rows top down like the palette's, the
- * bottom DOCK_GAP_H of them clear so the two read as one panel with a seam.
+ * The transport dock strip rendered directly over the palette's top edge in local playback (both
+ * flat and 180° / 360° immersive; shown with the palette by {@code addDockLayer} in
+ * {@code xr_layers.c}): play or pause, back and forward 10 s, the title, the time, and the
+ * seekable progress bar; or, after an error, its reason with 重试 and 返回. In flat playback it
+ * stays in sync with the screen-attached {@link TransportBar}; in immersive playback it replaces
+ * the screen-attached bar. The texture is DOCK_TEX_W x DOCK_TEX_H, rows top down like the
+ * palette's, the bottom DOCK_GAP_H of them clear so the two read as one panel with a seam.
  *
  * <p>Points on it are the palette's own with py from -DOCK_TEX_H up to 0 (see
  * {@link #isPalettePoint}); {@link #dockY} turns one into the dock's y, and the hit tests below
@@ -160,6 +161,35 @@ final class TransportDock {
             return Float.NaN;
         }
         return Math.max(0f, Math.min(1f, (x - TRACK_X0) / (TRACK_X1 - TRACK_X0)));
+    }
+
+    /**
+     * Effective scrub fraction to display on the dock while either the palette dock or the
+     * screen-attached flat bar is being scrubbed (NaN when neither is actively scrubbing).
+     */
+    static float effectiveScrubFraction(boolean dockScrubbing, float dockFraction,
+                                        boolean barScrubbing, float barFraction) {
+        if (dockScrubbing && !Float.isNaN(dockFraction)) {
+            return Math.max(0f, Math.min(1f, dockFraction));
+        }
+        if (barScrubbing && !Float.isNaN(barFraction)) {
+            return Math.max(0f, Math.min(1f, barFraction));
+        }
+        return Float.NaN;
+    }
+
+    /**
+     * Effective playback position in ms for the screen-attached flat bar so scrubbing either
+     * the bar or the palette dock keeps both progress indicators visually in sync.
+     */
+    static long effectivePositionMs(long playerPosMs, long durationMs,
+                                    boolean dockScrubbing, float dockFraction,
+                                    boolean barScrubbing, float barFraction) {
+        float f = effectiveScrubFraction(dockScrubbing, dockFraction, barScrubbing, barFraction);
+        if (!Float.isNaN(f) && durationMs > 0) {
+            return Math.round(f * durationMs);
+        }
+        return playerPosMs;
     }
 
     private static boolean inErrorRow(float y) {

@@ -339,6 +339,38 @@ static void testDockProxy(void) {
     CHECK_NEAR(p.halfH, 0.0f, 1e-9f);
     p = pointerDockProxy(pose, 0.32f, dockH, DOCK_TEX_W, 0, 0, PTR_DOCK_CARD_RADIUS_PX);
     CHECK_NEAR(p.halfH, 0.0f, 1e-9f);
+
+    // Side-held flat-mode palette + dock: dock proxy sits directly above the palette
+    // proxy in the same tilted plane, covering the dock strip for hand occlusion too
+    XrPosef leftGrip = { { 0.0f, 0.0f, 0.0f, 1.0f }, { -0.17f, 1.24f, -0.38f } };
+    XrPosef flatPal = paletteComputeHandBasePose(leftGrip, 0, 0);
+    PointerProxy palProx = pointerPaletteProxy(flatPal, PALETTE_W_M, PALETTE_H_M,
+                                               PALETTE_CORNER_PX, PALETTE_TEX_W);
+    float flatDockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+    Vec3 palUp = quatRotate(flatPal.orientation, (Vec3){ 0.0f, 0.5f * (PALETTE_H_M + flatDockH), 0.0f });
+    XrPosef flatDockPose = flatPal;
+    flatDockPose.position.x += palUp.x;
+    flatDockPose.position.y += palUp.y;
+    flatDockPose.position.z += palUp.z;
+    PointerProxy dockProx = pointerDockProxy(flatDockPose, PALETTE_W_M, flatDockH,
+                                             DOCK_TEX_W, DOCK_TEX_H, DOCK_GAP_H,
+                                             PTR_DOCK_CARD_RADIUS_PX);
+    CHECK_NEAR(palProx.halfW, PALETTE_W_M * 0.5f, 1e-6f);
+    CHECK_NEAR(dockProx.halfW, PALETTE_W_M * 0.5f, 1e-6f);
+    CHECK(dockProx.halfH > 0.0f);
+    // Both proxies share the exact same card normal
+    Vec3 nPal = quatRotate(palProx.pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    Vec3 nDock = quatRotate(dockProx.pose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+    CHECK_NEAR(vecDot(nPal, nDock), 1.0f, 1e-5f);
+    // Dock proxy sits strictly in the palette's plane (zero normal offset) and above its top edge
+    Vec3 delta = {
+        dockProx.pose.position.x - palProx.pose.position.x,
+        dockProx.pose.position.y - palProx.pose.position.y,
+        dockProx.pose.position.z - palProx.pose.position.z
+    };
+    CHECK_NEAR(vecDot(delta, nPal), 0.0f, 1e-5f);
+    Vec3 uPal = quatRotate(palProx.pose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+    CHECK(vecDot(delta, uPal) > PALETTE_H_M * 0.5f);
 }
 
 // The rounded rectangle the shader cuts the proxies with

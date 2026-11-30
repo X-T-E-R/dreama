@@ -873,8 +873,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final TransportBufferQueue dockQueue =
             new TransportBufferQueue(DOCK_TEX_W * DOCK_TEX_H * 4);
     private final int[] polledDockScrub = new int[1];
-    // IN_IMMERSIVE_DOCK of the last frame, written by the render thread on a change
+    // IN_IMMERSIVE_DOCK / IN_PALETTE_DOCK of the last frame, written by the render thread on a change
     private volatile boolean immersiveDock;
+    private volatile boolean paletteDock;
     private final Object localEnvLock = new Object();
     private int pendingLocalEnvCell = -1;
     private boolean pendingLocalEnvDim;
@@ -1078,12 +1079,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /**
      * Whether the picture is round the viewer with the bar's controls on the palette's dock, as
-     * of the last frame: the bar is not drawn then, so its presses are none of the bar's. False
-     * on a flat screen, and round the viewer where the dock's chain could not be made or the
-     * picture went back on the screen (the bar is up as before).
+     * of the last frame: the screen-attached bar is not drawn then, so its presses are none of
+     * the bar's. False on a flat screen, and round the viewer where the dock's chain could not be
+     * made or the picture went back on the screen (the bar is up as before).
      */
     public boolean isImmersiveDock() {
         return immersiveDock;
+    }
+
+    /**
+     * Whether local playback shows the transport dock strip above the palette (both flat and
+     * immersive local playback whenever the dock swapchain is available; false for PC streaming
+     * or if the dock swapchain failed).
+     */
+    public boolean isPaletteDock() {
+        return paletteDock;
     }
 
     /** Posts a rasterized 1440x400 RGBA8 subtitle frame with atomic cueId from the worker thread (S2). */
@@ -3535,6 +3545,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 if (dockNow != immersiveDock) {
                     immersiveDock = dockNow;
                 }
+                boolean paletteDockNow = inputState[IN_PALETTE_DOCK] != 0.0f;
+                if (paletteDockNow != paletteDock) {
+                    paletteDock = paletteDockNow;
+                }
                 if (adjustSavedThisFrame()) {
                     // Ahead of the palette input from the same frame: a palette press that
                     // landed a stick adjust's glide applies to where the screen came to rest
@@ -4976,6 +4990,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         subtitleQueue.release();
         dockQueue.release();
         immersiveDock = false;
+        paletteDock = false;
 
         synchronized (overlayLock) {
             overlayReleased = true;

@@ -74,8 +74,8 @@ int immersiveTransportShown(const XrCtx* ctx) {
     return immersiveBarShown(ctx->transportVisible, ctx->dockSwapchainFailed);
 }
 
-int immersiveDockShown(const struct XrCtx* ctx) {
-    if (ctx == NULL || !ctx->localMedia || !immersiveActive(ctx)) {
+int paletteDockShown(const struct XrCtx* ctx) {
+    if (ctx == NULL || !ctx->localMedia) {
         return 0;
     }
     return paletteShowDock(paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,

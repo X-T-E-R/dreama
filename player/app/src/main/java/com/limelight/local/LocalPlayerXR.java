@@ -2291,6 +2291,10 @@ public class LocalPlayerXR extends Activity
                         && !TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
                     float f = TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
                     if (!Float.isNaN(f)) {
+                        if (dockScrubbing) {
+                            dockScrubbing = false;
+                            dockScrubFraction = Float.NaN;
+                        }
                         barScrubbing = true;
                         barScrubFraction = f;
                         if (danmakuBridge != null) {
@@ -2443,27 +2447,30 @@ public class LocalPlayerXR extends Activity
         }
         XrRenderer r = renderer;
         TransportBar b = bar;
-        // Round the viewer the bar's controls are on the palette's dock, the bar not drawn
-        boolean docked = r != null && r.isImmersiveDock();
+        // Round the viewer the bar's controls are only on the palette's dock (bar suppressed);
+        // in flat local playback both the screen-attached bar and the palette dock are active.
+        boolean immersiveDock = r != null && r.isImmersiveDock();
+        boolean paletteDock = r != null && r.isPaletteDock();
+        if (r != null && b != null && barScrubbing) {
+            boolean showAdj = handTrackingModeUi;
+            float sx = b.texX(pointerU, pointerV);
+            if (!Float.isNaN(sx)) {
+                float sf = TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi);
+                if (!Float.isNaN(sf)) {
+                    barScrubFraction = sf;
+                }
+            }
+        }
         if (r != null) {
-            tickDock(r, p, docked);
+            tickDock(r, p, paletteDock, immersiveDock);
         }
         if (r != null && b != null) {
             long since = System.currentTimeMillis() - pointerMovedMs;
             boolean showAdj = handTrackingModeUi;
-            if (barScrubbing) {
-                float sx = b.texX(pointerU, pointerV);
-                if (!Float.isNaN(sx)) {
-                    float sf = TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi);
-                    if (!Float.isNaN(sf)) {
-                        barScrubFraction = sf;
-                    }
-                }
-            }
             if (errored) {
                 // Held up: its retry and back are the way out (round the viewer the dock's)
                 r.setTransportVisible(true);
-                if (!docked) {
+                if (!immersiveDock) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean primary = errorSwitchQuality || errorCanRetry;
                     boolean retryHot = primary && TransportBar.onErrorRetry(x);
@@ -2481,15 +2488,19 @@ public class LocalPlayerXR extends Activity
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
                 r.setTransportVisible(show);
-                if (show && !docked) {
+                if (show && !immersiveDock) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
                     boolean onAdj = !Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj);
                     boolean onDm = !Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi);
                     float hover = Float.isNaN(x) || onBtn || onAdj || onDm
                             ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
+                    long dur = duration();
+                    long barPosMs = TransportDock.effectivePositionMs(
+                            position(), dur, dockScrubbing, dockScrubFraction,
+                            barScrubbing, barScrubFraction);
                     r.postTransport(b.draw(
-                            on, (int) position(), (int) duration(), hover, onBtn, title(),
+                            on, (int) barPosMs, (int) dur, hover, onBtn, title(),
                             getString(R.string.vr_bar_adjust),
                             getString(R.string.vr_bar_danmaku),
                             showAdj, danmakuSupportedUi, danmakuOnUi, paletteOpenUi, onAdj, onDm));
@@ -2518,17 +2529,17 @@ public class LocalPlayerXR extends Activity
     }
 
     /**
-     * Round the viewer, each tick: the dock drawn (drawDock), the palette brought up by an
-     * error, whose way out is on the dock, and a pause with the palette away said, there being
-     * no bar to show it.
+     * Each tick in local playback (both flat and immersive): draws the palette transport dock
+     * ({@link #drawDock}), and in immersive mode (where the screen-attached bar is suppressed)
+     * summons the palette on error and shows a pause notice when paused with the palette hidden.
      */
-    private void tickDock(XrRenderer r, ExoPlayer p, boolean docked) {
+    private void tickDock(XrRenderer r, ExoPlayer p, boolean paletteDock, boolean immersiveDock) {
         boolean pwr = p.getPlayWhenReady();
         if (!errored) {
             dockErrorSummoned = false;
         }
-        if (!docked) {
-            // A new dock (a new session, or round the viewer again) is drawn afresh
+        if (!paletteDock) {
+            // A new dock (a new session, or swapchain unavailable) is drawn afresh
             dockPrimed = false;
             dockLastPlayWhenReady = pwr;
             if (dockScrubbing) {
@@ -2536,14 +2547,16 @@ public class LocalPlayerXR extends Activity
             }
             return;
         }
-        if (errored && !dockErrorSummoned) {
-            dockErrorSummoned = true;
-            r.summonPalette();
-        }
-        if (dockLastPlayWhenReady && !pwr && !errored && ready && !paletteOpenUi
-                && p.getPlaybackState() != Player.STATE_ENDED) {
-            r.showNotice(getString(R.string.imm_notice_paused),
-                    getString(R.string.imm_notice_paused_sub));
+        if (immersiveDock) {
+            if (errored && !dockErrorSummoned) {
+                dockErrorSummoned = true;
+                r.summonPalette();
+            }
+            if (dockLastPlayWhenReady && !pwr && !errored && ready && !paletteOpenUi
+                    && p.getPlaybackState() != Player.STATE_ENDED) {
+                r.showNotice(getString(R.string.imm_notice_paused),
+                        getString(R.string.imm_notice_paused_sub));
+            }
         }
         dockLastPlayWhenReady = pwr;
         drawDock();
@@ -2562,7 +2575,7 @@ public class LocalPlayerXR extends Activity
         }
         XrRenderer r = renderer;
         ExoPlayer p = player;
-        if (r == null || p == null || !r.isImmersiveDock()) {
+        if (r == null || p == null || !r.isPaletteDock()) {
             return;
         }
         boolean open = paletteOpenUi;
@@ -2570,7 +2583,7 @@ public class LocalPlayerXR extends Activity
             dockForce = true;
         }
         dockLastOpen = open;
-        if (dockPrimed && !open && !dockScrubbing && !dockForce) {
+        if (dockPrimed && !open && !dockScrubbing && !barScrubbing && !dockForce) {
             return;
         }
         TransportDock d = dock;
@@ -2588,8 +2601,9 @@ public class LocalPlayerXR extends Activity
         if (dockScrubbing && !Float.isNaN(hx)) {
             dockScrubFraction = TransportDock.scrubFraction(hx);
         }
-        float scrub = dockScrubbing ? dockScrubFraction : Float.NaN;
-        float hover = !dockScrubbing && seekable && hot == TransportDock.HOT_TRACK
+        float scrub = TransportDock.effectiveScrubFraction(
+                dockScrubbing, dockScrubFraction, barScrubbing, barScrubFraction);
+        float hover = !dockScrubbing && !barScrubbing && seekable && hot == TransportDock.HOT_TRACK
                 ? TransportDock.scrubFraction(hx) : Float.NaN;
         boolean on = playing();
         long pos = position();
@@ -2627,9 +2641,8 @@ public class LocalPlayerXR extends Activity
      * allocation, no post, no volatile write.
      */
     private void trackDockOnRenderThread(boolean open, float hoverX, float hoverY, int clickState) {
-        // On a flat screen the strip over the palette is its grab bar, none of the dock's
         XrRenderer rr = renderer;
-        boolean on = open && rr != null && rr.isImmersiveDock()
+        boolean on = open && rr != null && rr.isPaletteDock()
                 && TransportDock.isPalettePoint(hoverX, hoverY);
         float x = on ? hoverX : Float.NaN;
         float y = on ? TransportDock.dockY(hoverY) : Float.NaN;
@@ -2667,7 +2680,7 @@ public class LocalPlayerXR extends Activity
     private void onDockPress(float x, float y) {
         ExoPlayer p = player;
         XrRenderer r = renderer;
-        if (p == null || r == null || !r.isImmersiveDock()) {
+        if (p == null || r == null || !r.isPaletteDock()) {
             return;
         }
         pointerMovedMs = System.currentTimeMillis();
@@ -2693,6 +2706,10 @@ public class LocalPlayerXR extends Activity
             dockFeedback(r, moved);
         } else if (TransportDock.onTrackBand(x, y) && p.isCurrentMediaItemSeekable() && duration() > 0) {
             // Held, it follows the pointer (drawDock); let go, it lands (endDockScrub)
+            if (barScrubbing) {
+                barScrubbing = false;
+                barScrubFraction = Float.NaN;
+            }
             dockScrubbing = true;
             dockScrubFraction = TransportDock.scrubFraction(x);
             if (danmakuBridge != null) {
