@@ -5695,12 +5695,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // The bar, the button, the picker and the palette all sit off the picture,
     // so pointing at them must not drag the host cursor to the edge or click
     // through onto the Mac desktop.
-    int paletteBusy = sessionHasPalette(ctx)
+    int hasPal = sessionHasPalette(ctx);
+    int paletteBusy = hasPal
             && (ctx->palette.dragging || ctx->paletteSliderDragging);
-    int hit = screenRemoteDesktopMouseAllowed(f.hover, f.hand, rayHidden, paletteBusy,
-                                              sessionHasPalette(ctx)
-                                                      && ctx->screenCtrl.adjustActive,
-                                              ctx->grabMode);
+    int hit = screenRemoteDesktopMouseAllowed(hasPal, f.hover, f.hand, rayHidden, paletteBusy,
+                                              hasPal && ctx->screenCtrl.adjustActive,
+                                              hasPal ? ctx->grabMode : 0);
     if (!rayHidden && (f.hover == HOVER_BAR || f.hover == HOVER_ENVBUTTON || f.hover == HOVER_PICKER
             || f.hover == HOVER_HINT || f.hover == HOVER_HALO || f.hover == HOVER_COGBUTTON
             || f.hover == HOVER_COGPANEL || f.hover == HOVER_KBBUTTON

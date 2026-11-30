@@ -120,7 +120,9 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 // Some headsets aim by looking rather than by pointing. Gaze is a third source
 // of a ray, so the pointing code counts it alongside the two hands and
 // everything downstream stays the same. Only the hands carry buttons.
+#ifndef SRC_GAZE
 #define SRC_GAZE  HAND_COUNT
+#endif
 #define SRC_COUNT (HAND_COUNT + 1)
 
 // Trigger and grip are analog, and a single threshold chatters around the

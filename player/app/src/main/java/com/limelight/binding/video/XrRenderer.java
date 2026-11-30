@@ -3893,12 +3893,33 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     screenAdjustActive = adjusting;
                     inputListener.onVrScreenAdjustChanged(adjusting);
                 }
+                if (localMedia) {
+                    if (inputState[IN_LOCAL_PLAY_PAUSE] != 0.0f) {
+                        inputListener.onVrLocalPlayPause();
+                    }
+                    int seekSec = (int)inputState[IN_LOCAL_SEEK_SEC];
+                    if (seekSec != 0) {
+                        inputListener.onVrLocalSeek(seekSec);
+                    }
+                }
                 int bAct = (int)inputState[IN_LOCAL_B_ACTION];
                 if (bAct != 0) {
                     inputListener.onVrLocalBack(bAct);
                 }
+                if (localMedia && inputState[IN_LOCAL_Y_DANMAKU] != 0.0f) {
+                    inputListener.onVrLocalToggleDanmaku();
+                }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
+                }
+                if (localMedia) {
+                    if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
+                        inputListener.onVrLocalSummonControls();
+                    }
+                    boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
+                    if (dockNow != immersiveDock) {
+                        immersiveDock = dockNow;
+                    }
                 }
                 boolean paletteDockNow = inputState[IN_PALETTE_DOCK] != 0.0f;
                 if (paletteDockNow != paletteDock) {
@@ -3934,29 +3955,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 if (inputState[IN_PALETTE_LEFT_HAND_HINT] != 0.0f) {
                     inputListener.onVrPaletteLeftHandHint();
                 }
-                int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
-                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0
-                        || ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession)) {
-                    markDepthModelUnavailable();
-                }
                 if (localMedia) {
-                    if (inputState[IN_LOCAL_PLAY_PAUSE] != 0.0f) {
-                        inputListener.onVrLocalPlayPause();
-                    }
-                    int seekSec = (int)inputState[IN_LOCAL_SEEK_SEC];
-                    if (seekSec != 0) {
-                        inputListener.onVrLocalSeek(seekSec);
-                    }
-                    if (inputState[IN_LOCAL_Y_DANMAKU] != 0.0f) {
-                        inputListener.onVrLocalToggleDanmaku();
-                    }
-                    if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
-                        inputListener.onVrLocalSummonControls();
-                    }
-                    boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
-                    if (dockNow != immersiveDock) {
-                        immersiveDock = dockNow;
-                    }
                     com.limelight.local.danmaku.DanmakuLiveScreenGeometry.dispatchInputState(
                             inputState, lastReportedScreenGeom, inputListener);
                     float contentPhi = inputState[IN_CONTENT_PHI_CENTI] / 100.0f;
@@ -3964,6 +3963,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         lastReportedContentPhi = contentPhi;
                         inputListener.onVrContentDepthPhi(contentPhi);
                     }
+                }
+                int stereoUnavail = (int)inputState[IN_STEREO_UNAVAILABLE];
+                if ((stereoUnavail & STEREO_UNAVAIL_SWAPCHAIN) != 0
+                        || ((stereoUnavail & STEREO_UNAVAIL_DEPTH) != 0 && stereoRequestedThisSession)) {
+                    markDepthModelUnavailable();
+                }
+                if (localMedia) {
                     if (inputState[IN_DANMAKU_UNAVAILABLE] != 0.0f
                             && danmakuUnavailableNotified.compareAndSet(false, true)) {
                         inputListener.onVrDanmakuUnavailable();

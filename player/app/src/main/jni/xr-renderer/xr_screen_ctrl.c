@@ -1696,16 +1696,18 @@ int screenShowTransportLayerForSession(int sessionKind, int screenAdjustActive,
                                     screenAdjustActive, transportVisible, barArea, hasContent);
 }
 
-int screenRemoteDesktopMouseAllowed(int hoverKind, int hand, int rayHidden,
+int screenRemoteDesktopMouseAllowed(int hasPalette, int hoverKind, int hand, int rayHidden,
                                     int paletteBusy, int adjustActive, int grabMode) {
-    if (rayHidden || paletteBusy || adjustActive || grabMode != 0) {
+    if (rayHidden || hand == SRC_GAZE) {
         return 0;
     }
-    if (hand == 2) { // SRC_GAZE
-        return 0;
-    }
-    if (hoverKind == HOVER_PALETTE || hoverKind == HOVER_PALETTE_DEADZONE) {
-        return 0;
+    if (hasPalette) {
+        if (paletteBusy || adjustActive || grabMode != 0) {
+            return 0;
+        }
+        if (hoverKind == HOVER_PALETTE || hoverKind == HOVER_PALETTE_DEADZONE) {
+            return 0;
+        }
     }
     return (hoverKind == HOVER_SCREEN || hoverKind == HOVER_CORNER) ? 1 : 0;
 }

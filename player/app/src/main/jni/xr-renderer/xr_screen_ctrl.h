@@ -973,12 +973,17 @@ int screenShowNoticeToastLayer(int localMedia, int screenAdjustActive,
                                int toastArtReady, int toastDrawnKind,
                                int noticeShowing, int noticeMatches);
 
+#ifndef SRC_GAZE
+#define SRC_GAZE 2
+#endif
+
 // Remote-desktop input routing helpers shared by xr_input.c and host unit tests:
 // - Returns 1 iff the ray may drive remote-desktop pointer movement / mouse clicks.
+//   When hasPalette == 0 (Moonlight), preserves main's exact behavior regardless of grabMode.
 // - Returns the thumbstick hand index for mouse wheel scroll: -2 to suppress scroll,
 //   0/1 (HAND_LEFT/HAND_RIGHT) to read only the operating hand while the palette is open,
 //   or -1 to read either hand (Moonlight default).
-int screenRemoteDesktopMouseAllowed(int hoverKind, int hand, int rayHidden,
+int screenRemoteDesktopMouseAllowed(int hasPalette, int hoverKind, int hand, int rayHidden,
                                     int paletteBusy, int adjustActive, int grabMode);
 int screenRemoteDesktopScrollHand(int hasPalette, int paletteOpen, int paletteOpHand,
                                   int hoverKind, int paletteBusy, int adjustActive);

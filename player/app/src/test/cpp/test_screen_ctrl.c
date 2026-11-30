@@ -5997,19 +5997,30 @@ static void testDreamaHostSessionGatingAndInputRouting(void) {
     CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 0, 0, 1) == 0);
     CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 1, 1, 0) == 0);
 
-    // Remote desktop mouse routing: allowed on screen/corner, strictly blocked on palette/deadzone/adjust/grab
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 1, 0, 0, 0, GRAB_NONE) == 1);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_CORNER, 0, 0, 0, 0, GRAB_NONE) == 1);
+    // Remote desktop mouse routing (Dreama Host, hasPalette=1):
+    // allowed on screen/corner, strictly blocked on palette/deadzone/adjust/grab
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 0, GRAB_NONE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_CORNER, 0, 0, 0, 0, GRAB_NONE) == 1);
     // Hovering palette or its deadzone MUST NOT drive Mac mouse or click through
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_PALETTE, 1, 0, 0, 0, GRAB_NONE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_PALETTE_DEADZONE, 1, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_PALETTE, 1, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_PALETTE_DEADZONE, 1, 0, 0, 0, GRAB_NONE) == 0);
     // Busy palette drag / slider drag, screen adjust, grab, rayHidden, or gaze block Mac mouse
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 1, 0, 1, 0, GRAB_NONE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 1, 0, 0, 1, GRAB_NONE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 1, 0, 0, 0, GRAB_SPHERE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 1, 1, 0, 0, GRAB_NONE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_SCREEN, 2 /* SRC_GAZE */, 0, 0, 0, GRAB_NONE) == 0);
-    CHECK(screenRemoteDesktopMouseAllowed(HOVER_NONE, 1, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 1, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 1, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 1, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, SRC_GAZE, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_NONE, 1, 0, 0, 0, GRAB_NONE) == 0);
+
+    // Moonlight (hasPalette=0): behavior is identical to main — grabMode active still reports
+    // screen/corner hits, and only rayHidden / SRC_GAZE / non-screen hovers clear hit.
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_NONE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_SPHERE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_MOVE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_CORNER, 1, 0, 0, 0, GRAB_RESIZE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, SRC_GAZE, 0, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 1, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_BAR, 1, 0, 0, 0, GRAB_NONE) == 0);
 
     // Remote desktop scroll hand routing:
     // - Moonlight (!hasPalette): always either hand (-1)
