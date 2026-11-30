@@ -126,8 +126,21 @@ final class LoopbackE2ETests: XCTestCase {
         let ack = try await client.connect(host: "127.0.0.1", port: bridge.controlPort)
         XCTAssertFalse(ack.paired)
         XCTAssertEqual(ack.hostCaps & HostCaps.depthKind0, HostCaps.depthKind0)
+        // Pairing is refused until the user opens it (「配对新头显…」).
+        do {
+            _ = try await client.pair { _ in await pins.wait() }
+            XCTFail("pairing is not open")
+        } catch let e as DreamaClientError {
+            XCTAssertEqual(e, .pairingFailed(.notOpen, retryAfterSec: 0))
+        }
+        bridge.openPairing()
+        for _ in 0..<200 where !service.pairingWindow.isOpen { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertNotNil(service.pairingWindow.closesAt)
         _ = try await client.pair { _ in await pins.wait() }
         XCTAssertEqual(bridge.pairedDevices().map(\.name), ["e2e-headset"])
+        // A successful pairing closes it again; the bridge passes that on to the service.
+        for _ in 0..<200 where service.pairingWindow.isOpen { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(service.pairingWindow, .closed)
 
         let received = Received()
         client.eventHandler = { received.handle($0) }

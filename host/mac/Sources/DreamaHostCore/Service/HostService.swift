@@ -58,6 +58,18 @@ public final class HostService {
         public var expiresAt: Date
     }
 
+    /// Whether the user has opened pairing on this Mac (「配对新头显…」) and until when.
+    public struct PairingWindow: Equatable, Sendable {
+        public var isOpen: Bool
+        /// nil while open without a deadline (the test bench).
+        public var closesAt: Date?
+        public static let closed = PairingWindow(isOpen: false, closesAt: nil)
+        public init(isOpen: Bool, closesAt: Date?) {
+            self.isOpen = isOpen
+            self.closesAt = closesAt
+        }
+    }
+
     public let options: Options
     public let videoCodecs: [VideoCodec]
     public let audioCodecs: [AudioCodec]
@@ -84,6 +96,7 @@ public final class HostService {
     private var depthPausedByClient = false
     private var audioMuted = false
     private var pairing: PairingPrompt?
+    private var pairingWindowValue = PairingWindow.closed
     private var displayOverrideValue: CGDirectDisplayID?
     private var lastTrusted = false
     private var timer: DispatchSourceTimer?
@@ -382,6 +395,21 @@ public final class HostService {
         onChange?()
     }
 
+    public var pairingWindow: PairingWindow { lock.withLock { pairingWindowValue } }
+
+    /// The server opened or closed pairing (user action, expiry, or a successful pairing).
+    public func pairingWindowChanged(_ window: PairingWindow) {
+        lock.withLock { pairingWindowValue = window }
+        DreamaLog.info("pairing \(window.isOpen ? "open" : "closed")", category: "pairing")
+        onChange?()
+    }
+
+    /// Time left as "m:ss" (rounded up, so the display reaches 0:00 only at the deadline).
+    public static func timeLeft(until deadline: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(deadline.timeIntervalSince(now).rounded(.up)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
     // MARK: Status
 
     public func statusInfo() -> HostStatusInfo {
@@ -416,6 +444,8 @@ public final class HostService {
             onChange?()
         }
         if let prompt = pairingPrompt, prompt.expiresAt < Date() { pairingEnded() }
+        // The countdown in the menu and the waiting panel.
+        if pairingWindow.closesAt != nil, !changed { onChange?() }
         publishStatus()
     }
 }

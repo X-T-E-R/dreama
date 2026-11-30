@@ -323,4 +323,46 @@ final class PairingTests: XCTestCase {
         }
         XCTAssertNotEqual(PairingPIN.generate(), PairingPIN.generate(), "system CSPRNG (fails with p = 1e-6)")
     }
+
+    /// `roundsStarted` means a well-formed first commitment was accepted, not that one arrived: the
+    /// server charges the per-Mac failure limit only for attempts past that point.
+    func testRoundsStartOnlyWithAWellFormedFirstCommit() {
+        func isViolation(_ s: PairingStep) -> Bool {
+            if case .protocolViolation = s.outcome { return true }
+            return false
+        }
+        let wrongRound = session(pin: 1)
+        XCTAssertTrue(isViolation(wrongRound.handle(.pairCommitC(PairCommit(round: 1, commitment: Data(count: 32))), nowNs: t0)))
+        XCTAssertFalse(wrongRound.roundsStarted)
+
+        let shortCommitment = session(pin: 1)
+        XCTAssertTrue(isViolation(shortCommitment.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 31))), nowNs: t0)))
+        XCTAssertFalse(shortCommitment.roundsStarted)
+
+        let early = session(pin: 1)
+        XCTAssertTrue(isViolation(early.handle(.pairRevealC(PairReveal(round: 0, nonce: Data(count: 16))), nowNs: t0)))
+        XCTAssertFalse(early.roundsStarted)
+
+        // A valid commitment followed by garbage: the rounds had started.
+        let late = session(pin: 1)
+        XCTAssertEqual(late.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0).send.count, 1)
+        XCTAssertTrue(isViolation(late.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0)))
+        XCTAssertTrue(late.roundsStarted)
+    }
+
+    /// Result 5 ("pairing is not open on the Mac") decodes like any other code; unknown codes too.
+    func testPairResultCodesDecodeTolerantly() throws {
+        XCTAssertEqual(PairResultCode.notOpen.rawValue, 5)
+        for raw: UInt8 in [5, 9, 255] {
+            let m = ControlMessage.pairResult(PairResult(result: PairResultCode(rawValue: raw)))
+            XCTAssertEqual(try ControlMessage.decode(type: m.type, payload: m.payload()), m)
+        }
+        XCTAssertEqual(ControlMessage.pairResult(PairResult(result: .notOpen)).encoded(), Data([0, 0, 0, 4, 0x0f, 5, 0, 0]))
+        // The headset side ends the attempt with that code and keeps the connection.
+        let c = client()
+        _ = c.start(deviceName: "PICO 4")
+        let step = c.handle(.pairResult(PairResult(result: .notOpen)))
+        XCTAssertEqual(step.outcome, .failed(.notOpen))
+        XCTAssertFalse(step.close)
+    }
 }

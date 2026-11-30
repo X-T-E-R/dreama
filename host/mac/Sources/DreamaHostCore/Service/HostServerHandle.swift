@@ -26,5 +26,9 @@ public protocol HostServerHandle: AnyObject {
     func pairedDevices() -> [PairedDeviceInfo]
     func removePairedDevice(fingerprintHex: String)
     func rejectPendingPairing()
+    /// Accept PAIR_START for the next 120 s (「配对新头显…」); closes after one pairing.
+    func openPairing()
+    /// Close pairing now and reject a pairing in progress (「停止配对」).
+    func closePairing()
     func stop()
 }

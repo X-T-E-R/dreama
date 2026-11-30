@@ -25,6 +25,7 @@ final class LoopbackTests: XCTestCase {
                                     conditioner: LinkConditioner(dropRate: 0.02, seed: 7))
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         let port = server.controlPort
         XCTAssertNotEqual(port, 0)
 
@@ -197,6 +198,7 @@ final class LoopbackTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         let log = EventLog()
         let client = try makeClient(try tempDir("client"), log: log)
         defer { client.disconnect() }
@@ -262,6 +264,7 @@ final class LoopbackTests: XCTestCase {
         XCTAssertEqual(Set(contents), ["host.p12", "host.p12.pass", "host.cert.pem"], "no unencrypted private key left behind")
 
         try server?.start()
+        server?.openPairing()
         let log = EventLog()
         let clientDir = try tempDir("client")
         let client = try makeClient(clientDir, log: log)

@@ -92,7 +92,8 @@ public enum PairingCrypto {
     }
 }
 
-/// Failures allowed per Mac: 5 within 10 minutes, then result 3 for 10 minutes.
+/// Failures allowed per Mac: 5 within 10 minutes, then result 3 for 10 minutes. The server counts
+/// only attempts that got past a well-formed first commitment.
 public struct PairingRateLimiter: Sendable {
     public let maxFailures: Int
     public let windowNs: UInt64
@@ -230,7 +231,8 @@ public final class HostPairingSession {
     private var state: State = .awaitingCommit(0)
     private var clientCommitment = Data()
     private var hostNonce = Data()
-    /// True once the first PAIR_COMMIT_C arrived (the PIN was entered and the rounds began).
+    /// True once a well-formed first PAIR_COMMIT_C (round 0, 32-byte commitment) was accepted. A
+    /// malformed one ends the session as a violation and leaves this false.
     public private(set) var roundsStarted = false
 
     public init(pin: UInt32, fpC: Data, fpH: Data, deviceName: String, nowNs: UInt64,

@@ -8,6 +8,10 @@ import DreamaHostServer
 /// Kotlin interop test. `--pin-file` writes the pairing PIN (mode 0600) while a pairing is
 /// pending and deletes it when the pairing ends. This exists for tests only; the menu-bar app
 /// never writes the PIN anywhere.
+///
+/// Pairing stays open for the whole run (no 120 s deadline, not closed by a successful pairing),
+/// as if the user had chosen 「配对新头显…」 and never stopped: any number of test clients can pair,
+/// one at a time. The menu-bar app opens it only on that explicit choice.
 func runServe(_ args: Args) throws {
     #if canImport(DreamaHostServer)
     let (capture, captureLabel) = try parseCapture(args)
@@ -32,6 +36,7 @@ func runServe(_ args: Args) throws {
     let server = try HostServerBridge.start(service: service, port: port, stateDirectory: stateDir,
                                             hostName: "dreama-host-bench", advertise: advertise,
                                             pairingObserver: pinWriter.observe, downlinkLossPct: loss)
+    server.server.openPairing(durationSec: nil, closeAfterPairing: false)
     print("serving on port \(server.controlPort), capture \(captureLabel), host fingerprint "
           + "\(server.hostFingerprintHex.prefix(16))")
     var sources: [DispatchSourceSignal] = []

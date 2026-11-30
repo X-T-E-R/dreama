@@ -44,6 +44,9 @@ public final class DreamaServer: @unchecked Sendable {
     private var backoff: PairingBackoff
     /// PIN of the last attempt, so the next one is always different (memory only, never logged).
     private var lastPin: UInt32?
+    /// The pairing window the user opened on the Mac (nil = closed): PAIR_START is accepted only
+    /// while it is open. `closesAtNs` nil = no deadline.
+    private var pairingWindow: (closesAtNs: UInt64?, closeAfterPairing: Bool)?
     private var stream: ActiveStream?
     private var pendingStart: (peerId: Int, generation: UInt64)?
     private var nextGeneration: UInt64 = 1
@@ -236,6 +239,7 @@ public final class DreamaServer: @unchecked Sendable {
             tickTimer?.cancel(); tickTimer = nil
             listener?.cancel(); listener = nil
             endStream(sendStop: nil, notify: .normal)
+            closePairingWindow("server stopping")
             for p in peers.values {
                 p.pairing?.cancel()
                 p.conn.sendByeAndClose(.hostShutdown, "host stopping")
@@ -245,12 +249,69 @@ public final class DreamaServer: @unchecked Sendable {
 
     /// The user pressed "拒绝" on the pairing prompt.
     public func rejectPendingPairing() {
-        queue.async { [self] in
-            for p in peers.values {
-                guard let s = p.pairing, let step = s.reject() else { continue }
-                apply(step, peer: p)
-            }
+        queue.async { [self] in rejectPairingInProgress() }
+    }
+
+    private func rejectPairingInProgress() {
+        for p in Array(peers.values) {
+            guard let s = p.pairing, let step = s.reject() else { continue }
+            apply(step, peer: p)
         }
+    }
+
+    // MARK: Pairing window
+
+    /// The user chose 「配对新头显…」: PAIR_START is accepted for `durationSec` (nil = until
+    /// `closePairing()`). The window also closes after a successful pairing unless
+    /// `closeAfterPairing` is false (the headless test bench only). Opening again restarts it.
+    public func openPairing(durationSec: TimeInterval? = TimeInterval(DreamaConstants.pairingWindowSec),
+                            closeAfterPairing: Bool = true) {
+        queue.sync {
+            let closesAt = durationSec.map { clock.nowNs() &+ UInt64(min(max(0, $0), 1e9) * 1e9) }
+            pairingWindow = (closesAt, closeAfterPairing)
+            logger.log(.info, "server", "pairing opened" + (durationSec.map { " for \(Int($0.rounded())) s" } ?? ""))
+            notifyPairingWindow()
+        }
+    }
+
+    /// The user stopped pairing: PAIR_START is refused again, and a pairing in progress is rejected
+    /// (PAIR_RESULT(4)).
+    public func closePairing() {
+        queue.sync {
+            rejectPairingInProgress()
+            closePairingWindow("stopped")
+        }
+    }
+
+    /// Whether PAIR_START is accepted now.
+    public var pairingWindowState: PairingWindowState { queue.sync { currentPairingWindowState() } }
+
+    private func currentPairingWindowState() -> PairingWindowState {
+        guard let w = pairingWindow else { return .closed }
+        let closesAt = w.closesAtNs.map { Date().addingTimeInterval(TimeInterval($0.since(clock.nowNs())) / 1e9) }
+        return PairingWindowState(isOpen: true, closesAt: closesAt)
+    }
+
+    /// True while the window is open; closes it first if it has expired.
+    private func pairingWindowIsOpen(now: UInt64) -> Bool {
+        guard let w = pairingWindow else { return false }
+        if let end = w.closesAtNs, now >= end {
+            closePairingWindow("expired")
+            return false
+        }
+        return true
+    }
+
+    private func closePairingWindow(_ why: String) {
+        guard pairingWindow != nil else { return }
+        pairingWindow = nil
+        logger.log(.info, "server", "pairing closed (\(why))")
+        notifyPairingWindow()
+    }
+
+    private func notifyPairingWindow() {
+        let state = currentPairingWindowState()
+        notifyDelegate { $1.server($0, pairingWindowChanged: state) }
     }
 
     // MARK: Media plane (any thread, never blocks)
@@ -303,12 +364,13 @@ public final class DreamaServer: @unchecked Sendable {
         let now = clock.nowNs()
         let id = nextPeerId
         nextPeerId += 1
+        let source = Self.sourceKey(c.endpoint)
         // Unpaired connections (including those still in the TLS handshake) never take a paired
-        // headset's place: when their pool is full, the oldest one that is not pairing makes room.
-        guard makeRoomForUnpairedConnection() else { c.cancel(); return }
+        // headset's place, and a flood from one address only pushes out its own connections.
+        guard makeRoomForUnpairedConnection(from: source) else { c.cancel(); return }
         let conn = ControlConnection(connection: c, queue: queue, id: id)
         let peer = Peer(id: id, conn: conn, now: now)
-        peer.source = Self.sourceKey(c.endpoint)
+        peer.source = source
         peers[id] = peer
         conn.onReady = { [weak self, weak peer] in
             guard let self, let peer else { return }
@@ -345,19 +407,26 @@ public final class DreamaServer: @unchecked Sendable {
         !p.fingerprintHex.isEmpty && trustStore.contains(fingerprintHex: p.fingerprintHex)
     }
 
-    /// Ensures a free place in the unpaired pool, closing the oldest unpaired connection that is not
-    /// pairing if needed. False when every unpaired connection is pairing (then refuse the new one).
-    private func makeRoomForUnpairedConnection() -> Bool {
-        let unpaired = peers.values.filter { !isPaired($0) }
-        guard unpaired.count >= limits.maxUnpairedConnections else { return true }
-        guard let victim = unpaired.filter({ $0.pairing == nil }).min(by: { $0.createdNs < $1.createdNs }) else {
+    /// Makes room in the unpaired pool for a connection from `source` (see `UnpairedAdmission`).
+    /// False when nothing may give way (then refuse the new one).
+    private func makeRoomForUnpairedConnection(from source: String) -> Bool {
+        let unpaired = peers.values.filter { !isPaired($0) }.map {
+            UnpairedAdmission.Connection(id: $0.id, source: $0.source, createdNs: $0.createdNs,
+                                         handshaking: $0.readyNs == nil, pairing: $0.pairing != nil)
+        }
+        let decision = UnpairedAdmission(limits: limits).decide(newSource: source, unpaired: unpaired)
+        guard decision.admit else {
+            logger.log(.info, "server", "new connection refused: no room")
             return false
         }
-        logger.log(.info, "server", "connection \(victim.id) closed to make room for a new connection")
-        if victim.readyNs == nil {
-            victim.conn.close(); peerClosed(victim.id)
-        } else {
-            disconnect(victim, .tooManyConnections, "too many connections")
+        for id in decision.close {
+            guard let victim = peers[id] else { continue }
+            logger.log(.info, "server", "connection \(victim.id) closed to make room for a new connection")
+            if victim.readyNs == nil {
+                victim.conn.close(); peerClosed(victim.id)
+            } else {
+                disconnect(victim, .tooManyConnections, "too many connections")
+            }
         }
         return true
     }
@@ -398,6 +467,7 @@ public final class DreamaServer: @unchecked Sendable {
 
     private func tick() {
         let now = clock.nowNs()
+        _ = pairingWindowIsOpen(now: now) // closes an expired window
         for p in Array(peers.values) {
             if p.readyNs == nil {
                 if now.since(p.createdNs) >= limits.tlsHandshakeTimeoutNs {
@@ -516,6 +586,13 @@ public final class DreamaServer: @unchecked Sendable {
     private func startPairing(_ p: Peer, deviceName: String) {
         let now = clock.nowNs()
         if p.pairing != nil { disconnect(p, .protocolError, "pairing already in progress"); return }
+        // Only while the user has opened pairing on the Mac. Outside it nothing happens on the Mac
+        // (no PIN, no prompt) and nothing is recorded against the source or the Mac.
+        guard pairingWindowIsOpen(now: now) else {
+            logger.log(.info, "server", "pairing from connection \(p.id) refused: pairing is not open")
+            p.conn.send(.pairResult(PairResult(result: .notOpen)))
+            return
+        }
         if let retry = rateLimiter.retryAfterSec(nowNs: now) {
             logger.log(.info, "server", "pairing rate limited")
             p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: retry)))
@@ -556,6 +633,7 @@ public final class DreamaServer: @unchecked Sendable {
         }
         for m in step.send { p.conn.send(m) }
         guard let outcome = step.outcome else { return }
+        // Captured before the session is dropped: did a well-formed first commitment get accepted?
         let roundsStarted = p.pairing?.roundsStarted ?? false
         p.pairing = nil
         switch outcome {
@@ -573,7 +651,9 @@ public final class DreamaServer: @unchecked Sendable {
             }
             if step.close { disconnect(p, .normal, "pairing failed") }
         case let .protocolViolation(why):
-            recordPairingFailure(p, now: now, roundsStarted: true)
+            // Before a valid first commitment this costs only the source's backoff: anyone on the
+            // network can send garbage, and must not lock pairing for everyone.
+            recordPairingFailure(p, now: now, roundsStarted: roundsStarted)
             logger.log(.warning, "server", "pairing protocol violation: \(why)")
             notifyPairingEnded(.cancelled, nil)
             disconnect(p, .protocolError, "pairing protocol error")
@@ -598,6 +678,7 @@ public final class DreamaServer: @unchecked Sendable {
             disconnect(p, .normal, "pairing failed")
             return
         }
+        if pairingWindow?.closeAfterPairing == true { closePairingWindow("paired") }
         for m in step.send { p.conn.send(m) }
         backoff.recordSuccess(source: p.source)
         logger.log(.info, "server", "paired fp=\(device.shortFingerprint)")
@@ -605,7 +686,7 @@ public final class DreamaServer: @unchecked Sendable {
     }
 
     /// An attempt that did not succeed: its source waits before the next PAIR_START. Attempts that
-    /// got as far as the commitment rounds also count against the per-Mac failure limit.
+    /// got past a well-formed first commitment also count against the per-Mac failure limit.
     private func recordPairingFailure(_ p: Peer, now: UInt64, roundsStarted: Bool) {
         backoff.recordFailure(source: p.source, nowNs: now)
         if roundsStarted { rateLimiter.recordFailure(nowNs: now) }

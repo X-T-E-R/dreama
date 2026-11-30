@@ -282,6 +282,17 @@ final class LocalisationAndClockTests: XCTestCase {
         XCTAssertEqual(L10n.text(.appName), "Dreama Host 串流预览版")
         XCTAssertEqual(L10n.format(.aboutLine, L10n.text(.appName), "0.1.0"), "Dreama Host 串流预览版 · 版本 0.1.0")
         XCTAssertEqual(L10n.format(.pairingPrompt, "PICO 4", "123 456"), "PICO 4 请求配对 — PIN 123 456")
+        XCTAssertEqual(L10n.text(.pairingOpen), "配对新头显…")
+        XCTAssertEqual(L10n.text(.pairingStop), "停止配对")
+        XCTAssertEqual(L10n.format(.statusPairingOpen, "1:42"), "正在等待头显配对（还剩 1:42）")
+    }
+
+    func testPairingTimeLeftCountsDownInMinutesAndSeconds() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(HostService.timeLeft(until: now.addingTimeInterval(120), now: now), "2:00")
+        XCTAssertEqual(HostService.timeLeft(until: now.addingTimeInterval(101.2), now: now), "1:42")
+        XCTAssertEqual(HostService.timeLeft(until: now.addingTimeInterval(9), now: now), "0:09")
+        XCTAssertEqual(HostService.timeLeft(until: now.addingTimeInterval(-3), now: now), "0:00")
     }
 
     func testHostClockMatchesCaptureTimestamps() {

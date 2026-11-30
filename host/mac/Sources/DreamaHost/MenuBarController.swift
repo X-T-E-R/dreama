@@ -13,6 +13,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private let pairingPanel = PairingPanel()
+    /// The status line in the open menu, kept current for the pairing countdown.
+    private weak var statusMenuItem: NSMenuItem?
     private static let requestedPermissionKey = "didRequestScreenCaptureOnFirstLaunch"
 
     init(service: HostService, startServer: @escaping () throws -> HostServerHandle) {
@@ -32,6 +34,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = item
 
         pairingPanel.onReject = { [weak self] in self?.server?.rejectPendingPairing() }
+        pairingPanel.onStop = { [weak self] in self?.server?.closePairing() }
         service.onChange = { [weak self] in
             DispatchQueue.main.async { self?.refresh() }
         }
@@ -63,15 +66,25 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        if let prompt = service.pairingPrompt { pairingPanel.show(prompt) } else { pairingPanel.close() }
+        let window = service.pairingWindow
+        if let prompt = service.pairingPrompt {
+            pairingPanel.show(prompt)
+        } else if window.isOpen {
+            pairingPanel.showWaiting(window)
+        } else {
+            pairingPanel.close()
+        }
         let streaming = service.streamInfo != nil
         statusItem?.button?.appearsDisabled = !streaming
         statusItem?.button?.toolTip = statusLine()
+        statusMenuItem?.title = statusLine()
     }
 
     private func statusLine() -> String {
         if serverFailed { return L10n.text(.statusServerFailed) }
         if let prompt = service.pairingPrompt { return L10n.format(.statusPairing, prompt.deviceName) }
+        let window = service.pairingWindow
+        if window.isOpen { return PairingPanel.waitingText(window) }
         if let info = service.streamInfo { return L10n.format(.statusStreaming, info.deviceName) }
         return L10n.text(.statusWaiting)
     }
@@ -81,7 +94,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(disabled(L10n.format(.aboutLine, L10n.text(.appName), DreamaHostVersion.string)))
-        menu.addItem(disabled(statusLine()))
+        let status = disabled(statusLine())
+        menu.addItem(status)
+        statusMenuItem = status
         if let info = service.streamInfo {
             let stats = service.pipelineSnapshot()
             let mbps = String(format: "%.1f", Double(stats?.bitrateKbps ?? 0) / 1000)
@@ -114,6 +129,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        let pairing = service.pairingWindow.isOpen
+            ? action(L10n.text(.pairingStop), #selector(stopPairing))
+            : action(L10n.text(.pairingOpen), #selector(openPairing))
+        pairing.isEnabled = server != nil
+        menu.addItem(pairing)
         let devices = NSMenuItem(title: L10n.text(.devicesMenu), action: nil, keyEquivalent: "")
         devices.submenu = devicesMenu()
         menu.addItem(devices)
@@ -207,6 +227,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectDisplay(_ sender: NSMenuItem) {
         service.displayOverride = sender.tag == 0 ? nil : CGDirectDisplayID(sender.tag)
+    }
+
+    @objc private func openPairing() {
+        server?.openPairing()
+        DreamaLog.info("pairing opened from the menu", category: "app")
+    }
+
+    @objc private func stopPairing() {
+        server?.closePairing()
+        DreamaLog.info("pairing stopped from the menu", category: "app")
     }
 
     @objc private func removeDevice(_ sender: NSMenuItem) {

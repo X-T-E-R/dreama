@@ -66,6 +66,8 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
     }
 
     public func rejectPendingPairing() { server.rejectPendingPairing() }
+    public func openPairing() { server.openPairing() }
+    public func closePairing() { server.closePairing() }
 
     public func stop() {
         service.stopStream()
@@ -104,6 +106,10 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         pairingObserver?(nil)
         service.pairingEnded()
         DreamaLog.info("pairing ended: \(outcome)", category: "pairing")
+    }
+
+    public func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) {
+        service.pairingWindowChanged(HostService.PairingWindow(isOpen: state.isOpen, closesAt: state.closesAt))
     }
 
     public func server(_ s: DreamaServer, startStream req: StartStreamRequest, generation: UInt64,

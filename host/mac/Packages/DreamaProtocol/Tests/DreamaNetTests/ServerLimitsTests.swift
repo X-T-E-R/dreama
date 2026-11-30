@@ -46,6 +46,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         let port = server.controlPort
 
         let pLog = EventLog()
@@ -95,6 +96,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
 
         let bLog = EventLog()
         let b = try makeClient(try tempDir("b"), log: bLog)
@@ -134,6 +136,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
 
         let log = EventLog()
         let client = try makeClient(try tempDir("client"), log: log)
@@ -176,6 +179,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         let client = try makeClient(try tempDir("client"), log: EventLog())
         defer { client.disconnect() }
         _ = try await client.connect(host: "127.0.0.1", port: server.controlPort)
@@ -209,6 +213,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(hostDir, delegate: delegate)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         // Read-only state directory: the atomic write of paired-devices.json fails.
         XCTAssertEqual(chmod(hostDir.path, 0o500), 0)
         defer { _ = chmod(hostDir.path, 0o700) }
@@ -241,6 +246,7 @@ final class ServerLimitsTests: XCTestCase {
         let server = try makeServer(try tempDir("host"), delegate: delegate)
         try server.start()
         defer { server.stop() }
+        server.openPairing()
         let port = server.controlPort
         let aLog = EventLog(), bLog = EventLog()
         let a = try makeClient(try tempDir("a"), log: aLog)
@@ -248,6 +254,7 @@ final class ServerLimitsTests: XCTestCase {
         defer { a.disconnect(); b.disconnect() }
         _ = try await a.connect(host: "127.0.0.1", port: port)
         _ = try await a.pair(pinProvider: pinFrom(delegate, index: 0))
+        server.openPairing() // a pairing closes the window
         _ = try await b.connect(host: "127.0.0.1", port: port)
         _ = try await b.pair(pinProvider: pinFrom(delegate, index: 1))
 

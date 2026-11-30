@@ -247,7 +247,12 @@ func run() async throws -> Int32 {
     print("connected to \(ack.hostName) \(ack.hostVersion), host caps 0x\(String(ack.hostCaps, radix: 16)), "
           + "paired \(ack.paired)")
     if !ack.paired {
-        _ = try await client.pair { _ in try? await readPin(args) }
+        do {
+            _ = try await client.pair { _ in try? await readPin(args) }
+        } catch DreamaClientError.pairingFailed(.notOpen, _) {
+            print("pairing is not open on the Mac: choose 配对新头显… in its menu, then run again")
+            throw DreamaClientError.pairingFailed(.notOpen, retryAfterSec: 0)
+        }
         print("paired")
     }
 

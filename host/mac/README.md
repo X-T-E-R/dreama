@@ -4,7 +4,7 @@
 
 Dreama Host 串流预览版是独立的 Mac 串流服务器：用 ScreenCaptureKit 采集屏幕和系统声音，用 VideoToolbox 编码 HEVC（不支持时用 H.264），用 Depth Anything V2 Small 在神经网络引擎上算深度，再按 [Dreama Host 协议](../../docs/specs/dreama-host-protocol.md) 发给头显；头显的鼠标、键盘输入注入回 Mac。它不依赖 Sunshine 或 Moonlight，只用系统框架和系统自带的 zlib。
 
-它是菜单栏应用：没有 Dock 图标，菜单第一行是名字和版本（「Dreama Host 串流预览版 · 版本 …」），下面是状态、已配对设备、串流的屏幕、权限和深度模型。访达、登录项和隐私设置里显示的名字也是「Dreama Host 串流预览版」，`.app` 文件名是 `Dreama Host Streaming Preview.app`。
+它是菜单栏应用：没有 Dock 图标，菜单第一行是名字和版本（「Dreama Host 串流预览版 · 版本 …」），下面是状态、「配对新头显…」、已配对设备、串流的屏幕、权限和深度模型。访达、登录项和隐私设置里显示的名字也是「Dreama Host 串流预览版」，`.app` 文件名是 `Dreama Host Streaming Preview.app`。
 
 ## 目录
 
@@ -76,9 +76,10 @@ open "build/Dreama Host Streaming Preview.app"
 
 ## 配对
 
-1. 头显第一次连接时，Mac 屏幕上弹出“<设备名> 请求配对”，中间是大号的 6 位 PIN。
-2. 在头显上输入这个 PIN。不是你发起的请求就点“拒绝”。
-3. 配对成功后头显出现在菜单“已配对设备”里，以后直接连接，不再要 PIN；在那里可以“移除”。
+1. 在 Mac 的菜单里选「配对新头显…」。Mac 打开配对 120 s，屏幕上显示「正在等待头显配对（还剩 1:42）」，可以随时点「停止配对」。没有打开配对时，头显的配对请求一律被拒绝（协议里的结果 5），Mac 上什么也不弹。
+2. 在头显上选择这台 Mac 并选择配对。Mac 屏幕上弹出“<设备名> 请求配对”，中间是大号的 6 位 PIN。
+3. 在头显上输入这个 PIN。不是你发起的请求就点“拒绝”。
+4. 配对成功后配对随即关闭，头显出现在菜单“已配对设备”里，以后直接连接，不再要 PIN；在那里可以“移除”。按协议，移除之后头显不会自动重新配对，而是提示「需要重新配对」，要再次从第 1 步开始。
 
 PIN 只显示在这个窗口里，不写日志、不存文件。因此 `--headless` 模式下无法配对：先用菜单栏应用配好，再切换到无界面运行。
 
@@ -105,7 +106,7 @@ $B/dreama-fake-client --host 127.0.0.1 --port 48117 --pin-file /tmp/dreama-bench
     --duration 30 --width 1920 --height 1080 --fps 60 --depth on [--aligned] --json out.json
 ```
 
-`--pin-file` 只给自动化测试用：配对期间把 PIN 写进一个权限 0600 的文件，配对结束就删除。菜单栏应用没有这个功能。`serve --loss PCT` 在下行随机丢包，`dreama-fake-client --loss PCT` 在上行丢包。
+`--pin-file` 只给自动化测试用：配对期间把 PIN 写进一个权限 0600 的文件，配对结束就删除。菜单栏应用没有这个功能。`serve` 在整个运行期间保持配对打开（没有 120 s 期限，配对成功也不关闭），相当于一直开着「配对新头显…」，测试客户端可以一个接一个地配对。`serve --loss PCT` 在下行随机丢包，`dreama-fake-client --loss PCT` 在上行丢包。
 
 `dreama-host-bench` 还有 `pipeline`（不经网络，只测采集→编码→深度）、`model`（模型推理）、`scaler`（缩放）子命令，`--help` 查看。
 

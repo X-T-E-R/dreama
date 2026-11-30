@@ -66,6 +66,9 @@ public struct PairResultCode: RawRepresentable, Hashable, Sendable, CustomString
     public static let timeout = PairResultCode(rawValue: 2)
     public static let busy = PairResultCode(rawValue: 3)
     public static let rejected = PairResultCode(rawValue: 4)
+    /// Pairing is not open on the Mac (the user has not chosen 「配对新头显…」). No PIN was made.
+    public static let notOpen = PairResultCode(rawValue: 5)
+    /// Any other value decodes as is; a receiver treats an unknown code as a failure.
     public var description: String { "pairResult(\(rawValue))" }
 }
 

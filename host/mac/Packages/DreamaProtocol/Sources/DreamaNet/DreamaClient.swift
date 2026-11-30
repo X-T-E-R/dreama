@@ -430,11 +430,13 @@ public final class DreamaClient: @unchecked Sendable {
         apply(s.handle(m))
         if s.isAwaitingPin, let provider = pinProviderBox, let ready = s.ready {
             pinProviderBox = nil
-            let sessionId = ObjectIdentifier(s)
+            // Held strongly until the PIN comes back: an ObjectIdentifier of a session freed in the
+            // meantime can match the next attempt's session at the same address.
+            let session = s
             Task { [weak self] in
                 let text = await provider(ready)
                 self?.queue.async {
-                    guard let self, let current = self.pairing, ObjectIdentifier(current) == sessionId else { return }
+                    guard let self, let current = self.pairing, current === session else { return }
                     // An unparseable entry is treated like cancelling.
                     self.apply(current.providePin(text.flatMap { PairingPIN.parse($0) }))
                 }

@@ -17,6 +17,9 @@ public enum DreamaConstants {
 
     public static let pinDigits: UInt8 = 6
     public static let pinRounds = 20
+    /// How long pairing stays open after the user opens it on the Mac (PAIR_START is refused with
+    /// PAIR_RESULT(5) otherwise).
+    public static let pairingWindowSec: UInt16 = 120
     /// PAIR_START → first PAIR_COMMIT_C (the PIN's validity, PAIR_READY.timeoutSec).
     public static let pinTimeoutSec: UInt16 = 60
     /// First PAIR_COMMIT_C → PAIR_DONE: a real headset runs the 20 rounds in well under a second.
@@ -36,9 +39,12 @@ public enum DreamaConstants {
     public static let helloTimeoutNs: UInt64 = 5_000_000_000
     /// Control connections of paired headsets.
     public static let maxControlConnections = 4
-    /// Connections still in the TLS handshake or not paired; when full, the oldest one that is not
-    /// pairing makes room for a new connection.
+    /// Connections still in the TLS handshake or not paired; when full, the source holding the most
+    /// of them gives up its oldest one that is not pairing.
     public static let maxUnpairedConnections = 8
+    /// Connections from one source address still in the TLS handshake; one more closes that
+    /// source's oldest handshake.
+    public static let maxHandshakingPerSource = 2
     /// An unpaired connection is closed after this long, unless a pairing on it is in progress.
     public static let unpairedLifetimeNs: UInt64 = 30_000_000_000
 }

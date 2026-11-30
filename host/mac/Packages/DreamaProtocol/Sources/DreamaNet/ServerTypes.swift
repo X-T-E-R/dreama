@@ -37,9 +37,14 @@ public struct ServerLimits: Sendable {
     public var controlIdleTimeoutNs = DreamaConstants.controlIdleTimeoutNs
     /// Control connections of paired headsets; one more is refused with BYE(5).
     public var maxPairedConnections = DreamaConstants.maxControlConnections
-    /// Connections in the TLS handshake or not paired. When full, the oldest one that is not pairing
-    /// is closed (BYE(5)) to make room, so unpaired connections can never lock a paired headset out.
+    /// Connections in the TLS handshake or not paired. When full, the source address holding the most
+    /// of them (the newcomer counted) gives up its oldest one that is not pairing (BYE(5), or closed
+    /// if still in the handshake). See `UnpairedAdmission`.
     public var maxUnpairedConnections = DreamaConstants.maxUnpairedConnections
+    /// Connections of one source address still in the TLS handshake (where even a paired headset has
+    /// no fingerprint yet). One more closes that source's oldest handshake, so a flood from one
+    /// address only pushes out its own connections.
+    public var maxHandshakingPerSource = DreamaConstants.maxHandshakingPerSource
     /// Lifetime of an unpaired connection that is not pairing (counted from accept).
     public var unpairedLifetimeNs = DreamaConstants.unpairedLifetimeNs
     /// PAIR_START → first PAIR_COMMIT_C (the PIN's validity).
@@ -53,6 +58,17 @@ public struct ServerLimits: Sendable {
     public var saveFailedRetryAfterSec: UInt16 = 30
 
     public init() {}
+}
+
+/// Whether the Mac accepts PAIR_START right now (the user opened pairing).
+public struct PairingWindowState: Equatable, Sendable {
+    public var isOpen: Bool
+    /// When the window closes on its own; nil while closed, or when it has no deadline.
+    public var closesAt: Date?
+
+    public static let closed = PairingWindowState(isOpen: false, closesAt: nil)
+
+    public init(isOpen: Bool, closesAt: Date?) { self.isOpen = isOpen; self.closesAt = closesAt }
 }
 
 /// A pairing attempt waiting for the user to read the PIN off the Mac.
@@ -174,4 +190,10 @@ public protocol DreamaServerDelegate: AnyObject {
     func serverKeyframeRequested(_ s: DreamaServer)
     func server(_ s: DreamaServer, targetBitrateKbps kbps: UInt32)
     func server(_ s: DreamaServer, input e: InputEvent)
+    /// The pairing window opened or closed (user action, expiry, or a successful pairing).
+    func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState)
+}
+
+public extension DreamaServerDelegate {
+    func server(_ s: DreamaServer, pairingWindowChanged state: PairingWindowState) {}
 }

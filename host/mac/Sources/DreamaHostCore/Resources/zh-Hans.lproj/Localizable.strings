@@ -19,6 +19,11 @@
 "pairing.prompt" = "%@ 请求配对 — PIN %@";
 "pairing.help" = "请在头显上输入这个 PIN。不是你发起的配对请点“拒绝”。";
 "pairing.reject" = "拒绝";
+"pairing.waiting_help" = "在头显上选择这台 Mac 并选择配对，然后输入这里显示的 PIN。";
+"menu.pairing.open" = "配对新头显…";
+"menu.pairing.stop" = "停止配对";
+"status.pairing_open" = "正在等待头显配对（还剩 %@）";
+"status.pairing_open_no_deadline" = "正在等待头显配对";
 
 "menu.devices" = "已配对设备";
 "menu.devices.none" = "没有已配对设备";
