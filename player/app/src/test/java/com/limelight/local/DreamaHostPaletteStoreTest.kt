@@ -67,20 +67,28 @@ class DreamaHostPaletteStoreTest {
     @Test
     fun screenDimensionsStayIsolatedFromLocalFilmsAndMoonlight() {
         val store = MapPrefsStore()
-        // Seed different local-film and Moonlight screen settings
+        // Seed different local-film and Moonlight screen & picture settings
         store.putInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, 450)
         store.putInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, 600)
         store.putInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, 25)
         store.putInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, 20)
         store.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, 40)
+        store.putInt(PreferenceConfiguration.VR_PICTURE_BRIGHTNESS_PREF_STRING, -20)
+        store.putInt(PreferenceConfiguration.VR_PICTURE_CONTRAST_PREF_STRING, 80)
+        store.putInt(PreferenceConfiguration.VR_PICTURE_GAMMA_PREF_STRING, 130)
+        store.putInt(PreferenceConfiguration.VR_PICTURE_SATURATION_PREF_STRING, 70)
 
-        // Dreama Host reads its own desktop defaults (50 deg, 3.0 m, 0% flat)
+        // Dreama Host reads its own desktop & neutral picture defaults (never inherits film/Moonlight grade)
         val initial = DreamaHostPaletteStore.read(store)
         assertEquals(50f, initial.screenFovDeg, 0.01f)
         assertEquals(3.0f, initial.screenDistM, 0.01f)
         assertEquals(0, initial.screenCurvaturePct)
+        assertEquals(XrShared.PICTURE_BRIGHTNESS_DEFAULT, initial.pictureBrightness)
+        assertEquals(XrShared.PICTURE_CONTRAST_DEFAULT, initial.pictureContrast)
+        assertEquals(XrShared.PICTURE_GAMMA_DEFAULT, initial.pictureGamma)
+        assertEquals(XrShared.PICTURE_SATURATION_DEFAULT, initial.pictureSaturation)
 
-        // Save Dreama Host custom desktop screen size, distance, curvature, 3D & picture comfort
+        // Save Dreama Host custom desktop screen size, distance, curvature, 3D & picture adjustments
         val updated = initial.copy(
             screenFovDeg = 68f,
             screenDistM = 2.4f,
@@ -107,16 +115,22 @@ class DreamaHostPaletteStoreTest {
         assertEquals(95, reloaded.pictureGamma)
         assertEquals(120, reloaded.pictureSaturation)
 
-        // Local-film and Moonlight screen keys must be completely untouched
+        // Local-film and Moonlight screen & picture keys must be completely untouched
         assertEquals(450, store.getInt(PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING, -1))
         assertEquals(600, store.getInt(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING, -1))
         assertEquals(25, store.getInt(PreferenceConfiguration.VR_DISTANCE_PREF_STRING, -1))
         assertEquals(20, store.getInt(PreferenceConfiguration.VR_SCREEN_SIZE_PREF_STRING, -1))
         assertEquals(40, store.getInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, -1))
+        assertEquals(-20, store.getInt(PreferenceConfiguration.VR_PICTURE_BRIGHTNESS_PREF_STRING, 0))
+        assertEquals(80, store.getInt(PreferenceConfiguration.VR_PICTURE_CONTRAST_PREF_STRING, 0))
+        assertEquals(130, store.getInt(PreferenceConfiguration.VR_PICTURE_GAMMA_PREF_STRING, 0))
+        assertEquals(70, store.getInt(PreferenceConfiguration.VR_PICTURE_SATURATION_PREF_STRING, 0))
 
-        // Shared picture comfort keys ARE updated
-        assertEquals(12, store.getInt(PreferenceConfiguration.VR_PICTURE_BRIGHTNESS_PREF_STRING, 0))
-        assertEquals(115, store.getInt(PreferenceConfiguration.VR_PICTURE_CONTRAST_PREF_STRING, 0))
+        // Dreama Host per-kind picture keys ARE updated
+        assertEquals(12, store.getInt(DreamaHostPaletteStore.KEY_PICTURE_BRIGHTNESS, 0))
+        assertEquals(115, store.getInt(DreamaHostPaletteStore.KEY_PICTURE_CONTRAST, 0))
+        assertEquals(95, store.getInt(DreamaHostPaletteStore.KEY_PICTURE_GAMMA, 0))
+        assertEquals(120, store.getInt(DreamaHostPaletteStore.KEY_PICTURE_SATURATION, 0))
     }
 
     @Test

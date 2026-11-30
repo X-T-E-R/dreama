@@ -18,10 +18,12 @@ import kotlin.math.roundToInt
  * - **Dreama Host per-kind**: environment (defaults to [PaletteEnvironment.THEATER] /
  *   [PreferenceConfiguration.VR_ENV_HOME_THEATER], never passthrough), cinema room choice
  *   (家庭影院 / 巨幕影厅 / 霓虹空间), flat desktop screen size/distance/curvature/巨幕,
- *   and 3D strength / depth layer / convergence. Never overwrites local-film or Moonlight keys.
- * - **Shared device-wide**: picture comfort grade (`VR_PICTURE_*`), palette hand mount
- *   (`VR_PALETTE_HAND_RIGHT`), raise-to-show (`VR_PALETTE_HIDDEN`), hand mode (`VR_CONTROLLER_*`),
- *   and Dreama Host streaming settings (`DreamaHostSettings.depthAlign` / `statsOverlay`).
+ *   3D strength / depth layer / convergence, and desktop picture adjustments
+ *   (`vr_dreama_host_picture_*`: brightness / contrast / gamma / saturation). Never overwrites
+ *   local-film or Moonlight keys.
+ * - **Shared device-wide**: palette hand mount (`VR_PALETTE_HAND_RIGHT`), raise-to-show
+ *   (`VR_PALETTE_HIDDEN`), hand mode (`VR_CONTROLLER_*`), and Dreama Host streaming settings
+ *   (`DreamaHostSettings.depthAlign` / `statsOverlay`).
  */
 data class DreamaHostUiState(
     val environment: PaletteEnvironment = PaletteEnvironment.THEATER,
@@ -99,6 +101,10 @@ object DreamaHostPaletteStore {
     const val KEY_3D_STRENGTH = "vr_dreama_host_3d_strength"
     const val KEY_DEPTH_LAYER = "vr_dreama_host_depth_layer"
     const val KEY_CONVERGENCE = "vr_dreama_host_convergence"
+    const val KEY_PICTURE_BRIGHTNESS = "vr_dreama_host_picture_brightness"
+    const val KEY_PICTURE_CONTRAST = "vr_dreama_host_picture_contrast"
+    const val KEY_PICTURE_GAMMA = "vr_dreama_host_picture_gamma"
+    const val KEY_PICTURE_SATURATION = "vr_dreama_host_picture_saturation"
 
     /** Ordered list of selectable 3D room environment IDs for Dreama Host's room picker. */
     @JvmField
@@ -179,31 +185,19 @@ object DreamaHostPaletteStore {
 
         val brightness = PreferenceConfiguration.clampPicture(
             XrShared.PICTURE_BRIGHTNESS,
-            store.getInt(
-                PreferenceConfiguration.VR_PICTURE_BRIGHTNESS_PREF_STRING,
-                XrShared.PICTURE_BRIGHTNESS_DEFAULT,
-            ),
+            store.getInt(KEY_PICTURE_BRIGHTNESS, XrShared.PICTURE_BRIGHTNESS_DEFAULT),
         )
         val contrast = PreferenceConfiguration.clampPicture(
             XrShared.PICTURE_CONTRAST,
-            store.getInt(
-                PreferenceConfiguration.VR_PICTURE_CONTRAST_PREF_STRING,
-                XrShared.PICTURE_CONTRAST_DEFAULT,
-            ),
+            store.getInt(KEY_PICTURE_CONTRAST, XrShared.PICTURE_CONTRAST_DEFAULT),
         )
         val gamma = PreferenceConfiguration.clampPicture(
             XrShared.PICTURE_GAMMA,
-            store.getInt(
-                PreferenceConfiguration.VR_PICTURE_GAMMA_PREF_STRING,
-                XrShared.PICTURE_GAMMA_DEFAULT,
-            ),
+            store.getInt(KEY_PICTURE_GAMMA, XrShared.PICTURE_GAMMA_DEFAULT),
         )
         val saturation = PreferenceConfiguration.clampPicture(
             XrShared.PICTURE_SATURATION,
-            store.getInt(
-                PreferenceConfiguration.VR_PICTURE_SATURATION_PREF_STRING,
-                XrShared.PICTURE_SATURATION_DEFAULT,
-            ),
+            store.getInt(KEY_PICTURE_SATURATION, XrShared.PICTURE_SATURATION_DEFAULT),
         )
         val rightHand = store.getBoolean(
             PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING,
@@ -262,21 +256,21 @@ object DreamaHostPaletteStore {
             b.putInt(KEY_DEPTH_LAYER, state.depthLayer.ordinal)
             b.putInt(KEY_CONVERGENCE, state.convergencePct.coerceIn(10, 90))
 
-            // Shared device-wide picture comfort prefs
+            // Dreama Host per-kind picture adjustments (never change local films or Moonlight)
             b.putInt(
-                PreferenceConfiguration.VR_PICTURE_BRIGHTNESS_PREF_STRING,
+                KEY_PICTURE_BRIGHTNESS,
                 PreferenceConfiguration.clampPicture(XrShared.PICTURE_BRIGHTNESS, state.pictureBrightness),
             )
             b.putInt(
-                PreferenceConfiguration.VR_PICTURE_CONTRAST_PREF_STRING,
+                KEY_PICTURE_CONTRAST,
                 PreferenceConfiguration.clampPicture(XrShared.PICTURE_CONTRAST, state.pictureContrast),
             )
             b.putInt(
-                PreferenceConfiguration.VR_PICTURE_GAMMA_PREF_STRING,
+                KEY_PICTURE_GAMMA,
                 PreferenceConfiguration.clampPicture(XrShared.PICTURE_GAMMA, state.pictureGamma),
             )
             b.putInt(
-                PreferenceConfiguration.VR_PICTURE_SATURATION_PREF_STRING,
+                KEY_PICTURE_SATURATION,
                 PreferenceConfiguration.clampPicture(XrShared.PICTURE_SATURATION, state.pictureSaturation),
             )
         }

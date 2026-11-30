@@ -124,14 +124,14 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + crashHandler)
     private val lock = Any()
 
-    // Written under lock; @Volatile so render-thread callbacks read lock-free.
+    // Written under lock; @Volatile so render/media/main/worker threads read lock-free.
     @Volatile private var renderer: XrRenderer? = null
-    private var decoder: HostVideoDecoder? = null
-    private var audio: HostAudioPlayer? = null
+    @Volatile private var decoder: HostVideoDecoder? = null
+    @Volatile private var audio: HostAudioPlayer? = null
     @Volatile private var destroyed = false
 
     private lateinit var endpoint: DreamaHostEndpoint
-    private var hostName = ""
+    @Volatile private var hostName = ""
     @Volatile private lateinit var settings: DreamaHostSettings
     private lateinit var prefsStore: PrefsStore
     private var decoders: DecoderSupport = DecoderSupport.ALL
@@ -159,7 +159,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private var stripTelemetrySub = ""
     private var stripTelemetryQuality = HostConnectionQuality.GOOD
     @Volatile private var reconnectingUi = false
-    private var lastDecodedFps = 0.0
+    @Volatile private var lastDecodedFps = 0.0
     private val paletteDrainTask = Runnable { drainPaletteOnWorker() }
     private val paletteDebounceSaveTask = Runnable { flushDebouncedPaletteSaveOnWorker() }
     private val stripRedrawTask = Runnable {
@@ -197,7 +197,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     // 逐帧 depth (main thread): the gated ring's hold bound, the sound delay that follows its hold and
     // the last 5 s window for the overlay
     @Volatile private var gatedMode = false
-    private var holdBound: HoldBoundEstimator? = null
+    @Volatile private var holdBound: HoldBoundEstimator? = null
     private val audioDelay = AudioDelayController()
     private val gatedLags = LongArray(64)
     private val gatedStats = LongArray(GatedDepthWindow.SIZE)
@@ -205,7 +205,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     // On the headset: that 逐帧 really got its ring (main thread, gateStep)
     private val gatedRingCheck = GatedRingCheck()
     private val gatedRingStatus = LongArray(GatedRingCheck.STATUS_SIZE)
-    private var gatingOn = false
+    @Volatile private var gatingOn = false
     // What the renderer was started for: its size, rate, depth and 逐帧 ring stay with the first stream
     @Volatile private var rendererPlan: RendererPlan? = null
 
@@ -1186,7 +1186,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
         }
         if (h != null && t != null) {
             h.removeCallbacksAndMessages(null)
-            h.post {
+            val posted = h.post {
+                // M1: Flush pendingHostUiSave on the worker after any in-flight drain completes
+                // so the very last palette edit is never lost before the looper exits.
+                pendingHostUiSave.getAndSet(null)?.let { DreamaHostPaletteStore.save(prefsStore, it) }
                 paletteRenderer?.release()
                 paletteRenderer = null
                 sessionStrip?.release()
@@ -1194,6 +1197,18 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
                 palette = null
                 t.quitSafely()
             }
+            if (posted) {
+                try {
+                    t.join(500)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            } else {
+                t.quitSafely()
+                pendingHostUiSave.getAndSet(null)?.let { DreamaHostPaletteStore.save(prefsStore, it) }
+            }
+        } else {
+            pendingHostUiSave.getAndSet(null)?.let { DreamaHostPaletteStore.save(prefsStore, it) }
         }
     }
 
@@ -1239,7 +1254,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     )
 
     private fun buildHostPaletteStrings(): DreamaHostPaletteStrings = DreamaHostPaletteStrings(
-        tabComfort = getString(R.string.vr_palette_tab_comfort),
+        tabPicture = getString(R.string.vr_palette_tab_picture),
         tabStream = getString(R.string.vr_palette_tab_stream),
         row3dConvergence = getString(R.string.vr_palette_row_convergence),
         row3dDepthSource = getString(R.string.vr_palette_row_depth_source),

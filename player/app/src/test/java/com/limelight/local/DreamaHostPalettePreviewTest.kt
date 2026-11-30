@@ -167,8 +167,8 @@ class DreamaHostPalettePreviewTest {
             colorPixels(bmpScreenHandRoom, 0xF0A957, 16, 260, 168, 980, 620) > 4000,
         )
 
-        // 5. Tab 2: 舒适 (亮度 / 对比度 / 伽马 / 饱和度)
-        val tabComfort = newHostController(
+        // 5. Tab 2: 画面 (亮度 / 对比度 / 伽马 / 饱和度)
+        val tabPicture = newHostController(
             ui = DreamaHostUiState(
                 pictureBrightness = 10,
                 pictureContrast = 110,
@@ -176,17 +176,26 @@ class DreamaHostPalettePreviewTest {
                 pictureSaturation = 90,
             ),
         )
-        tabComfort.selectTab(XrShared.PALETTE_TAB_DANMAKU)
-        val bmpComfort = renderPalette(tabComfort, "palette-comfort")
-        assertTrue("Comfort tab renders 4 sliders", brightPixels(bmpComfort, 40, 170, 980, 740, 90) > 6000)
+        tabPicture.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val bmpPicture = renderPalette(tabPicture, "palette-picture")
+        assertTrue("Picture tab renders 4 sliders", brightPixels(bmpPicture, 40, 170, 980, 740, 90) > 6000)
 
-        // 6. Tab 3: 串流 (深度对齐 / 统计信息 / 连接状态 / 断开连接)
-        val tabStream = newHostController(align = DreamaDepthAlign.EXACT, statsOverlay = true)
+        // 6. Tab 3: 串流 (深度对齐 / 统计信息 / 连接状态 / 断开连接 — no reset icons on rows 0 & 1)
+        val tabStream = newHostController(align = DreamaDepthAlign.LOW_LATENCY, statsOverlay = true)
         tabStream.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
         val bmpStream = renderPalette(tabStream, "palette-stream")
         assertTrue(
             "Stream tab renders disconnect danger pill",
             colorPixels(bmpStream, 0xEE8577, 24, 30, 580, 990, 745) > 300,
+        )
+        // Verify reset button column (x = 890..960) on rows 0 & 1 has NO bright reset glyph pixels
+        assertTrue(
+            "深度对齐 row must not draw a reset button",
+            brightPixels(bmpStream, 890, 185, 960, 290, 110) == 0,
+        )
+        assertTrue(
+            "统计信息 row must not draw a reset button",
+            brightPixels(bmpStream, 890, 330, 960, 435, 110) == 0,
         )
 
         // 7. Session Strip states (good / degraded / hover disconnect)

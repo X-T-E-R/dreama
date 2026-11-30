@@ -323,7 +323,7 @@ data class PaletteStrings(
 
 /** Localized strings specific to Dreama Host streaming tabs (injected on [PaletteController.hostStrings]). */
 data class DreamaHostPaletteStrings(
-    val tabComfort: String = "舒适",
+    val tabPicture: String = "画面",
     val tabStream: String = "串流",
     val row3dConvergence: String = "会聚",
     val row3dDepthSource: String = "深度来源",
@@ -1815,18 +1815,14 @@ class PaletteController @JvmOverloads constructor(
                     3 -> environmentDisabledMessage == null && global.environment != PaletteEnvironment.THEATER
                     else -> false
                 }
-                XrShared.PALETTE_TAB_DANMAKU -> when (row) { // 舒适
+                XrShared.PALETTE_TAB_DANMAKU -> when (row) { // 画面
                     0 -> hostPictureBrightness != XrShared.PICTURE_BRIGHTNESS_DEFAULT
                     1 -> hostPictureContrast != XrShared.PICTURE_CONTRAST_DEFAULT
                     2 -> hostPictureGamma != XrShared.PICTURE_GAMMA_DEFAULT
                     3 -> hostPictureSaturation != XrShared.PICTURE_SATURATION_DEFAULT
                     else -> false
                 }
-                XrShared.PALETTE_TAB_SUBTITLE -> when (row) { // 串流
-                    0 -> hostDepthAlign != DreamaDepthAlign.EXACT
-                    1 -> hostStatsOverlay
-                    else -> false
-                }
+                XrShared.PALETTE_TAB_SUBTITLE -> false // 串流: no reset buttons on 深度对齐 / 统计信息 / 连接状态 / 断开连接
                 else -> false
             }
         }

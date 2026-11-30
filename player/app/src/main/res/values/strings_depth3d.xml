@@ -1480,7 +1480,7 @@
     <string name="vr_palette_hand_mode_model_off_hint">手柄模型已在显示面板关闭，点开或关恢复显示</string>
 
     <!-- Dreama Host VR palette & session strip -->
-    <string name="vr_palette_tab_comfort">舒适</string>
+    <string name="vr_palette_tab_picture">画面</string>
     <string name="vr_palette_tab_stream">串流</string>
     <string name="vr_palette_row_convergence">会聚</string>
     <string name="vr_palette_row_depth_source">深度来源</string>

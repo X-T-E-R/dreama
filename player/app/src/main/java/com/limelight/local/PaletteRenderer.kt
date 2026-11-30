@@ -127,7 +127,7 @@ class PaletteRenderer {
             arrayOf(
                 c.strings.tab3d,
                 c.strings.tabScreen,
-                hs.tabComfort,
+                hs.tabPicture,
                 hs.tabStream,
             )
         } else {
@@ -197,7 +197,7 @@ class PaletteRenderer {
             when (c.activeTab) {
                 XrShared.PALETTE_TAB_3D -> drawHostTab3d(c)
                 XrShared.PALETTE_TAB_SCREEN -> drawTabScreen(c)
-                XrShared.PALETTE_TAB_DANMAKU -> drawHostTabComfort(c)
+                XrShared.PALETTE_TAB_DANMAKU -> drawHostTabPicture(c)
                 XrShared.PALETTE_TAB_SUBTITLE -> drawHostTabStream(c)
             }
             return
@@ -248,7 +248,7 @@ class PaletteRenderer {
         drawStatusRow(3, hs.row3dDepthSource, c.formatHostDepthSourceLabel(), dotColor)
     }
 
-    private fun drawHostTabComfort(c: PaletteController) {
+    private fun drawHostTabPicture(c: PaletteController) {
         val hs = c.hostStrings
         val labels = arrayOf(hs.rowBrightness, hs.rowContrast, hs.rowGamma, hs.rowSaturation)
         val defaults = floatArrayOf(0.5f, 0.5f, 50f / 150f, 0.5f)

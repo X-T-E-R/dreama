@@ -276,7 +276,7 @@ class DreamaHostPaletteTest {
         val c = newHostController(align = DreamaDepthAlign.EXACT, statsOverlay = false)
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE) // Tab 3 = 串流 in Dreama Host
 
-        // Row 0: 深度对齐 -> 低延迟 (chip 1)
+        // Row 0: 深度对齐 -> 低延迟 (chip 1), and verify NO reset button is offered
         val alignLow = c.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
             hoverX = chipCenterX(2, 1), hoverY = rowCy(0), clickState = 1,
@@ -285,17 +285,18 @@ class DreamaHostPaletteTest {
         assertTrue(alignLow.depthAlignChanged)
         assertFalse(alignLow.subtitleTrackChanged)
         assertEquals(DreamaDepthAlign.LOW_LATENCY, c.hostDepthAlign)
+        assertFalse("深度对齐 must not show a reset button", c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
 
-        // Row 0 reset -> back to 逐帧 (EXACT)
+        // Row 0 reset must be a no-op since reset button is removed
         val alignReset = c.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
             hoverX = 500f, hoverY = rowCy(0), clickState = 0,
             rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
         )
-        assertTrue(alignReset.depthAlignChanged)
-        assertEquals(DreamaDepthAlign.EXACT, c.hostDepthAlign)
+        assertFalse(alignReset.depthAlignChanged)
+        assertEquals(DreamaDepthAlign.LOW_LATENCY, c.hostDepthAlign)
 
-        // Row 1: 统计信息 -> 开 (chip 0)
+        // Row 1: 统计信息 -> 开 (chip 0), and verify NO reset button is offered
         val statsOn = c.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
             hoverX = chipCenterX(2, 0), hoverY = rowCy(1), clickState = 1,
@@ -303,6 +304,17 @@ class DreamaHostPaletteTest {
         )
         assertTrue(statsOn.statsOverlayChanged)
         assertTrue(c.hostStatsOverlay)
+        assertFalse("统计信息 must not show a reset button", c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 1))
+        val statsReset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(1), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(statsReset.statsOverlayChanged)
+        assertTrue(c.hostStatsOverlay)
+
+        // Verify Dreama Host Tab 2 label is 「画面」 (while local playback keeps 舒适)
+        assertEquals("画面", c.hostStrings.tabPicture)
 
         // Row 2: 连接状态 is read-only
         assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
