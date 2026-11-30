@@ -481,6 +481,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrLocalBack(int action) { }
         default void onVrLocalToggleDanmaku() { }
         default void onVrLocalTogglePalette() { }
+        // A VR180/360 picture is round the viewer with nothing up over it, so the ray was not
+        // drawn, and a trigger or pinch asked for the controls instead of landing on the picture
+        default void onVrLocalSummonControls() { }
         default void onVrScreenAdjustChanged(boolean active) { }
         // Local-playback VR Quick Palette frame state & events (G2)
         default void onVrPaletteFrame(boolean open, boolean pinned, boolean handTrackingMode,
@@ -778,6 +781,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // switch that takes the host-only buttons off the bar
     private native void nativeUploadTransport(long ctx, ByteBuffer pixels);
     private native void nativeSetTransport(long ctx, boolean visible);
+    // Whether the bar is held up (an error card, a pause): round the viewer it
+    // then never gives way to the palette
+    private native void nativeSetTransportForced(long ctx, boolean forced);
     private native void nativeSetLocalMedia(long ctx, boolean on);
     // depth3d G2: VR Quick Palette & passthrough dimmer native controls
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
@@ -797,6 +803,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
     private native void nativeSetPictureHold(long ctx, boolean on);
     private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
+    private native void nativeSetImmersiveUiDist(long ctx, float distM);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature, float nominalW);
     private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
@@ -1428,8 +1435,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setTransportVisible(boolean visible) {
+        setTransportVisible(visible, false);
+    }
+
+    /**
+     * The bar's visibility, and whether it is held up whatever else is over the picture: an
+     * error, whose retry and back are drawn on the bar, or a pause. Round the viewer a held bar
+     * stays drawn and pointed at even with the ray on the palette; otherwise it gives way while
+     * the ray is on the palette or drags it.
+     */
+    public void setTransportVisible(boolean visible, boolean forced) {
         long c = nativeCtx;
         if (c != 0) {
+            nativeSetTransportForced(c, visible && forced);
             nativeSetTransport(c, visible);
         }
     }
@@ -1560,6 +1578,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
+                // A debug build's panel distance round the viewer, 0 for the default
+                nativeSetImmersiveUiDist(nativeCtx, ImmersiveUiDist.read());
                 synchronized (nativeLock) {
                     // A request made before the session was up
                     nativeSetImmersiveOwnPass(nativeCtx, immersiveOwnPass);
@@ -3386,6 +3406,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
+                }
+                if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
+                    inputListener.onVrLocalSummonControls();
                 }
                 if (adjustSavedThisFrame()) {
                     // Ahead of the palette input from the same frame: a palette press that

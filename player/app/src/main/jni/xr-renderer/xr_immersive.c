@@ -64,6 +64,16 @@ int immersiveActive(const XrCtx* ctx) {
     return ctx != NULL && ctx->imm.active && !ctx->imm.broken;
 }
 
+int immersiveTransportShown(const XrCtx* ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    if (!ctx->localMedia || !immersiveActive(ctx)) {
+        return ctx->transportVisible ? 1 : 0;
+    }
+    return immersiveBarShown(ctx->transportVisible, ctx->transportForced, &ctx->imm.ui);
+}
+
 int immersiveUsesFlatImage(const XrCtx* ctx) {
     return immersiveActive(ctx) && ctx->imm.path == IMMERSIVE_PATH_LAYER;
 }
@@ -222,20 +232,49 @@ static void switchPath(XrCtx* ctx, int path, const char* why) {
     ctx->warpRedraw = 1;
 }
 
+void immersiveSetUiDist(XrCtx* ctx, float distM) {
+    if (ctx == NULL) {
+        return;
+    }
+    // 0 for the default; anything else held within the range, in millimetres
+    int mm = 0;
+    if (isfinite(distM) && distM > 0.0f) {
+        mm = (int)lroundf(immersivePanelDistClamp(distM) * 1000.0f);
+    }
+    int was = atomic_exchange_explicit(&ctx->imm.uiDistMm, mm, memory_order_relaxed);
+    if (mm != was) {
+        LOGI("immersive: the panel and what hangs off the head at %.2f m (debug%s)",
+             immersiveUiDistM(ctx), mm == 0 ? ", the default" : "");
+    }
+}
+
+float immersiveUiDistM(const XrCtx* ctx) {
+    if (ctx == NULL) {
+        return IMMERSIVE_PANEL_DIST_M;
+    }
+    int mm = atomic_load_explicit(&ctx->imm.uiDistMm, memory_order_relaxed);
+    return immersivePanelDistClamp((float)mm / 1000.0f);
+}
+
+float immersiveUiPanelWidthM(const XrCtx* ctx) {
+    return immersivePanelWidthM(immersiveUiDistM(ctx));
+}
+
 XrPosef immersivePanelPose(const XrCtx* ctx, int headLocked) {
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
+    float dist = immersiveUiDistM(ctx);
     if (headLocked) {
-        pose.position.z = -IMMERSIVE_PANEL_DIST_M;
+        pose.position.z = -dist;
         return pose;
     }
     const XrImmersive* im = &ctx->imm;
     float origin[3] = { 0.0f, 0.0f, 0.0f };
     float pos[3];
     float q[4];
-    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, im->yawValid ? im->anchor : origin, pos,
-                        q);
+    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, dist, im->yawValid ? im->anchor : origin,
+                        pos, q);
     pose.position.x = pos[0];
     pose.position.y = pos[1];
     pose.position.z = pos[2];
@@ -601,7 +640,10 @@ static const char* const IMMERSIVE_VERTEX_SRC =
 // across the pixel's footprint stand in for them. The seam at the back of a
 // 360, where u wraps from 1 to 0, is kept out of the footprint by measuring u
 // both ways round and taking the smaller. Colour as the flat picture's: the
-// frame's own gamma encoded values, graded the same, written as they are.
+// frame's own gamma encoded values, graded the same, written as they are,
+// times the dim while something is up over the picture (u_dim, already
+// encoded by immersiveDimEncodedScale, so the light it leaves is the same as
+// the dim quad leaves over the compositor's sphere).
 static const char* const IMMERSIVE_FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
@@ -616,6 +658,9 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     "uniform vec2 u_eyeTexels;\n"
     "uniform float u_halfSpan;\n"
     "uniform float u_wrap;\n"
+    // The dim while something is up over the picture, on the encoded value
+    // (immersiveDimEncodedScale), 1 for none
+    "uniform float u_dim;\n"
     GRADE_GLSL
     "out vec4 fragColor;\n"
     "const float PI = 3.14159265358979;\n"
@@ -663,7 +708,7 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     "    if (u_wrap < 0.5) {\n"
     "        c *= clamp((u_halfSpan - abs(lon)) / max(lonW, 1e-6) + 0.5, 0.0, 1.0);\n"
     "    }\n"
-    "    fragColor = vec4(c, 1.0);\n"
+    "    fragColor = vec4(c * u_dim, 1.0);\n"
     "}\n";
 
 static GLuint linkImmersiveProgram(void) {
@@ -723,8 +768,10 @@ static int initMesh(XrCtx* ctx) {
         im->meshWrap = glGetUniformLocation(p, "u_wrap");
         im->meshGradeOn = glGetUniformLocation(p, "u_gradeOn");
         im->meshGrade = glGetUniformLocation(p, "u_grade");
+        im->meshDim = glGetUniformLocation(p, "u_dim");
         glUseProgram(p);
         glUniform1i(glGetUniformLocation(p, "u_texture"), 0);
+        glUniform1f(im->meshDim, 1.0f);
         glUseProgram(0);
     }
     if (im->fbo == 0) {
@@ -853,6 +900,10 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     glUniform1f(im->meshHalfSpan, immersiveHalfSpan(im->projection));
     glUniform1f(im->meshWrap, im->projection == IMMERSIVE_PROJ_360 ? 1.0f : 0.0f);
     setGradeUniforms(ctx, im->meshGradeOn, im->meshGrade, ctx->gradeOn);
+    // Dimmed here rather than by a quad over it: the same light as the quad
+    // gives the compositor's sphere, faded smoothly whatever the runtime
+    // offers, at no layer's cost
+    glUniform1f(im->meshDim, immersiveDimEncodedScale(im->dimLevel));
 
     // The decoded frame's own size, which the half texel hold and the
     // footprint are measured in
@@ -973,4 +1024,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveOwnPass(JNIEnv* en
     (void)env;
     (void)thiz;
     immersiveSetOwnPass((XrCtx*)(intptr_t)handle, on ? 1 : 0);
+}
+
+// A debug build's distance for the panel round the viewer, 0 for the default,
+// any thread
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveUiDist(JNIEnv* env, jobject thiz,
+                                                                      jlong handle,
+                                                                      jfloat distM) {
+    (void)env;
+    (void)thiz;
+    immersiveSetUiDist((XrCtx*)(intptr_t)handle, (float)distM);
 }

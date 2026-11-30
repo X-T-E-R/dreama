@@ -1199,6 +1199,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetTransport(JNIEnv* env, jobj
     }
 }
 
+// Whether Java holds the bar up (an error, a pause): round the viewer it then
+// stays drawn and pointed at even with the ray on the palette (immersiveBarShown)
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetTransportForced(JNIEnv* env, jobject thiz,
+                                                                     jlong handle,
+                                                                     jboolean forced) {
+    (void)env;
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx != NULL) {
+        ctx->transportForced = forced ? 1 : 0;
+    }
+}
+
 // A local file has no host to type to or play a pad on, so those two buttons
 // stay off the bar, which leaves room in the layer budget for the strip
 JNIEXPORT void JNICALL
