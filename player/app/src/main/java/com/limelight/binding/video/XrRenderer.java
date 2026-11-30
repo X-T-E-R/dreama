@@ -1020,10 +1020,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /** Any thread: hold frames for their own depth (true) or present them as they come (false, drains). */
     public void setDepthGating(boolean on) {
-        depthGatingOn = on;
         synchronized (nativeLock) {
+            boolean prev = depthGatingOn;
+            depthGatingOn = on;
             if (nativeCtx != 0 && liveDepthGate != null) {
-                nativeSetDepthGating(nativeCtx, on);
+                LiveGatedFramePath.onSetDepthGating(prev, on, new LiveGatedFramePath.ToggleOps() {
+                    @Override
+                    public void resetRing() {
+                        gatedPendingClear = true;
+                        nativeResetDepthAlignment(nativeCtx);
+                    }
+
+                    @Override
+                    public void setNativeDepthGating(boolean enable) {
+                        nativeSetDepthGating(nativeCtx, enable);
+                    }
+                });
             }
         }
     }
@@ -2705,11 +2717,92 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         boolean pointer = prefs.vrPointer;
         boolean gaze = prefs.vrGaze;
 
-        long ageFrames = 0, ageNs = 0, ageSamples = 0, worstAgeNs = 0;
-        // When the 3D last came back on. Until a map captured since then is
-        // up, the live one is from before it went off, and its age says how
-        // long the 3D was off rather than how far behind the depth is.
-        long stereoBackNs = 0;
+        final long[] ageStats = new long[5]; // [0]=ageFrames [1]=ageNs [2]=ageSamples [3]=worstAgeNs [4]=stereoBackNs
+        final LiveGatedFramePath.Ops framePathOps = new LiveGatedFramePath.Ops() {
+            @Override
+            public boolean isDepthAlignedActive() {
+                return nativeIsDepthAlignedActive(nativeCtx);
+            }
+
+            @Override
+            public boolean frameNeedsDepth(long ptsUs) {
+                LiveDepthGate g = liveDepthGate;
+                return g != null && g.frameNeedsDepth(ptsUs);
+            }
+
+            @Override
+            public long alignIngestGated(long ptsUs, boolean wantsDepth) {
+                return nativeAlignIngestGated(nativeCtx, texMatrix, ptsUs, wantsDepth);
+            }
+
+            @Override
+            public void queueGatedDepth(int slot, long seq, long ptsUs) {
+                XrRenderer.this.queueGatedDepth(slot, seq, ptsUs);
+            }
+
+            @Override
+            public boolean wantsDeviceDepth() {
+                LiveDepthGate g = liveDepthGate;
+                return g != null && g.wantsDeviceDepth();
+            }
+
+            @Override
+            public long alignIngestVod(long ptsUs, long releaseNs) {
+                return nativeAlignIngestFrame(nativeCtx, texMatrix, ptsUs, releaseNs);
+            }
+
+            @Override
+            public void startDepthCaptureForSlot(int slot, long seq) {
+                XrRenderer.this.startDepthCaptureForSlot(slot, seq);
+            }
+
+            @Override
+            public void markDepthSkipped(int slot, long seq) {
+                nativeAlignMarkDepthSkipped(nativeCtx, slot, seq);
+            }
+
+            @Override
+            public boolean isDepthDue(boolean forceCapture) {
+                return nativeDepthDue(nativeCtx, forceCapture);
+            }
+
+            @Override
+            public void startDepthCapture() {
+                XrRenderer.this.startDepthCapture();
+            }
+
+            @Override
+            public void onAlignedFrameHandled() {
+                firstDepthCapturePending = false;
+                lastDepthAgeMs = 0.0f;
+            }
+
+            @Override
+            public void onNonAlignedDepthTick() {
+                firstDepthCapturePending = false;
+                if (publishedFrameNs != 0 && publishedFrameNs >= ageStats[4]) {
+                    long age = System.nanoTime() - publishedFrameNs;
+                    // Smoothed for the overlay, the raw value swings a lot
+                    // between one inference landing and the next
+                    float ageMs = age / 1000000.0f;
+                    lastDepthAgeMs = lastDepthAgeMs == 0.0f ? ageMs
+                            : lastDepthAgeMs * 0.95f + ageMs * 0.05f;
+                    ageStats[0] += videoFrameIndex - publishedFrameIndex;
+                    ageStats[1] += age;
+                    ageStats[2]++;
+                    if (age > ageStats[3]) {
+                        ageStats[3] = age;
+                    }
+                    if (ageStats[2] == DEPTH_AGE_INTERVAL) {
+                        LimeLog.info("Depth age: " + String.format("%.1f", ageStats[0]
+                                / (double) ageStats[2]) + " video frames, "
+                                + msPer(ageStats[1], ageStats[2]) + " ms avg, "
+                                + msPer(ageStats[3], 1) + " ms worst");
+                        ageStats[0] = ageStats[1] = ageStats[2] = ageStats[3] = 0;
+                    }
+                }
+            }
+        };
 
         while (!stopping) {
             int r = nativeWaitBeginFrame(nativeCtx);
@@ -2803,7 +2896,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             boolean stereoBack = stereoOn && !stereoLive;
             stereoLive = stereoOn;
             if (stereoBack) {
-                stereoBackNs = System.nanoTime();
+                ageStats[4] = System.nanoTime();
             }
 
             boolean newFrame = pendingFrames.getAndSet(0) > 0;
@@ -2819,79 +2912,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 long frameReleaseNs = matchedFrameMeta[1];
                 latchedFramePtsUs = framePtsUs;
 
-                boolean handledAligned = false;
-                LiveDepthGate gate = liveDepthGate;
-                if (gate != null && nativeIsDepthAlignedActive(nativeCtx)) {
-                    boolean wants = depthReady && stereoOn && gate.frameNeedsDepth(framePtsUs);
-                    long ingest = nativeAlignIngestGated(nativeCtx, texMatrix, framePtsUs, wants);
-                    if (ingest >= 0L) {
-                        handledAligned = true;
-                        firstDepthCapturePending = false;
-                        lastDepthAgeMs = 0.0f;
-                        if ((ingest & 1L) != 0L) {
-                            queueGatedDepth((int)((ingest >>> 1) & 0x3FL), ingest >>> 8, framePtsUs);
-                        }
-                        // On-device depth while the frames' own depth is not coming
-                        // (the ring is draining, the frames show the newest map)
-                        if (depthReady && stereoOn && gate.wantsDeviceDepth()
-                                && nativeDepthDue(nativeCtx, stereoBack)) {
-                            startDepthCapture();
-                        }
-                    }
-                }
-                else if (depthAlignedEligible && nativeIsDepthAlignedActive(nativeCtx)) {
-                    long ingest = nativeAlignIngestFrame(
-                            nativeCtx, texMatrix, framePtsUs, frameReleaseNs);
-                    if (ingest >= 0L) {
-                        handledAligned = true;
-                        int alignSlot = (int)((ingest >>> 1) & 0x3FL);
-                        boolean needsDepth = (ingest & 1L) != 0L;
-                        boolean wantLegacyDepth = (ingest & 0x80L) != 0L;
-                        long frameSeq = ingest >>> 8;
-                        firstDepthCapturePending = false;
-                        lastDepthAgeMs = 0.0f;
-                        if (needsDepth && depthReady && stereoOn) {
-                            startDepthCaptureForSlot(alignSlot, frameSeq);
-                        } else if (needsDepth) {
-                            nativeAlignMarkDepthSkipped(nativeCtx, alignSlot, frameSeq);
-                        } else if (wantLegacyDepth && depthReady && stereoOn) {
-                            if (nativeDepthDue(nativeCtx, false)) {
-                                startDepthCapture();
-                            }
-                        }
-                    }
-                }
-
-                if (!handledAligned && depthReady && stereoOn) {
-                    boolean forceCapture = stereoBack || firstDepthCapturePending;
-                    firstDepthCapturePending = false;
-                    // By time since the last capture rather than by frame
-                    // count, so the model's rate does not follow the stream's
-                    if (nativeDepthDue(nativeCtx, forceCapture)) {
-                        startDepthCapture();
-                    }
-                    if (publishedFrameNs != 0 && publishedFrameNs >= stereoBackNs) {
-                        long age = System.nanoTime() - publishedFrameNs;
-                        // Smoothed for the overlay, the raw value swings a lot
-                        // between one inference landing and the next
-                        float ageMs = age / 1000000.0f;
-                        lastDepthAgeMs = lastDepthAgeMs == 0.0f ? ageMs
-                                : lastDepthAgeMs * 0.95f + ageMs * 0.05f;
-                        ageFrames += videoFrameIndex - publishedFrameIndex;
-                        ageNs += age;
-                        ageSamples++;
-                        if (age > worstAgeNs) {
-                            worstAgeNs = age;
-                        }
-                        if (ageSamples == DEPTH_AGE_INTERVAL) {
-                            LimeLog.info("Depth age: "+String.format("%.1f", ageFrames
-                                    / (double)ageSamples)+" video frames, "
-                                    +msPer(ageNs, ageSamples)+" ms avg, "
-                                    +msPer(worstAgeNs, 1)+" ms worst");
-                            ageFrames = ageNs = ageSamples = worstAgeNs = 0;
-                        }
-                    }
-                }
+                LiveGatedFramePath.dispatchNewFrame(
+                        liveDepthGate != null,
+                        depthGatingOn,
+                        depthAlignedEligible,
+                        depthReady,
+                        stereoOn,
+                        stereoBack,
+                        firstDepthCapturePending,
+                        framePtsUs,
+                        frameReleaseNs,
+                        framePathOps);
                 videoFrameIndex++;
             }
             else if ((stereoBack || firstDepthCapturePending) && depthReady && stereoOn
@@ -5135,7 +5166,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             return;
         }
         LiveDepthGate gate = liveDepthGate;
-        boolean usable = gate != null && depthReady && stereoOn && nativeIsDepthAlignedActive(nativeCtx);
+        boolean usable = LiveGatedFramePath.shouldDrainGated(
+                gate != null, depthGatingOn, depthReady, stereoOn,
+                nativeIsDepthAlignedActive(nativeCtx));
         long now = System.nanoTime();
         long giveUpNs = depthHoldBoundNs + GATED_LATE_GRACE_NS;
         int i = 0;

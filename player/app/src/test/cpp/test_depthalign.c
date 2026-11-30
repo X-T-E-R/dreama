@@ -1441,6 +1441,64 @@ static void testStartOrderLateSetterIsCaught(void) {
     CHECK(strcmp(depthAlignGatedStateName(DEPTH_ALIGN_GATED_STATE_ACTIVE), "active") == 0);
 }
 
+// B1: LOW_LATENCY starts with ring planned but gating off -> never ingests;
+// switching EXACT <-> LOW_LATENCY stops ingestion immediately on LOW_LATENCY,
+// drains buffered slots, resets to non-gated, and cleanly re-enters EXACT.
+static void testGatedLowLatencyDoesNotIngestAndSwitchesBothWays(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 40 * MS);
+    depthAlignSetGating(&r, 0);
+
+    // 1. Cold start in LOW_LATENCY: planned & eligible, but gating off -> zero ingest, zero ring use
+    CHECK(depthAlignCanIngestGated(&r) == 0);
+    CHECK(depthAlignWanted(&r) == 0);
+    CHECK(depthAlignUseRing(&r) == 0);
+
+    // 2. Switch LOW_LATENCY -> EXACT: reset ring, turn gating on -> ready to ingest from next frame
+    depthAlignReset(&r);
+    depthAlignSetGating(&r, 1);
+    CHECK(depthAlignCanIngestGated(&r) == 1);
+    CHECK(depthAlignUseRing(&r) == 1);
+    int64_t t = 2000 * MS;
+    uint64_t s0, s1, s2;
+    int a = gatedPush(&r, t, 1, &s0);
+    depthAlignMarkDepthReadyAt(&r, a, s0, 0, t + 5 * MS);
+    int b = gatedPush(&r, t + 16 * MS, 1, &s1);
+    int c = gatedPush(&r, t + 32 * MS, 1, &s2);
+    DepthAlignDecision d;
+    depthAlignSelectGated(&r, t + 18 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == a);
+    CHECK(depthAlignGatedNoteInUse(&r, depthAlignUseRing(&r)) == 0);
+
+    // 3. Switch EXACT -> LOW_LATENCY: ingestion stops IMMEDIATELY even while b, c are still draining
+    depthAlignSetGating(&r, 0);
+    CHECK(depthAlignCanIngestGated(&r) == 0);
+    CHECK(depthAlignUseRing(&r) == 1); // b and c still draining
+    depthAlignSelectGated(&r, t + 34 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == b);
+    CHECK(depthAlignCanIngestGated(&r) == 0);
+    CHECK(depthAlignUseRing(&r) == 1); // c still draining
+    depthAlignSelectGated(&r, t + 48 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == c);
+    // Drained completely: ring goes out of use and resets cleanly back to non-gated OES path
+    CHECK(depthAlignUseRing(&r) == 0);
+    CHECK(depthAlignGatedNoteInUse(&r, 0) == 1);
+    CHECK(r.presentedSlot == -1);
+    CHECK(depthAlignCanIngestGated(&r) == 0);
+
+    // 4. Switch LOW_LATENCY -> EXACT a second time: reset + gating on ingests fresh frames cleanly
+    depthAlignReset(&r);
+    depthAlignSetGating(&r, 1);
+    CHECK(depthAlignCanIngestGated(&r) == 1);
+    CHECK(depthAlignUseRing(&r) == 1);
+    uint64_t s3;
+    int e = gatedPush(&r, t + 100 * MS, 1, &s3);
+    CHECK(e >= 0 && s3 > s2);
+    depthAlignMarkDepthReadyAt(&r, e, s3, 0, t + 108 * MS);
+    depthAlignSelectGated(&r, t + 110 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == e && d.depthSlotA == e);
+}
+
 int main(void) {
     testPlanAndMemoryBudget();
     testSmoothLeadRamp();
@@ -1464,5 +1522,6 @@ int main(void) {
     testGatedIdleClearsOldPicture();
     testStartOrderGatedRingGetsItsMemory();
     testStartOrderLateSetterIsCaught();
+    testGatedLowLatencyDoesNotIngestAndSwitchesBothWays();
     return checksDone("xr_depthalign");
 }

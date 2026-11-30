@@ -641,13 +641,28 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     private fun gateStep(r: XrRenderer, est: HoldBoundEstimator) {
         val now = System.nanoTime()
-        val core = depthCore
         val exactRequested = settings.depthAlign == DreamaDepthAlign.EXACT
+        if (!exactRequested) {
+            // LOW_LATENCY uses main's non-gated capture/render path: drain any previously
+            // buffered frames, drop audio hold delay back to 0, and do not poll gated ring stats.
+            if (gatingOn) {
+                gatingOn = false
+                r.setDepthGating(false)
+                LimeLog.info("$TAG depth gating off (draining -> low-latency non-gated path)")
+                pushHostTelemetryToPalette()
+            }
+            audioDelay.update(0L, now)?.let { d ->
+                synchronized(lock) { audio }?.jitter?.setExtraDelayNs(d)
+                LimeLog.info("$TAG audio delayed ${d / 1_000_000} ms for the depth hold")
+            }
+            return
+        }
+        val core = depthCore
         val on = if (core != null) {
             val src = core.tickHealth(now)
             gatingWanted(settings.depthAlign, stream?.hasDepth == true, src, core.shown)
         } else {
-            exactRequested
+            true
         }
         if (on != gatingOn) {
             gatingOn = on
@@ -671,11 +686,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             lastGatedWindow = w
             LimeLog.info("$TAG ${w.logLine()}")
         }
-        // Only track the gated ring health when 逐帧 is actively requested
-        if (exactRequested) {
-            gatedRingCheck.step(if (r.getGatedRingStatus(gatedRingStatus)) gatedRingStatus else null)?.let {
-                if (it.error) LimeLog.severe("$TAG ${it.text}") else LimeLog.info("$TAG ${it.text}")
-            }
+        gatedRingCheck.step(if (r.getGatedRingStatus(gatedRingStatus)) gatedRingStatus else null)?.let {
+            if (it.error) LimeLog.severe("$TAG ${it.text}") else LimeLog.info("$TAG ${it.text}")
         }
     }
 
@@ -964,6 +976,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             settings = updated
             if (gatedMode) {
                 main.post {
+                    if (nextAlign == DreamaDepthAlign.EXACT) {
+                        lastGatedWindow = null
+                    }
                     val rr = renderer
                     val est = holdBound
                     if (!destroyed && rr != null && est != null) {
