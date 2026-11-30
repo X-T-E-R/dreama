@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.limelight.R
+import com.limelight.local.dreamahost.DreamaProtocol
 import com.limelight.local.dreamahost.app.DreamaHostDirectory
 import com.limelight.local.dreamahost.app.DreamaPairState
 import com.limelight.local.dreamahost.app.messageRes
@@ -242,7 +243,8 @@ private fun DreamaSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) 
 @Composable
 private fun PinKeypadSheet(state: DreamaPairState.NeedPin) {
     var digits by remember(state) { mutableStateOf("") }
-    val length = state.digits.coerceIn(4, 8)
+    // Always six digits (the session refuses any other PAIR_READY.digits), from the one shared constant.
+    val length = DreamaProtocol.PIN_DIGITS
     DreamaSheet(onDismiss = {}) {
         Text(stringResource(R.string.dreama_pin_title), style = WallType.Head)
         Text(stringResource(R.string.dreama_pin_sub, state.name), style = WallType.Body, color = Wall.Text2)

@@ -322,6 +322,45 @@ class DreamaWireRobustnessTest {
         assertTrue(flat.hi > flat.lo)
     }
 
+    @Test
+    fun depthMustHaveTheNegotiatedSize() {
+        val q = ByteArray(64 * 36) { (it % 251).toByte() }
+        val good = DreamaTestSupport.encodeDepth(64, 36, q, 0f, 1f)
+        val raw = DreamaTestSupport.encodeDepth(64, 36, q, 0f, 1f, codec = 0)
+        assertArrayEquals(q, DepthCodec.decode(1, good, expectedWidth = 64, expectedHeight = 36).q)
+        assertArrayEquals(q, DepthCodec.decode(1, raw, expectedWidth = 64, expectedHeight = 36).q)
+        // A self-consistent frame of another size (here 36 x 64) is still not what STREAM_STARTED promised.
+        val transposed = DreamaTestSupport.encodeDepth(36, 64, q, 0f, 1f)
+        assertArrayEquals(q, DepthCodec.decode(1, transposed).q)
+        expectProtocolError { DepthCodec.decode(1, transposed, expectedWidth = 64, expectedHeight = 36) }
+        expectProtocolError { DepthCodec.decode(1, good, expectedWidth = 512, expectedHeight = 288) }
+        expectProtocolError { DepthCodec.decode(1, raw, expectedWidth = 64, expectedHeight = 35) }
+    }
+
+    @Test
+    fun streamStartedSizesAreChecked() {
+        assertNull(StreamStartedCheck.problem(50_000, 512, 288))
+        assertNull(StreamStartedCheck.problem(1, 0, 0)) // no depth
+        assertNull(StreamStartedCheck.problem(65535, 4096, 4096))
+        assertNotNull(StreamStartedCheck.problem(0, 512, 288))
+        assertNotNull(StreamStartedCheck.problem(65536, 512, 288))
+        assertNotNull(StreamStartedCheck.problem(-1, 512, 288))
+        assertNotNull(StreamStartedCheck.problem(50_000, 0xFFFF, 0xFFFF)) // ~4.3 G samples
+        assertNotNull(StreamStartedCheck.problem(50_000, 4097, 4096))
+        assertNotNull(StreamStartedCheck.problem(50_000, 512, 0))
+        assertNotNull(StreamStartedCheck.problem(50_000, 0, 288))
+        assertNotNull(StreamStartedCheck.problem(50_000, -512, -288))
+        // The receiver refuses the same sizes, and bounds its depth reassembly by the cap.
+        val key = ByteArray(32)
+        try {
+            MediaReceiverConfig(1, key, 0xFFFF, 0xFFFF)
+            fail("expected IllegalArgumentException")
+        } catch (_: IllegalArgumentException) {
+        }
+        assertTrue(MediaReceiver.maxDepthBytes(MediaReceiverConfig(1, key, 4096, 4096)) < 17 * 1024 * 1024)
+        assertFalse(MediaReceiverConfig(1, key, 0, 0).hasDepth)
+    }
+
     private fun expectProtocolError(block: () -> Unit) {
         try {
             block()

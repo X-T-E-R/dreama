@@ -499,6 +499,24 @@ class MediaReceiverTest {
     }
 
     @Test
+    fun depthOfAnotherSizeThanNegotiatedIsDropped() {
+        val h = Harness(depthW = 64, depthH = 36)
+        // Well-formed and self-consistent, but 32 x 18 where STREAM_STARTED said 64 x 36.
+        val small = DreamaTestSupport.encodeDepth(32, 18, DreamaTestSupport.depthSamples(1, 32, 18), 0f, 1f)
+        for (f in fragment(h.depthSeq, 1, small, 0, 0)) h.send(f, MediaType.DEPTH)
+        assertTrue(h.depth.isEmpty())
+        val right = DreamaTestSupport.encodeDepth(64, 36, DreamaTestSupport.depthSamples(2, 64, 36), 0f, 1f)
+        for (f in fragment(h.depthSeq, 2, right, 0, 0, maxChunk = 400)) h.send(f, MediaType.DEPTH)
+        assertEquals(listOf(2L), h.depth.map { it.frameId })
+
+        // No depth negotiated (0 x 0): any DEPTH frame is discarded.
+        val none = Harness(depthW = 0, depthH = 0)
+        val tiny = DreamaTestSupport.encodeDepth(8, 4, DreamaTestSupport.depthSamples(3, 8, 4), 0f, 1f)
+        for (f in fragment(none.depthSeq, 3, tiny, 0, 0)) none.send(f, MediaType.DEPTH)
+        assertTrue(none.depth.isEmpty())
+    }
+
+    @Test
     fun audioPacketsAreForwardedWithLocalTime() {
         val h = Harness()
         val id = h.clock.newPing(h.now)

@@ -130,6 +130,7 @@
     <string name="dreama_end_host_exiting">Mac 上的 Dreama Host 串流预览版已退出</string>
     <string name="dreama_end_too_many">连接这台 Mac 的设备太多了，请稍后再试</string>
     <string name="dreama_end_pin_wrong">PIN 不对或连接不安全</string>
+    <string name="dreama_end_pair_unverified">PIN 不对或连接不安全。请在 Mac 上取消这次配对，再从头显重新配对，Mac 会显示新的 PIN</string>
     <string name="dreama_end_pair_timeout">配对超时，请重试</string>
     <string name="dreama_end_pair_busy">Mac 正在和别的设备配对，请稍后再试</string>
     <string name="dreama_end_pair_rejected">配对在 Mac 上被拒绝了</string>

@@ -10,12 +10,12 @@ import android.os.HandlerThread
 import android.view.Surface
 import com.limelight.LimeLog
 import com.limelight.local.dreamahost.AnnexB
+import com.limelight.local.dreamahost.CodecInputSlots
 import com.limelight.local.dreamahost.FramePtsMap
 import com.limelight.local.dreamahost.VideoAccessUnit
 import com.limelight.local.dreamahost.VideoFrameLog
 import java.nio.ByteBuffer
 import java.util.Locale
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -53,7 +53,8 @@ class HostVideoDecoder(
     private var restarts = 0
     @Volatile private var closed = false
 
-    private val freeInputs = ConcurrentLinkedQueue<Int>()
+    // Input buffer indices of the current codec only; an index never carries over to a restarted codec.
+    private val freeInputs = CodecInputSlots()
     // Under lock: units held while a just-started codec has no input buffer yet
     private val starting = ArrayDeque<VideoAccessUnit>()
     private var startedAtFrames = -1L
@@ -186,18 +187,20 @@ class HostVideoDecoder(
         f.setInteger(MediaFormat.KEY_PRIORITY, 0)
         var mc: MediaCodec? = null
         val gen = ++generation
+        freeInputs.restart(gen)
         try {
             mc = MediaCodec.createDecoderByType(mime)
             if (Build.VERSION.SDK_INT >= 30 && lowLatency(mc)) {
                 f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            freeInputs.clear()
             mc.setCallback(Callback(gen), handler)
             mc.configure(f, surface, null, 0)
             mc.start()
         } catch (e: Exception) {
             LimeLog.severe("depth3d: dreama-host: decoder $mime ${width}x$height did not start: $e")
             mc?.release()
+            // Anything the released codec offered before it failed is not ours to use.
+            freeInputs.restart(++generation)
             return
         }
         codecName = mc.name
@@ -217,10 +220,9 @@ class HostVideoDecoder(
 
     private fun stopLocked() {
         val mc = codec ?: return
-        generation++
+        freeInputs.restart(++generation)
         codec = null
         config = null
-        freeInputs.clear()
         starting.clear()
         try {
             mc.stop()
@@ -243,8 +245,9 @@ class HostVideoDecoder(
         private fun current() = generation == gen && !closed
 
         override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
-            if (!current()) return
-            freeInputs.add(index)
+            // offer() re-checks the generation under the slots' lock: a stop/start that ran since current()
+            // (on the media thread) makes it refuse the old codec's index.
+            if (!current() || !freeInputs.offer(gen, index)) return
             // Units held at start go in as soon as buffers appear (the screen may be still, so no next feed
             // may come for a while). Only tryLock: stop() runs under the lock and must not wait for us.
             if (starting.isNotEmpty() && lock.tryLock()) {

@@ -3,6 +3,42 @@ package com.limelight.local.dreamahost
 import java.util.TreeMap
 
 /**
+ * Free MediaCodec input buffer indices, tagged with the codec generation that offered them. [restart] starts a
+ * new generation and forgets every index; [offer] from an older generation (a callback of a codec that was
+ * stopped meanwhile) is refused, so an index never reaches a codec that did not hand it out. Thread-safe:
+ * the codec's callback thread offers, the media thread restarts and polls.
+ */
+class CodecInputSlots {
+    private var generation = Int.MIN_VALUE
+    private val free = ArrayDeque<Int>()
+
+    @Synchronized
+    fun restart(generation: Int) {
+        this.generation = generation
+        free.clear()
+    }
+
+    /** False when [generation] is not the current one; the index is then dropped. */
+    @Synchronized
+    fun offer(generation: Int, index: Int): Boolean {
+        if (generation != this.generation) return false
+        free.addLast(index)
+        return true
+    }
+
+    @Synchronized
+    fun poll(): Int? = free.removeFirstOrNull()
+
+    @Synchronized
+    fun isEmpty(): Boolean = free.isEmpty()
+
+    fun isNotEmpty(): Boolean = !isEmpty()
+
+    @get:Synchronized
+    val size: Int get() = free.size
+}
+
+/**
  * frameId ↔ MediaCodec presentationTimeUs, so the render thread can tell which Mac frame is on screen.
  *
  * The decoder stamps each output buffer released with `releaseOutputBuffer(index, true)` with

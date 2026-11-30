@@ -112,7 +112,8 @@ class PairingClientTest {
                 } else replies
             } else mac.on(m)
         }
-        assertEquals(PairingClient.Outcome.Failed(PairingOutcome.WrongPinOrInsecure, sendBye = true), outcome)
+        // The headset caught it itself: the Mac may still wait on this round, so the user is told to cancel it there.
+        assertEquals(PairingClient.Outcome.Failed(PairingOutcome.HostVerificationFailed, sendBye = true), outcome)
         assertEquals("stopped in round 5", 12, sent.size)
     }
 
@@ -189,6 +190,9 @@ class PairingClientTest {
 
     @Test
     fun pinParsing() {
+        // One constant for the session, the keypad and the parser; six digits fit the 20 pairing rounds.
+        assertEquals(6, DreamaProtocol.PIN_DIGITS)
+        assertTrue(999_999 < (1 shl DreamaProtocol.PAIR_ROUNDS))
         assertEquals(123456, PairingCommitments.parsePin("123456"))
         assertEquals(123456, PairingCommitments.parsePin("123 456"))
         assertEquals(7, PairingCommitments.parsePin("000007"))

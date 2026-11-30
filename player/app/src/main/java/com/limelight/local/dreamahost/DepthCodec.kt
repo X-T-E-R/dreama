@@ -53,13 +53,33 @@ class DepthDataHeader(
     }
 }
 
+/** Sanity checks on STREAM_STARTED before the headset sizes buffers and sockets from it. */
+object StreamStartedCheck {
+    /** Null when [m] is usable, otherwise what is wrong with it (a protocol error). */
+    fun problem(m: ControlMessage.StreamStarted): String? = problem(m.udpPort, m.depthWidth, m.depthHeight)
+
+    fun problem(udpPort: Int, depthWidth: Int, depthHeight: Int): String? {
+        if (udpPort !in 1..65535) return "udpPort $udpPort"
+        return depthProblem(depthWidth, depthHeight)
+    }
+
+    /** 0 × 0 means no depth; otherwise both sides must be set and the map no larger than [DepthCodec.MAX_SAMPLES]. */
+    fun depthProblem(depthWidth: Int, depthHeight: Int): String? {
+        if (depthWidth !in 0..0xFFFF || depthHeight !in 0..0xFFFF) return "depth size ${depthWidth}x$depthHeight"
+        if ((depthWidth == 0) != (depthHeight == 0)) return "depth size ${depthWidth}x$depthHeight"
+        if (depthWidth.toLong() * depthHeight > DepthCodec.MAX_SAMPLES) return "depth size ${depthWidth}x$depthHeight"
+        return null
+    }
+}
+
 object DepthCodec {
     /** Upper bound on decoded samples (4096 × 4096) so a hostile header cannot exhaust memory. */
     const val MAX_SAMPLES = 4096 * 4096
 
     /**
      * Decodes a reassembled DEPTH frame. Throws [ProtocolException] for unknown kind/format/codec,
-     * a zero or oversized geometry, or any size mismatch (the spec requires discarding such frames).
+     * a zero or oversized geometry, a geometry other than the negotiated [expectedWidth] × [expectedHeight]
+     * (STREAM_STARTED; 0 × 0 skips that check), or any size mismatch (the spec requires discarding such frames).
      */
     fun decode(
         frameId: Long,
@@ -68,6 +88,8 @@ object DepthCodec {
         hostDelayUs: Long = 0,
         receivedAtNs: Long = 0,
         inflater: Inflater? = null,
+        expectedWidth: Int = 0,
+        expectedHeight: Int = 0,
     ): DepthFrame {
         val r = ByteReader(data)
         val h = DepthDataHeader.decode(r)
@@ -75,6 +97,9 @@ object DepthCodec {
         if (h.format != DepthDataHeader.FORMAT_U8_LINEAR) throw ProtocolException("depth format ${h.format}")
         val samples = h.width.toLong() * h.height
         if (samples <= 0 || samples > MAX_SAMPLES) throw ProtocolException("depth size ${h.width}x${h.height}")
+        if ((expectedWidth != 0 || expectedHeight != 0) && (h.width != expectedWidth || h.height != expectedHeight)) {
+            throw ProtocolException("depth size ${h.width}x${h.height}, negotiated ${expectedWidth}x$expectedHeight")
+        }
         val n = samples.toInt()
         val q = when (h.codec) {
             DepthDataHeader.CODEC_NONE -> {

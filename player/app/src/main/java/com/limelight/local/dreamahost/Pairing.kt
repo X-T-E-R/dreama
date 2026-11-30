@@ -51,7 +51,7 @@ object PairingCommitments {
      * Parses a PIN typed by the user: exactly [digits] ASCII digits (spaces ignored), value < 2^20.
      * Returns null when it is not a valid PIN.
      */
-    fun parsePin(text: String, digits: Int = 6): Int? {
+    fun parsePin(text: String, digits: Int = DreamaProtocol.PIN_DIGITS): Int? {
         val clean = text.filter { it != ' ' }
         if (clean.length != digits || clean.any { it !in '0'..'9' }) return null
         val v = clean.toIntOrNull() ?: return null
@@ -62,8 +62,13 @@ object PairingCommitments {
 /** Typed results of a pairing attempt. */
 sealed class PairingOutcome {
     data class Success(val record: TrustRecord) : PairingOutcome()
-    /** PAIR_RESULT(1), or the Mac's reveal did not match: 「PIN 不对或连接不安全」. */
+    /** PAIR_RESULT(1): the Mac found the PIN wrong (「PIN 不对或连接不安全」). */
     object WrongPinOrInsecure : PairingOutcome()
+    /**
+     * The headset's own check of the Mac's reveal failed (wrong PIN or a man in the middle). The Mac may still
+     * be waiting on this round, so the user cancels it there and starts again from the headset for a new PIN.
+     */
+    object HostVerificationFailed : PairingOutcome()
     object TimedOut : PairingOutcome()
     data class Busy(val retryAfterSec: Int) : PairingOutcome()
     object RejectedOnHost : PairingOutcome()
@@ -151,7 +156,7 @@ class PairingClient(
                 val expected = PairingCommitments.host(msg.nonce, fpC, fpH, round, PairingCommitments.bit(pin, round))
                 if (!MessageDigest.isEqual(expected, cb)) {
                     phase = Phase.DONE
-                    return Step.Finished(Outcome.Failed(PairingOutcome.WrongPinOrInsecure, sendBye = true))
+                    return Step.Finished(Outcome.Failed(PairingOutcome.HostVerificationFailed, sendBye = true))
                 }
                 round++
                 if (round < DreamaProtocol.PAIR_ROUNDS) {

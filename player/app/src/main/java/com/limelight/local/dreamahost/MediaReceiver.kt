@@ -91,7 +91,14 @@ class MediaReceiverConfig(
     /** Media silence after which keyframe requests also go over the control channel. */
     val controlFallbackAfterNs: Long = 250 * NS_PER_MS,
     val statsIntervalNs: Long = NS_PER_S,
-)
+) {
+    init {
+        StreamStartedCheck.depthProblem(depthWidth, depthHeight)?.let { throw IllegalArgumentException(it) }
+    }
+
+    /** STREAM_STARTED said 0 × 0: the Mac sends no depth, so any DEPTH frame is discarded. */
+    val hasDepth: Boolean get() = depthWidth > 0 && depthHeight > 0
+}
 
 /**
  * The headset side of the media channel (spec "媒体通道" .. "心跳、超时与结束"): decrypts, reassembles,
@@ -192,7 +199,9 @@ class MediaReceiver(
         if (config.depthWidth == 0 || config.depthHeight == 0) return
         val done = depth.onFragment(f, nowNs) ?: return
         val frame = try {
-            DepthCodec.decode(done.frameId, done.data, done.captureTimeNs, done.hostDelayUs, nowNs, inflater)
+            if (!config.hasDepth) throw ProtocolException("no depth was negotiated")
+            DepthCodec.decode(done.frameId, done.data, done.captureTimeNs, done.hostDelayUs, nowNs, inflater,
+                config.depthWidth, config.depthHeight)
         } catch (e: ProtocolException) {
             depthDecodeFailures++
             log.warn("depth frame ${done.frameId} discarded: ${e.message}")
@@ -337,7 +346,8 @@ class MediaReceiver(
         inflater.end()
     }
 
-    private companion object {
+    internal companion object {
+        /** Bounded because [MediaReceiverConfig] admits at most [DepthCodec.MAX_SAMPLES] samples (about 17 MB). */
         fun maxDepthBytes(c: MediaReceiverConfig): Int {
             val samples = c.depthWidth.toLong() * c.depthHeight
             // Header + raw samples + DEFLATE's worst-case stored-block overhead.

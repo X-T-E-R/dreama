@@ -2,6 +2,9 @@ package com.limelight.local.dreamahost
 
 import com.limelight.local.dreamahost.DreamaTestSupport.TestIdentity
 import com.limelight.local.dreamahost.DreamaTestSupport.frameBytes
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -19,11 +22,16 @@ import java.net.InetAddress
 import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
+import kotlin.coroutines.CoroutineContext
 
 /** DreamaHostSession against [FakeDreamaHost] over real TLS and UDP on loopback. */
 class DreamaHostEndToEndTest {
@@ -350,6 +358,190 @@ class DreamaHostEndToEndTest {
             runBlocking { session(InMemoryTrustStore(), Recorder()).connect(DreamaHostEndpoint("127.0.0.1", port)) { null } }
         }
         assertTrue(e.reason is EndReason.ConnectionFailed)
+    }
+
+    @Test
+    fun startStreamAfterTheSessionEndedReportsThatEnd() {
+        val h = host(lossRate = 0.0)
+        val trust = InMemoryTrustStore()
+        // The Mac says BYE between connect() and startStream().
+        val s1 = session(trust, Recorder())
+        runBlocking { s1.connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        h.byeFromHost(ByeReason.HOST_EXITING)
+        waitFor("ended") { s1.state.value is SessionState.Ended }
+        val e1 = expectFailure { runBlocking { s1.startStream(StartStreamRequest()) } }
+        assertEquals(EndReason.HostBye(ByeReason.HOST_EXITING, "host exiting"), e1.reason)
+
+        // The connection drops without a word.
+        val s2 = session(trust, Recorder())
+        runBlocking { s2.connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), pinFor(h)) }
+        h.dropConnections()
+        waitFor("ended") { s2.state.value is SessionState.Ended }
+        val e2 = expectFailure { runBlocking { s2.startStream(StartStreamRequest()) } }
+        assertTrue(e2.reason.toString(), e2.reason is EndReason.ConnectionLost)
+
+        // stop() by the app in that window.
+        val s3 = session(trust, Recorder())
+        runBlocking { s3.connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), pinFor(h)) }
+        s3.stop()
+        assertEquals(EndReason.Local, expectFailure { runBlocking { s3.startStream(StartStreamRequest()) } }.reason)
+    }
+
+    @Test
+    fun cancelledConnectClosesTheSocketItOpened() {
+        val h = host(lossRate = 0.0)
+        val caller = AtomicReference<Job?>(null)
+        // Cancels the connecting coroutine as soon as the TLS connect is handed to "IO"; the connect itself
+        // still completes, as it would when the user leaves mid-handshake.
+        val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                caller.get()?.cancel()
+                Thread(block, "test-io").apply { isDaemon = true }.start()
+            }
+        }
+        val s = DreamaHostSession(headsetIdentity, InMemoryTrustStore(), "PICO 4", 0x07, Recorder(),
+            ioDispatcher = io).also { sessions.add(it) }
+        runBlocking {
+            val job = launch { s.connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+            caller.set(job)
+            job.join()
+            assertTrue(job.isCancelled)
+        }
+        assertEquals(EndReason.Local, endReason(s))
+        waitFor("the TLS handshake") { h.clientFingerprints.isNotEmpty() }
+        waitFor("the host to see the socket closed") { h.openConnections() == 0 }
+    }
+
+    private class ListenerBug : Error("listener bug")
+
+    @Test
+    fun aThrowingListenerEndsTheSessionNotTheProcess() {
+        val h = host(lossRate = 0.0)
+        val trust = InMemoryTrustStore()
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.add(e) }
+        try {
+            for (error in listOf<Throwable>(ListenerBug(), OutOfMemoryError("test"))) {
+                val s = session(trust, object : DreamaHostListener {
+                    override fun onVideoFrame(unit: VideoAccessUnit) = throw error
+                })
+                runBlocking {
+                    s.connect(DreamaHostEndpoint("127.0.0.1", h.port, trust.get(h.hostId)?.hostId), pinFor(h))
+                    s.startStream(StartStreamRequest(wantDepth = false))
+                }
+                waitFor("ended") { s.state.value is SessionState.Ended }
+                val reason = endReason(s)
+                assertTrue(reason.toString(), reason is EndReason.ConnectionLost)
+                val expected = if (error is VirtualMachineError) "fatal VM error" else "ListenerBug"
+                assertTrue(reason.toString(), (reason as EndReason.ConnectionLost).detail.contains(expected))
+            }
+            Thread.sleep(100)
+            assertTrue("nothing escaped the media thread: $uncaught", uncaught.isEmpty())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
+    @Test
+    fun outOfRangeStreamStartedIsAProtocolError() {
+        val h = host(lossRate = 0.0)
+        val trust = InMemoryTrustStore()
+        // (udpPort is a u16 on the wire, so only 0 is out of range here; StreamStartedCheck covers the rest.)
+        val broken = listOf<(FakeDreamaHost) -> Unit>(
+            { it.udpPortOverride = 0 },
+            { it.depthSizeOverride = 0xFFFF to 0xFFFF },
+            { it.depthSizeOverride = 64 to 0 },
+        )
+        for (breakIt in broken) {
+            h.udpPortOverride = null
+            h.depthSizeOverride = null
+            breakIt(h)
+            val byes = h.received.count { it is ControlMessage.Bye }
+            val s = session(trust, Recorder())
+            runBlocking { s.connect(DreamaHostEndpoint("127.0.0.1", h.port, trust.get(h.hostId)?.hostId), pinFor(h)) }
+            val e = expectFailure { runBlocking { s.startStream(StartStreamRequest(depthWidth = 64, depthHeight = 36)) } }
+            assertTrue(e.reason.toString(), e.reason is EndReason.ProtocolError)
+            waitFor("BYE(PROTOCOL_ERROR)") {
+                h.received.filterIsInstance<ControlMessage.Bye>().drop(byes).any { it.reason == ByeReason.PROTOCOL_ERROR }
+            }
+        }
+    }
+
+    @Test
+    fun pairReadyWithOtherThanSixDigitsIsAProtocolError() {
+        val h = host()
+        h.pairDigits = 4
+        val trust = InMemoryTrustStore()
+        val asked = CopyOnWriteArrayList<PinRequest>()
+        val e = expectFailure {
+            runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port)) { asked.add(it); "1234" } }
+        }
+        assertTrue(e.reason.toString(), e.reason is EndReason.ProtocolError)
+        assertTrue("no PIN asked for", asked.isEmpty())
+        waitFor("BYE(PROTOCOL_ERROR)") {
+            h.received.any { it is ControlMessage.Bye && it.reason == ByeReason.PROTOCOL_ERROR }
+        }
+        assertTrue(trust.all().isEmpty())
+    }
+
+    @Test
+    fun stateCellEndedIsFinalAndNotifiedLast() {
+        repeat(200) {
+            val ending = AtomicBoolean(false)
+            val seen = CopyOnWriteArrayList<SessionState>()
+            val cell = SessionStateCell({ ending.get() }) { seen.add(it) }
+            val info = HostInfo("id", "Mac", "1", 0L, ByteArray(32), pairedNow = false)
+            val stream = StreamInfo.of(ControlMessage.StreamStarted(1, 1, ByteArray(32), 1, 1, 1920, 1080, 60, 1,
+                1, 1, 48_000, 2, 480, 0, 0, 0, 0, 0, ByteArray(0)))
+            val start = CountDownLatch(1)
+            val writers = List(3) { n ->
+                Thread {
+                    start.await()
+                    repeat(200) { i ->
+                        cell.set(if ((i + n) % 2 == 0) SessionState.Streaming(info, stream)
+                        else SessionState.Reconnecting(info, stream))
+                    }
+                }.apply { start() }
+            }
+            val ender = Thread {
+                start.await()
+                Thread.yield()
+                // As end() does: mark the session ended first, then publish Ended.
+                ending.set(true)
+                cell.set(SessionState.Ended(EndReason.Local))
+            }.apply { start() }
+            start.countDown()
+            (writers + ender).forEach { it.join() }
+            assertTrue(cell.value is SessionState.Ended)
+            assertTrue(seen.last() is SessionState.Ended)
+            assertEquals(1, seen.count { it is SessionState.Ended })
+            assertFalse(cell.set(SessionState.Ended(EndReason.MediaTimeout)))
+        }
+    }
+
+    @Test
+    fun stateCellReadyToStartingHappensOnce() {
+        repeat(200) {
+            val cell = SessionStateCell({ false }) {}
+            cell.set(SessionState.Ready(HostInfo("id", "Mac", "1", 0L, ByteArray(32), pairedNow = false)))
+            val wins = AtomicInteger()
+            val start = CountDownLatch(1)
+            List(4) {
+                Thread {
+                    start.await()
+                    if (cell.set(SessionState.Starting) { it is SessionState.Ready }) wins.incrementAndGet()
+                }.apply { start() }
+            }.also { start.countDown() }.forEach { it.join() }
+            assertEquals(1, wins.get())
+            assertEquals(SessionState.Starting, cell.value)
+        }
+        // A refused transition leaves the state alone and notifies nobody.
+        val seen = ArrayList<SessionState>()
+        val cell = SessionStateCell({ true }) { seen.add(it) }
+        assertFalse(cell.set(SessionState.Connecting))
+        assertEquals(SessionState.Idle, cell.value)
+        assertTrue(seen.isEmpty())
     }
 
     private fun expectFailure(block: () -> Unit): DreamaHostException {

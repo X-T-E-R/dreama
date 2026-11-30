@@ -20,6 +20,7 @@ fun DreamaEndKind.messageRes(): Int = when (this) {
     DreamaEndKind.HOST_EXITING -> R.string.dreama_end_host_exiting
     DreamaEndKind.TOO_MANY -> R.string.dreama_end_too_many
     DreamaEndKind.PIN_WRONG -> R.string.dreama_end_pin_wrong
+    DreamaEndKind.PAIR_UNVERIFIED -> R.string.dreama_end_pair_unverified
     DreamaEndKind.PAIR_TIMED_OUT -> R.string.dreama_end_pair_timeout
     DreamaEndKind.PAIR_BUSY -> R.string.dreama_end_pair_busy
     DreamaEndKind.PAIR_REJECTED -> R.string.dreama_end_pair_rejected

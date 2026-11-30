@@ -3,7 +3,10 @@ package com.limelight.local.dreamahost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -197,6 +200,31 @@ interface DreamaHostListener {
 }
 
 /**
+ * The session state, written atomically with the check that the session has not ended: once [isEnding]
+ * is true only [SessionState.Ended] may land, and nothing lands after it. [onChange] runs under the same
+ * lock, so listeners see the states in the order they were set; it must not block.
+ */
+internal class SessionStateCell(
+    private val isEnding: () -> Boolean,
+    private val onChange: (SessionState) -> Unit,
+) {
+    private val lock = Any()
+    private val flow = MutableStateFlow<SessionState>(SessionState.Idle)
+    val state: StateFlow<SessionState> = flow.asStateFlow()
+    val value: SessionState get() = flow.value
+
+    /** Sets [s] if the current state passes [allowed]; false when it was refused. */
+    fun set(s: SessionState, allowed: (SessionState) -> Boolean = { true }): Boolean = synchronized(lock) {
+        val current = flow.value
+        if (current is SessionState.Ended) return false
+        if (s !is SessionState.Ended && (isEnding() || !allowed(current))) return false
+        flow.value = s
+        onChange(s)
+        true
+    }
+}
+
+/**
  * One connection to a Dreama Host: connect → HELLO → (pair if needed) → startStream → media.
  * The control channel uses its own reader/writer threads and the media channel one thread; the suspend
  * functions only wait on replies. All teardown paths converge on [SessionState.Ended].
@@ -214,8 +242,9 @@ class DreamaHostSession(
     private val wallClockMs: () -> Long = System::currentTimeMillis,
     private val replyTimeoutMs: Long = 10_000,
 ) {
-    private val _state = MutableStateFlow<SessionState>(SessionState.Idle)
-    val state: StateFlow<SessionState> = _state.asStateFlow()
+    private val ended = AtomicReference<EndReason?>(null)
+    private val stateCell = SessionStateCell({ ended.get() != null }) { listener.onStateChanged(it) }
+    val state: StateFlow<SessionState> = stateCell.state
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
     private val _status = MutableStateFlow<ControlMessage.Status?>(null)
@@ -225,18 +254,13 @@ class DreamaHostSession(
 
     private val replies = Channel<ControlMessage>(capacity = 32)
     @Volatile private var awaitingReplies = false
-    private val ended = AtomicReference<EndReason?>(null)
     private val started = AtomicBoolean(false)
     @Volatile private var control: ControlConnection? = null
     @Volatile private var media: MediaThread? = null
     @Volatile private var host: HostInfo? = null
     @Volatile private var stream: StreamInfo? = null
 
-    private fun setState(s: SessionState) {
-        if (ended.get() != null && s !is SessionState.Ended) return
-        _state.value = s
-        listener.onStateChanged(s)
-    }
+    private fun setState(s: SessionState): Boolean = stateCell.set(s)
 
     /** Connects, authenticates and pairs if needed. Throws [DreamaHostException] on failure. */
     suspend fun connect(endpoint: DreamaHostEndpoint, pinProvider: PinProvider): HostInfo {
@@ -248,7 +272,7 @@ class DreamaHostSession(
         setState(SessionState.Connecting)
         val pinnedRecord = endpoint.hostId?.let { trustStore.get(it) }
         val tls = try {
-            withContext(ioDispatcher) {
+            openOnIo({ it.socket.close() }) {
                 ControlTls.connect(endpoint.host, endpoint.port, identity, pinnedRecord?.hostFingerprint,
                     random = random)
             }
@@ -262,7 +286,11 @@ class DreamaHostSession(
         val conn = ControlConnection(tls, clock, clockSync, log, ::onControlMessage, ::onControlClosed)
         control = conn
         conn.start()
-        if (ended.get() != null) throw DreamaHostException(ended.get()!!)
+        ended.get()?.let {
+            // An end during the TLS connect (stop(), a cancel) did not see this connection: close it here.
+            conn.close()
+            throw DreamaHostException(it)
+        }
 
         awaitingReplies = true
         conn.send(ControlMessage.Hello(clientCaps = clientCaps, deviceName = deviceName))
@@ -289,7 +317,7 @@ class DreamaHostSession(
         }
         awaitingReplies = false
         host = info
-        setState(SessionState.Ready(info))
+        if (!setState(SessionState.Ready(info))) throw endedException()
         return info
     }
 
@@ -302,7 +330,8 @@ class DreamaHostSession(
                 ByeReason.NORMAL)
         }
         if (ready !is ControlMessage.PairReady) throw protocolError("expected PAIR_READY")
-        val digits = ready.digits.coerceIn(1, 6)
+        if (ready.digits != DreamaProtocol.PIN_DIGITS) throw protocolError("PAIR_READY digits ${ready.digits}")
+        val digits = DreamaProtocol.PIN_DIGITS
         val timeoutMs = ready.timeoutSec.coerceIn(1, 600) * 1000L
         val deadline = clock.nowNs() + timeoutMs * NS_PER_MS
         var pin: Int? = null
@@ -349,10 +378,13 @@ class DreamaHostSession(
     suspend fun startStream(request: StartStreamRequest): StreamInfo = endOnCancel { startStreamInner(request) }
 
     private suspend fun startStreamInner(request: StartStreamRequest): StreamInfo {
-        val info = host ?: throw IllegalStateException("not connected")
-        check(_state.value is SessionState.Ready) { "startStream needs the Ready state" }
-        val conn = control ?: throw IllegalStateException("not connected")
-        setState(SessionState.Starting)
+        val info = host
+        val conn = control
+        // Ready -> Starting in one step. A session that ended after connect() (a BYE, a reset) reports that end.
+        if (info == null || conn == null || !stateCell.set(SessionState.Starting) { it is SessionState.Ready }) {
+            ended.get()?.let { throw DreamaHostException(it) }
+            throw IllegalStateException("startStream needs the Ready state, not ${stateCell.value}")
+        }
         awaitingReplies = true
         conn.send(request.toMessage())
         val reply = awaitReply("STREAM_STARTED", replyTimeoutMs)
@@ -360,11 +392,12 @@ class DreamaHostSession(
         if (reply is ControlMessage.StopStream) throw fail(EndReason.HostStopped(reply.reason), ByeReason.NORMAL)
         if (reply !is ControlMessage.StreamStarted) throw protocolError("expected STREAM_STARTED")
         if (reply.sessionId == 0L) throw protocolError("sessionId 0")
+        StreamStartedCheck.problem(reply)?.let { throw protocolError("STREAM_STARTED $it") }
         val streamInfo = StreamInfo.of(reply)
         stream = streamInfo
         log.info("stream started: $reply")
         val address = conn.remoteAddress
-        val socket = withContext(ioDispatcher) {
+        val socket = openOnIo({ it.close() }) {
             DatagramSocket().apply {
                 // A keyframe arrives as a burst of fragments; do not rely on the platform's small default.
                 try {
@@ -373,18 +406,28 @@ class DreamaHostSession(
                 }
             }
         }
-        val thread = MediaThread(socket, address, reply.udpPort,
-            MediaReceiverConfig(reply.sessionId, reply.mediaKey, reply.depthWidth, reply.depthHeight), info, streamInfo)
+        val thread = try {
+            MediaThread(socket, address, reply.udpPort,
+                MediaReceiverConfig(reply.sessionId, reply.mediaKey, reply.depthWidth, reply.depthHeight), info,
+                streamInfo)
+        } catch (e: Exception) {
+            socket.close()
+            throw fail(EndReason.ConnectionFailed("media: ${e.javaClass.simpleName}"), ByeReason.NORMAL)
+        }
         media = thread
         setState(SessionState.Streaming(info, streamInfo))
         thread.start()
-        if (ended.get() != null) thread.shutdown()
+        ended.get()?.let {
+            // end() may have run before [media] was set; then nobody else stops this thread.
+            thread.shutdown()
+            throw DreamaHostException(it)
+        }
         return streamInfo
     }
 
     /** Sends input; ignored unless streaming. Returns false when nothing was queued. */
     fun sendInput(event: InputEvent): Boolean {
-        val st = _state.value
+        val st = stateCell.value
         if (st !is SessionState.Streaming && st !is SessionState.Reconnecting) return false
         val conn = control ?: return false
         var ok = true
@@ -405,6 +448,24 @@ class DreamaHostSession(
     }
 
     // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Runs the blocking [open] on the IO dispatcher. The open is not abandoned halfway: when the caller was
+     * cancelled meanwhile, whatever it opened is closed with [close] instead of leaking.
+     */
+    private suspend fun <T : Any> openOnIo(close: (T) -> Unit, open: () -> T): T {
+        val opened = AtomicReference<T?>(null)
+        try {
+            val result = withContext(ioDispatcher + NonCancellable) { open().also { opened.set(it) } }
+            currentCoroutineContext().ensureActive()
+            return result
+        } catch (e: CancellationException) {
+            opened.getAndSet(null)?.let { runCatching { close(it) } }
+            throw e
+        }
+    }
+
+    private fun endedException() = DreamaHostException(ended.get() ?: EndReason.ConnectionLost("closed"))
 
     /** A cancelled caller (e.g. the user left the screen) ends the session instead of leaking it. */
     private suspend fun <T> endOnCancel(block: suspend () -> T): T = try {
@@ -505,6 +566,7 @@ class DreamaHostSession(
 
     private companion object {
         const val MEDIA_RECEIVE_BUFFER = 1 shl 20
+        val MEDIA_FATAL = EndReason.ConnectionLost("media: fatal VM error")
     }
 
     /** The media thread: receive with a 2 ms timeout, tick the receiver at least every 2 ms. */
@@ -576,12 +638,28 @@ class DreamaHostSession(
                     }
                 }
             } catch (e: SocketException) {
-                if (running.get()) end(EndReason.ConnectionLost("media socket: ${e.message}"), ByeReason.NORMAL)
-            } catch (e: Exception) {
-                if (running.get()) end(EndReason.ConnectionLost("media: ${e.message}"), ByeReason.NORMAL)
+                if (running.get()) endQuietly(EndReason.ConnectionLost("media socket: ${e.message}"))
+            } catch (e: VirtualMachineError) {
+                // Out of memory and the like: drop the stream and its buffers rather than the whole app. No
+                // string building here, it may need the memory that just ran out.
+                if (running.get()) endQuietly(MEDIA_FATAL)
+            } catch (e: Throwable) {
+                // Anything else, a listener that threw included, ends the session; nothing escapes this thread.
+                if (running.get()) endQuietly(EndReason.ConnectionLost("media: ${e.javaClass.simpleName}: ${e.message}"))
             } finally {
-                receiver.close()
+                try {
+                    receiver.close()
+                } catch (_: Throwable) {
+                }
                 socket.close()
+            }
+        }
+
+        private fun endQuietly(reason: EndReason) {
+            running.set(false)
+            try {
+                end(reason, ByeReason.NORMAL)
+            } catch (_: Throwable) {
             }
         }
 

@@ -52,6 +52,8 @@ import com.limelight.local.dreamahost.toLabel
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.preferences.PreferenceConfiguration
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -84,7 +86,12 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
 
     private val playbackToken = Any()
     private val main = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Last line of defence: a coroutine that still throws ends the stream with a message, not the process.
+    private val crashHandler = CoroutineExceptionHandler { _, e ->
+        LimeLog.severe("$TAG coroutine failed: $e")
+        main.post { if (!destroyed) fail(getString(R.string.dreama_end_protocol)) }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + crashHandler)
     private val lock = Any()
 
     // Under lock
@@ -201,6 +208,15 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             if (session !== s) return
             val kind = if (pinAsked) DreamaEndKind.NOT_PAIRED else DreamaEndKind.of(e.reason)
             onSessionEnded(s, e.reason, kind)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A bug or an unexpected platform error: end this session and say so instead of crashing.
+            LimeLog.severe("$TAG connect/start failed: $e")
+            s.stop()
+            if (session !== s) return
+            onSessionEnded(s, EndReason.ProtocolError("headset: ${e.javaClass.simpleName}"),
+                DreamaEndKind.PROTOCOL_ERROR)
         }
     }
 

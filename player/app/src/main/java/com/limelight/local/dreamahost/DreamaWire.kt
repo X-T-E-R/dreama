@@ -34,6 +34,8 @@ object DreamaProtocol {
     const val DIRECTION_HEADSET_TO_HOST: Int = 2
 
     const val PAIR_ROUNDS: Int = 20
+    /** PAIR_READY.digits: the PIN is always six decimal digits (000000–999999 < 2^20). UI and session share it. */
+    const val PIN_DIGITS: Int = 6
     const val PAIR_NONCE_BYTES: Int = 16
     const val PAIR_COMMIT_BYTES: Int = 32
     const val MEDIA_KEY_BYTES: Int = 32

@@ -245,4 +245,48 @@ class DreamaMediaHelpersTest {
         assertArrayEquals(byteArrayOf(0x12, 0x10), AacConfig.lc(44_100, 2))
         assertNull(AacConfig.lc(47_000, 2))
     }
+
+    // ---- CodecInputSlots ----
+
+    @Test
+    fun inputIndicesNeverCarryOverToARestartedCodec() {
+        val slots = CodecInputSlots()
+        slots.restart(1)
+        assertTrue(slots.offer(1, 0))
+        assertTrue(slots.offer(1, 3))
+        assertEquals(2, slots.size)
+        // The codec restarts (a new keyframe's parameter sets, a codec error): generation 2.
+        slots.restart(2)
+        assertTrue(slots.isEmpty())
+        // A late callback of the old codec offers its index: refused, it is not the new codec's to use.
+        assertFalse(slots.offer(1, 5))
+        assertNull(slots.poll())
+        assertTrue(slots.offer(2, 7))
+        assertEquals(7, slots.poll())
+        assertNull(slots.poll())
+        // Stopped (no codec): nothing is accepted from any earlier codec.
+        slots.restart(3)
+        assertFalse(slots.offer(2, 1))
+        assertTrue(slots.isEmpty())
+    }
+
+    @Test
+    fun staleOffersRacingARestartAreAllRefused() {
+        repeat(50) { round ->
+            val slots = CodecInputSlots()
+            slots.restart(0)
+            val start = java.util.concurrent.CountDownLatch(1)
+            // The old codec's callback thread keeps offering while the media thread restarts.
+            val old = Thread {
+                start.await()
+                repeat(2_000) { slots.offer(0, 1_000 + it) }
+            }.apply { start() }
+            start.countDown()
+            slots.restart(1)
+            old.join()
+            assertTrue(slots.offer(1, round))
+            val left = generateSequence { slots.poll() }.toList()
+            assertEquals("only the new codec's index survives", listOf(round), left)
+        }
+    }
 }

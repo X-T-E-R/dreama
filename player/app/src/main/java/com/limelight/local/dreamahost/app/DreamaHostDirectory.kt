@@ -23,7 +23,9 @@ import com.limelight.local.stream.DiscoveredLanService
 import com.limelight.local.stream.DreamaHostCard
 import com.limelight.local.stream.DreamaHostCardMerger
 import com.limelight.local.stream.NsdServiceBrowser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,7 +71,17 @@ object DreamaHostDirectory {
     const val SERVICE_TYPE = "_dreama-host._tcp"
     private const val PREFS = "dreama_host"
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // A coroutine that still throws shows a pairing failure instead of taking the process down.
+    private val crashHandler = CoroutineExceptionHandler { _, e ->
+        LimeLog.severe("depth3d: dreama-host: directory coroutine failed: $e")
+        val name = when (val p = _pair.value) {
+            is DreamaPairState.Connecting -> p.name
+            is DreamaPairState.NeedPin -> p.name
+            else -> null
+        }
+        if (name != null) _pair.value = DreamaPairState.Failed(name, DreamaEndKind.PROTOCOL_ERROR)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + crashHandler)
     private var browser: NsdServiceBrowser? = null
     private var browserJob: Job? = null
     private var users = 0
@@ -212,6 +224,11 @@ object DreamaHostDirectory {
                 LimeLog.info("depth3d: dreama-host: pairing with ${card.name} ended: $kind")
                 _pair.value = if (kind == DreamaEndKind.PAIR_CANCELLED) DreamaPairState.Idle
                 else DreamaPairState.Failed(card.name, kind)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LimeLog.severe("depth3d: dreama-host: pairing with ${card.name} failed: $e")
+                _pair.value = DreamaPairState.Failed(card.name, DreamaEndKind.PROTOCOL_ERROR)
             } finally {
                 session.stop()
                 pairSession = null

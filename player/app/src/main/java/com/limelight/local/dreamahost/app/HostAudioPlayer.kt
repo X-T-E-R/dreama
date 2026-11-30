@@ -46,24 +46,36 @@ class HostAudioPlayer private constructor(
     /** Reconnect: the next stream starts over. */
     fun clear() = jitter.clear()
 
+    /**
+     * Stops playback without waiting: the play thread notices within one blocking write or codec wait and
+     * frees the decoder and the track itself, so the caller (often the main thread) never blocks here.
+     */
     fun release() {
         running = false
+        jitter.clear()
         thread.interrupt()
-        try {
-            thread.join(500)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+    }
+
+    /** Play thread, on its way out: nothing else touches the codec or the track any more. */
+    private fun freeResources() {
         try {
             codec.stop()
         } catch (_: RuntimeException) {
         }
-        codec.release()
         try {
+            codec.release()
+        } catch (_: RuntimeException) {
+        }
+        try {
+            track.pause()
+            track.flush()
             track.stop()
         } catch (_: RuntimeException) {
         }
-        track.release()
+        try {
+            track.release()
+        } catch (_: RuntimeException) {
+        }
     }
 
     private fun playLoop() {
@@ -82,6 +94,9 @@ class HostAudioPlayer private constructor(
         } catch (_: InterruptedException) {
         } catch (e: RuntimeException) {
             if (running) LimeLog.warning("depth3d: dreama-host: audio stopped: $e")
+        } finally {
+            running = false
+            freeResources()
         }
     }
 
@@ -146,13 +161,20 @@ class HostAudioPlayer private constructor(
                 else -> return null
             }
             val mime = format.getString(MediaFormat.KEY_MIME)!!
+            var created: MediaCodec? = null
             val mc = try {
                 MediaCodec.createDecoderByType(mime).also {
+                    created = it
                     it.configure(format, null, null, 0)
                     it.start()
                 }
             } catch (e: Exception) {
                 LimeLog.warning("depth3d: dreama-host: audio decoder $mime did not start: $e")
+                // A codec that was created but would not configure or start still holds a hardware slot.
+                try {
+                    created?.release()
+                } catch (_: RuntimeException) {
+                }
                 return null
             }
             val channelMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
@@ -175,6 +197,10 @@ class HostAudioPlayer private constructor(
                     .build()
             } catch (e: Exception) {
                 LimeLog.warning("depth3d: dreama-host: audio track did not start: $e")
+                try {
+                    mc.stop()
+                } catch (_: RuntimeException) {
+                }
                 mc.release()
                 return null
             }

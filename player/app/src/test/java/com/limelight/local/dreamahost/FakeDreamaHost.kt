@@ -69,6 +69,13 @@ class FakeDreamaHost(
     val udpHellos = AtomicInteger()
     val udpPings = AtomicInteger()
 
+    /** PAIR_READY.digits the host announces (a real Mac always says 6). */
+    @Volatile var pairDigits: Int = DreamaProtocol.PIN_DIGITS
+    /** When set, STREAM_STARTED carries this udpPort instead of the media sender's (a broken host). */
+    @Volatile var udpPortOverride: Int? = null
+    /** When set, STREAM_STARTED carries this depth size instead of the requested one (a broken host). */
+    @Volatile var depthSizeOverride: Pair<Int, Int>? = null
+
     private val random = Random(seed)
     private val secure = SecureRandom()
     private val server: SSLServerSocket
@@ -127,6 +134,12 @@ class FakeDreamaHost(
     fun byeFromHost(reason: Int) = connections.forEach { it.hostBye(reason) }
 
     fun activeSenders(): Int = connections.count { it.sender.get() != null }
+
+    /** Drops every control connection without a BYE (a reset, the Mac losing the network). */
+    fun dropConnections() = connections.forEach { it.close() }
+
+    /** Control connections still open on the host side (a closed headset socket drops out within ~200 ms). */
+    fun openConnections(): Int = connections.size
 
     override fun close() {
         running.set(false)
@@ -224,7 +237,7 @@ class FakeDreamaHost(
                     hostName, "0.0-test"))
                 is ControlMessage.PairStart -> {
                     pairing = true; round = 0
-                    write(ControlMessage.PairReady(6, 120))
+                    write(ControlMessage.PairReady(pairDigits, 120))
                 }
                 is ControlMessage.PairCommit -> {
                     if (!pairing || m.type != ControlType.PAIR_COMMIT_C || m.round != round) return protocolError()
@@ -265,8 +278,10 @@ class FakeDreamaHost(
                     val dh = if (dw > 0) m.depthHeight else 0
                     val s = MediaSender(sid, key, dw, dh)
                     sender.getAndSet(s)?.shutdown()
-                    write(ControlMessage.StreamStarted(sid, s.port, key, 1, 1, 1920, 1080, 60, 20_000, 3024, 1964,
-                        48_000, 2, 480, dw, dh, if (dw > 0) 30 else 0, 0, DepthDataHeader.CODEC_DEFLATE_UP, ByteArray(0)))
+                    val (sw, sh) = depthSizeOverride ?: (dw to dh)
+                    write(ControlMessage.StreamStarted(sid, udpPortOverride ?: s.port, key, 1, 1, 1920, 1080, 60, 20_000,
+                        3024, 1964, 48_000, 2, 480, sw, sh, if (dw > 0) 30 else 0, 0, DepthDataHeader.CODEC_DEFLATE_UP,
+                        ByteArray(0)))
                     s.start()
                 }
                 is ControlMessage.StopStream -> sender.getAndSet(null)?.shutdown()

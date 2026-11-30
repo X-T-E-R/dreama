@@ -211,6 +211,9 @@ class DreamaHostAppStateTest {
         assertEquals(DreamaEndKind.TOO_MANY, DreamaEndKind.of(EndReason.HostBye(ByeReason.TOO_MANY_CONNECTIONS, "")))
         assertEquals(DreamaEndKind.IDENTITY_CHANGED, DreamaEndKind.of(EndReason.IdentityChanged))
         assertEquals(DreamaEndKind.PIN_WRONG, DreamaEndKind.of(EndReason.PairingFailed(PairingOutcome.WrongPinOrInsecure)))
+        assertEquals(DreamaEndKind.PAIR_UNVERIFIED,
+            DreamaEndKind.of(EndReason.PairingFailed(PairingOutcome.HostVerificationFailed)))
+        assertFalse(DreamaEndKind.PAIR_UNVERIFIED.retriable)
         assertEquals(DreamaEndKind.PAIR_BUSY, DreamaEndKind.of(EndReason.PairingFailed(PairingOutcome.Busy(5))))
         assertEquals(DreamaEndKind.PAIR_CANCELLED, DreamaEndKind.of(EndReason.PairingFailed(PairingOutcome.Cancelled)))
         assertEquals(DreamaEndKind.CONNECTION_FAILED, DreamaEndKind.of(EndReason.ConnectionFailed("refused")))

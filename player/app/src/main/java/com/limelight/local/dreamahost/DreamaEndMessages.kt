@@ -20,6 +20,8 @@ enum class DreamaEndKind(val retriable: Boolean) {
     HOST_EXITING(false),
     TOO_MANY(false),
     PIN_WRONG(false),
+    /** The headset rejected the Mac's reveal: cancel the pairing on the Mac, start again for a new PIN. */
+    PAIR_UNVERIFIED(false),
     PAIR_TIMED_OUT(false),
     PAIR_BUSY(false),
     PAIR_REJECTED(false),
@@ -52,6 +54,7 @@ enum class DreamaEndKind(val retriable: Boolean) {
             EndReason.VersionMismatch -> VERSION_MISMATCH
             is EndReason.PairingFailed -> when (reason.outcome) {
                 PairingOutcome.WrongPinOrInsecure -> PIN_WRONG
+                PairingOutcome.HostVerificationFailed -> PAIR_UNVERIFIED
                 PairingOutcome.TimedOut -> PAIR_TIMED_OUT
                 is PairingOutcome.Busy -> PAIR_BUSY
                 PairingOutcome.RejectedOnHost -> PAIR_REJECTED
