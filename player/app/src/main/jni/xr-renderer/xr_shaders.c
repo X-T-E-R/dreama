@@ -10,24 +10,8 @@ const char* const VERTEX_SRC =
     "    v_plain = a_texcoord.xy;\n"
     "}\n";
 
-// The picture grade, the same sums as pictureGradeApply in xr_grade.c, shared
-// by the warp and the frame colour sample so the glow and the room's light
-// follow the graded picture. u_grade is the offset, the contrast gain, the
-// exponent (one over the gamma) and the saturation. Each shader only calls it
-// behind u_gradeOn, a branch on a uniform, so a picture left as streamed
-// costs nothing. The video's conversion to RGB can land a little under black
-// or over white, which the screen shows as black or white, so that is what
-// gets graded: lifted, it would come up darker than black does.
-#define GRADE_GLSL \
-    "uniform float u_gradeOn;\n" \
-    "uniform vec4 u_grade;\n" \
-    "vec3 grade(vec3 c) {\n" \
-    "    c = clamp(c, 0.0, 1.0);\n" \
-    "    c = clamp((c - 0.5) * u_grade.y + 0.5 + u_grade.x, 0.0, 1.0);\n" \
-    "    c = pow(c, vec3(u_grade.z));\n" \
-    "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n" \
-    "    return clamp(mix(vec3(l), c, u_grade.w), 0.0, 1.0);\n" \
-    "}\n"
+// GRADE_GLSL, the picture grade, is in xr_shaders.h for the passes elsewhere
+// that sample the frame too
 
 // Gather warp. Each output pixel samples the color frame shifted by a
 // disparity derived from the depth map. u_disparity is signed per eye and
@@ -1018,6 +1002,125 @@ const char* const MODEL_FRAGMENT_SRC =
     "out vec4 fragColor;\n"
     "void main() {\n"
     "    fragColor = vec4(v_color, 1.0);\n"
+    "}\n";
+
+// The hands drawn in place of the controller model (xr_hand.h). Each vertex
+// follows two of the sixteen bones, blended by its weight; the mesh is made in
+// hand space and u_model puts it at the grip. The 3x3s are turns, at most a
+// mirror for the left hand, so they carry the normals as they are.
+const char* const HAND_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec3 a_position;\n"
+    "in vec3 a_normal;\n"
+    "in vec2 a_bones;\n"
+    "in vec2 a_weightAlpha;\n"
+    "uniform mat4 u_viewproj;\n"
+    "uniform mat4 u_model;\n"
+    "uniform mat4 u_bones[16];\n"
+    "uniform vec3 u_eye;\n"
+    "out vec3 v_normal;\n"
+    "out vec3 v_toEye;\n"
+    "out float v_alpha;\n"
+    "void main() {\n"
+    "    int b0 = clamp(int(a_bones.x + 0.5), 0, 15);\n"
+    "    int b1 = clamp(int(a_bones.y + 0.5), 0, 15);\n"
+    "    float w = a_weightAlpha.x;\n"
+    "    mat4 skin = u_bones[b0] * w + u_bones[b1] * (1.0 - w);\n"
+    "    vec4 p = u_model * (skin * vec4(a_position, 1.0));\n"
+    "    v_normal = mat3(u_model) * (mat3(skin) * a_normal);\n"
+    "    v_toEye = u_eye - p.xyz;\n"
+    "    v_alpha = a_weightAlpha.y;\n"
+    "    gl_Position = u_viewproj * p;\n"
+    "}\n";
+
+// Soft and matte: a wrapped key light from the same place as the model's,
+// over a sky to ground ambient, with a cool rim where the surface turns away
+// from the eye that also thins it a little there. Written premultiplied, as
+// the models' layer is composed. u_alphaCut is HAND_DEPTH_ALPHA_CUT in the
+// depth pass and 0 in the colour pass: the depth pass leaves out the faded
+// wrist, so a barely drawn part never hides what is behind it. It reads the
+// mesh's own fade only, so a whole hand fading in keeps its depth.
+const char* const HAND_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "in vec3 v_normal;\n"
+    "in vec3 v_toEye;\n"
+    "in float v_alpha;\n"
+    "uniform float u_alpha;\n"
+    "uniform float u_alphaCut;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    if (v_alpha < u_alphaCut) {\n"
+    "        discard;\n"
+    "    }\n"
+    "    vec3 n = normalize(v_normal);\n"
+    "    vec3 e = normalize(v_toEye);\n"
+    "    float wrap = max((dot(n, vec3(-0.303, 0.808, 0.505)) + 0.6) / 1.6, 0.0);\n"
+    "    vec3 amb = mix(vec3(0.52, 0.50, 0.50), vec3(0.70, 0.72, 0.76), n.y * 0.5 + 0.5);\n"
+    "    float rim = 1.0 - clamp(dot(n, e), 0.0, 1.0);\n"
+    "    float fres = rim * rim * rim;\n"
+    "    vec3 rgb = vec3(0.80, 0.78, 0.76) * (amb * 0.55 + 0.62 * wrap)\n"
+    "            + vec3(0.30, 0.31, 0.33) * fres;\n"
+    "    float a = (0.94 - 0.40 * fres) * v_alpha * u_alpha;\n"
+    "    fragColor = vec4(min(rgb, vec3(1.0)) * a, a);\n"
+    "}\n";
+
+// The ray, its dot and the near panels' depth, in the models' own layer
+// (xr_pointer_geom.h). Every vertex is where it is in the room and three more
+// values: where in its shape (across and along the beam, or x and y on a
+// quad) and its light.
+const char* const POINTER_VERTEX_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "layout(location = 0) in vec3 a_position;\n"
+    "layout(location = 1) in vec3 a_coord;\n"
+    "uniform mat4 u_viewproj;\n"
+    "out vec3 v_coord;\n"
+    "void main() {\n"
+    "    v_coord = a_coord;\n"
+    "    gl_Position = u_viewproj * vec4(a_position, 1.0);\n"
+    "}\n";
+
+// u_shape 0, the beam: the strip of art's gaussian across it (x from -1 to
+// 1), its light along it from the vertices. 1, the dot: the art's solid core,
+// soft edge and darker rim, x and y from -1 to 1. Both premultiplied, as the
+// layer is composed. 2, a panel's depth alone: a rounded rectangle u_rect
+// (half width, half height, corner radius, in metres, x and y the same),
+// nothing written outside it, and only depth inside, the colour masked off.
+const char* const POINTER_FRAGMENT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec3 v_coord;\n"
+    "uniform int u_shape;\n"
+    "uniform vec3 u_rect;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    if (u_shape == 2) {\n"
+    "        vec2 q = abs(v_coord.xy) - (u_rect.xy - vec2(u_rect.z));\n"
+    "        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_rect.z;\n"
+    "        if (d > 0.0) {\n"
+    "            discard;\n"
+    "        }\n"
+    "        fragColor = vec4(0.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    float a;\n"
+    "    float shade = 1.0;\n"
+    "    if (u_shape == 1) {\n"
+    "        float r = length(v_coord.xy);\n"
+    "        a = r < 0.45 ? 1.0 : clamp((0.75 - r) / 0.30, 0.0, 1.0);\n"
+    "        shade = r < 0.35 ? 1.0 : 0.25;\n"
+    "    }\n"
+    "    else {\n"
+    "        float t = v_coord.x * 3.2;\n"
+    "        a = exp(-t * t);\n"
+    "    }\n"
+    "    a *= clamp(v_coord.z, 0.0, 1.0);\n"
+    "    if (a < 0.002) {\n"
+    "        discard;\n"
+    "    }\n"
+    "    fragColor = vec4(vec3(a * shade), a);\n"
     "}\n";
 
 // depth3d G4/G5a: instanced danmaku quad pass into per-eye overlay textures placed at

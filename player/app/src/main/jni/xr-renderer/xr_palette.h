@@ -167,6 +167,9 @@
 #define PALETTE_HIT_DRAGBAR   4
 #define PALETTE_HIT_ROW       5
 #define PALETTE_HIT_OTHER     6
+// The transport's dock over the palette's top edge round the viewer, py
+// from -DOCK_TEX_H to 0 (paletteSetDock)
+#define PALETTE_HIT_DOCK      7
 
 // Palette animation modes
 #define PALETTE_ANIM_NONE          0
@@ -257,12 +260,25 @@ typedef struct {
     // The pinned palette's size against its own: pulled in nearer than
     // PALETTE_PIN_DIST_M in front of a near picture, it shrinks with the distance
     // so it covers the same angle. 0 or 1 is its own size; one pinned where it
-    // stood (from the hand) keeps its own.
+    // stood (from the hand) keeps its own. Pinned out at farPinDistM it grows
+    // the same way, above 1.
     float pinScale;
+    // How far in front the palette opens pinned for a controller with the
+    // picture round the viewer (IMMERSIVE_PALETTE_PIN_DIST_M), else 0; set by
+    // the caller each frame. Hand tracking keeps PALETTE_PIN_DIST_M, within
+    // reach of the fingers. pinFar: the pinned spot is one of those, which is
+    // not reused where it is not wanted, and once the picture is flat is
+    // brought in front of it if it is past it (paletteFollowFarPin).
+    float farPinDistM;
+    int pinFar;
 
     int animMode;
     int64_t animStartNs;
     XrPosef animFromPose;
+    // The size against its own it flies from, and is at while it flies, so
+    // one going between the hand and a far pin grows or shrinks on the way
+    float animFromScale;
+    float animScale;
 
     // Eye-correction orientation low-pass filter state
     int lpfValid;
@@ -334,6 +350,14 @@ typedef struct {
     float pressLockPx;
     float pressLockPy;
 
+    // The transport's dock over the top edge, this frame (paletteSetDock):
+    // whether it is up, so the face reaches DOCK_TEX_H texels higher, and
+    // whether a press on its track drags it; and whether the slider drag
+    // going on is that track's rather than a row's
+    int dockShown;
+    int dockScrub;
+    int sliderOnDock;
+
     // Fingertip / debug-controller direct poke state & dedicated lookback ring (P2/Q2)
     int pokeActive;
     int pokePressed;
@@ -347,6 +371,9 @@ typedef struct {
     int dragByGrip;
     XrPosef dragStartAim;
     XrPosef dragStartPose;
+    // A far pin's size when its drag began, the most it grows back to as it
+    // goes out again (paletteStepDrag)
+    float dragStartScale;
 
     // Hand-tracking horizontal row value drag state (8 mm / step)
     int handRowDragging;
@@ -492,6 +519,12 @@ int paletteTrackMountTrigger(PaletteState* st, int handVisible, int rawMountTrig
 void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
                          int gripValid, int handTracking, int64_t nowNs);
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
+// Round the viewer, where the bar's controls are on the palette: a press with
+// nothing up brings it in front, as from the bar, but never shuts it, the
+// bar's palette button toggling where this only opens. Shut, on the hand, or
+// pinned out of the way it comes in front (1); already there, or flying
+// there, it stays (0).
+int paletteSummon(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 void paletteClose(PaletteState* st, int64_t nowNs);
 // F1 ≡ short press:
@@ -509,10 +542,22 @@ int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs);
 int paletteHandleBButton(PaletteState* st, Vec3 headPos, int gripTracked,
                          int handTracking, int64_t nowNs, int* outUntrackedToast);
 
-// Dragging (grip detach/drag or hand-tracking tab-bar drag)
+// Dragging (grip detach/drag or hand-tracking tab-bar drag). A palette pinned
+// out far (pinFar) keeps the angle it covers as it goes, its size following
+// the distance from the eyes down to its own and back up to what it had
+// (dragStartScale); brought in to its own size it is a near pin after.
 void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGrip, int64_t nowNs);
 void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos);
 void paletteEndDrag(PaletteState* st);
+
+// Each frame, with farPinDistM and screenViewDistM as the caller set them:
+// while the picture is flat (farPinDistM not out past PALETTE_PIN_DIST_M), a
+// palette open and pinned out far (pinFar, left from round the viewer) that is
+// past the picture flies in front of it by the half-metre rule
+// (palettePinDistM), its size easing to its own; one in front of the picture
+// stays until the picture is brought past it. Not while dragged or closed.
+// Called by paletteGluePreStep.
+void paletteFollowFarPin(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 
 // Per-frame pose, fly-back, 50-deg cull (when not driven by raise), fade & dimming step
 void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose,
@@ -536,6 +581,23 @@ void paletteLookbackSample(const PaletteState* st, int64_t nowNs, int64_t lookba
 // Checks whether a point (px, py) stays within the pressed target expanded by 32 texel (0.6 cm)
 int paletteInsideReleaseLock(int zone, int idx, float px, float py);
 
+// Round the viewer, each frame ahead of the glue: whether the transport's
+// dock is up over the palette's top edge (its face then reaches up to
+// py = -DOCK_TEX_H, PALETTE_HIT_DOCK), and whether a press on its seek track
+// takes hold and drags like a slider rather than clicking on release
+void paletteSetDock(PaletteState* st, int shown, int scrub);
+// The face's top and bottom in the palette's v (0 at its top edge, 1 at the
+// bottom): above 0 by the dock's height while it is up
+float paletteFaceVMin(const PaletteState* st);
+// The dock's height in the palette's metres at its present size
+float paletteDockHeightM(const PaletteState* st);
+// Where a point lands in texels, zone and index, as every hit test here
+// classifies it (tabs, pin, top bar, rows, the dock above)
+void paletteClassifyPoint(const PaletteState* st, float px, float py, int* outZone, int* outIdx);
+// Whether a press at (px, py) on the dock is on its seek track while it can
+// be dragged
+int paletteDockTrackPressAt(const PaletteState* st, float px, float py);
+
 // Checks whether a trigger click within 300 ms of fade-out start lands over the last palette pose
 int paletteFadeOutBlocksClick(const PaletteState* st, XrPosef aimPose, int64_t nowNs);
 
@@ -551,6 +613,9 @@ int paletteHandRowDragStep(PaletteState* st, int pinchingOnRow, int rowIdx,
 
 // Predicate matching xr_layers.c single-layer submission
 int paletteShowLayer(int localMedia, int paletteVisible, int paletteArtReady, float alpha);
+// The transport's dock over the palette round the viewer goes up with the
+// palette's own layer, once its first sheet is in a chain made for it
+int paletteShowDock(int paletteLayerShown, int dockArtReady, int dockChainMade);
 
 // Predicate matching xr_layers.c passthrough dimmer submission (strictly localMedia only)
 int paletteShowDimmerLayer(int localMedia, int roomOn, int passthrough,
@@ -612,6 +677,8 @@ typedef struct {
     int64_t nowNs;
     int closeRequested;
     int barOpenRequested;
+    // paletteSummon: the immersive summon press, which opens and never shuts
+    int summonRequested;
     int pinToggleRequested;
     int rawTriggerDown[2];
     float rawTriggerVal[2];
@@ -639,7 +706,9 @@ typedef struct {
     int handTracking;
     int screenAdjustActive;
     int grabMode;
-    int activeRowMask; // bits 0..3: adjustable rows; bits 4..7: continuous slider rows
+    // bits 0..3: adjustable rows; bits 4..7: continuous slider rows; bits 8..11: those of them
+    // that are a chip and a short track (PALETTE_FLOAT_SLIDER_*), whose chip is a click
+    int activeRowMask;
     float dt;
     int64_t nowNs;
     float pressOn;
@@ -687,6 +756,9 @@ typedef struct {
 } PalettePostGlueOut;
 
 void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PalettePostGlueOut* out);
+// The step pressed or stepped something that can change a setting (a click, a slider press, a
+// hand row step), as against hovering or dragging what was already pressed
+int paletteGlueOutIsEdit(const PalettePostGlueOut* out);
 
 // Mirrors operating vs palette-hand sticks when palette is open on right hand (§6.3).
 void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsController[2],

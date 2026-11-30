@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build a self-contained, ad-hoc signed "depth3d Host.app" bundle.
+# Build a self-contained, ad-hoc signed "Dreama Host.app" bundle.
 #
 # Usage:
 #   host/scripts/build.sh [--arch arm64|x86_64] [--config Release|Debug] [--out <app-path>] [--skip-engine-fetch]
 #
 # Default output:
-#   host/build/depth3d Host.app
+#   host/build/Dreama Host.app
 
 set -euo pipefail
 
@@ -55,7 +55,7 @@ esac
 BUILD_DIR="${HOST_DIR}/build"
 DERIVED_DIR="${BUILD_DIR}/DerivedData-${ARCH}-${CONFIG}"
 ENGINE_STAGE="${BUILD_DIR}/engine-${ARCH}/stream-engine"
-APP_OUT="${APP_OUT:-${BUILD_DIR}/depth3d Host.app}"
+APP_OUT="${APP_OUT:-${BUILD_DIR}/Dreama Host.app}"
 ICONSET_DIR="${HOST_DIR}/Sources/Depth3DHost/Resources/Assets.xcassets/AppIcon.appiconset"
 
 mkdir -p "$BUILD_DIR" "$(dirname "$APP_OUT")"
@@ -87,8 +87,8 @@ fi
 echo "depth3d: generating Xcode project..."
 (cd "$HOST_DIR" && xcodegen generate --spec project.yml >/dev/null)
 
-# 4. Build depth3d Host.app and Depth3DChildGuard helper
-echo "depth3d: compiling depth3d Host (${CONFIG}, ${ARCH})..."
+# 4. Build Dreama Host.app and Depth3DChildGuard helper
+echo "depth3d: compiling Dreama Host (${CONFIG}, ${ARCH})..."
 xcodebuild \
   -project "${HOST_DIR}/Depth3DHost.xcodeproj" \
   -scheme Depth3DHost \
@@ -100,7 +100,7 @@ xcodebuild \
   build
 
 PRODUCTS_DIR="${DERIVED_DIR}/Build/Products/${CONFIG}"
-BUILT_APP="${PRODUCTS_DIR}/depth3d Host.app"
+BUILT_APP="${PRODUCTS_DIR}/Dreama Host.app"
 BUILT_GUARD="${PRODUCTS_DIR}/depth3d-child-guard"
 
 if [[ ! -d "$BUILT_APP" ]]; then

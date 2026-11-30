@@ -20,6 +20,36 @@ class PaletteDrainedInput {
     @JvmField var rowReset: Boolean = false
     @JvmField var tabStep: Int = 0
     @JvmField var pageStep: Int = 0
+    // Whether palette input came with this drain; false when it only carried the saved screen
+    @JvmField var inputFresh: Boolean = false
+    // The screen adjust's saved size and distance, when one was saved since the last drain
+    @JvmField var screenDimsSaved: Boolean = false
+    @JvmField var savedFovDeg: Float = 0f
+    @JvmField var savedDistM: Float = 0f
+    // The nominal width saved with them (metres; 0 for none: the width they show)
+    @JvmField var savedNominalWidthM: Float = 0f
+}
+
+/**
+ * One drain handed to the palette in the order the render thread produced it: the screen's saved
+ * size and distance first, then the input. A palette press while a stick adjust glides lands the
+ * glide and saves it on the press's own frame, so the press edits the screen where it came to
+ * rest rather than the size and distance from before the adjust (which would roll it back).
+ * Returns null when the drain carried no input.
+ */
+fun applyDrainedPaletteInput(palette: PaletteController, d: PaletteDrainedInput): PaletteActionResult? {
+    if (d.screenDimsSaved) {
+        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM, d.savedNominalWidthM)
+    }
+    if (!d.inputFresh) {
+        return null
+    }
+    val x = if (d.clickState == 1) d.clickX else d.hoverX
+    val y = if (d.clickState == 1) d.clickY else d.hoverY
+    return palette.processFrameInput(
+        d.open, d.pinned, d.handTrackingMode, d.dimFallback,
+        x, y, d.clickState, d.rowStep, d.rowReset, d.tabStep, d.pageStep,
+    )
 }
 
 /**
@@ -60,6 +90,22 @@ class PaletteInputMailbox {
     private val pendingPageSteps = AtomicInteger(0)
     private val continuousDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
+    // The last saved screen size not yet drained, or NO_DIMS: a stick adjust's or a corner
+    // resize's, its angle, distance and nominal width packed into the one long (packSaved), so a
+    // drain never pairs one save's dimensions with another's width
+    private val pendingSavedDims = AtomicLong(NO_DIMS)
+
+    /**
+     * Called on the XR render thread when a screen adjust or a corner resize is saved, before
+     * that frame's palette input is offered: whatever drain sees the input sees these with it,
+     * and applies them first.
+     * Returns `true` iff the caller should post its drain Runnable to the worker.
+     */
+    @JvmOverloads
+    fun offerSavedScreenDims(fovDeg: Float, distM: Float, nominalWidthM: Float = 0f): Boolean {
+        pendingSavedDims.set(packSaved(fovDeg, distM, nominalWidthM))
+        return drainScheduled.compareAndSet(false, true)
+    }
 
     /**
      * Called on the XR render thread every frame. Never blocks, never allocates.
@@ -133,9 +179,29 @@ class PaletteInputMailbox {
         val tabStep = pendingTabSteps.getAndSet(0)
         val pageStep = pendingPageSteps.getAndSet(0)
         val cont = continuousDirty.getAndSet(false)
+        // Read after the input: a frame's saved dimensions are written before its input, so an
+        // input read above has its own frame's dimensions here (a later frame's at worst)
+        val dims = pendingSavedDims.getAndSet(NO_DIMS)
+        val hasDims = dims != NO_DIMS
+        val hasInput = cont || clickEdge || rowStep != 0 || rowReset || tabStep != 0 || pageStep != 0
 
-        if (!cont && !clickEdge && rowStep == 0 && !rowReset && tabStep == 0 && pageStep == 0) {
+        if (!hasInput && !hasDims) {
             return false
+        }
+        out.screenDimsSaved = hasDims
+        if (hasDims) {
+            out.savedFovDeg = unpackFov(dims)
+            out.savedDistM = unpackDist(dims)
+            out.savedNominalWidthM = unpackNominal(dims)
+        }
+        out.inputFresh = hasInput
+        if (!hasInput) {
+            out.clickState = 0
+            out.rowStep = 0
+            out.rowReset = false
+            out.tabStep = 0
+            out.pageStep = 0
+            return true
         }
 
         out.open = curOpen
@@ -186,9 +252,37 @@ class PaletteInputMailbox {
         pendingPageSteps.set(0)
         continuousDirty.set(false)
         drainScheduled.set(false)
+        pendingSavedDims.set(NO_DIMS)
     }
 
     companion object {
+        // A save packs into the low 56 bits, so all ones is never one
+        private const val NO_DIMS: Long = -1L
+
+        // Size in thousandths of a degree (17 bits), distance in millimetres (17 bits), nominal
+        // width in tenths of a millimetre (22 bits, 0 for none): finer than the native side saves
+        private const val FOV_SCALE = 1000f
+        private const val DIST_SCALE = 1000f
+        private const val NOMINAL_SCALE = 10000f
+        private const val MASK17 = 0x1FFFFL
+        private const val MASK22 = 0x3FFFFFL
+
+        private fun quantize(v: Float, scale: Float, mask: Long): Long {
+            if (!v.isFinite() || v <= 0f) return 0L
+            return Math.round(v.toDouble() * scale).coerceIn(0L, mask)
+        }
+
+        private fun packSaved(fovDeg: Float, distM: Float, nominalWidthM: Float): Long =
+            (quantize(fovDeg, FOV_SCALE, MASK17) shl 39) or
+                (quantize(distM, DIST_SCALE, MASK17) shl 22) or
+                quantize(nominalWidthM, NOMINAL_SCALE, MASK22)
+
+        private fun unpackFov(packed: Long): Float = ((packed ushr 39) and MASK17) / FOV_SCALE
+
+        private fun unpackDist(packed: Long): Float = ((packed ushr 22) and MASK17) / DIST_SCALE
+
+        private fun unpackNominal(packed: Long): Float = (packed and MASK22) / NOMINAL_SCALE
+
         private fun packCoords(x: Float, y: Float): Long {
             val hi = java.lang.Float.floatToRawIntBits(x).toLong() shl 32
             val lo = java.lang.Float.floatToRawIntBits(y).toLong() and 0xFFFFFFFFL

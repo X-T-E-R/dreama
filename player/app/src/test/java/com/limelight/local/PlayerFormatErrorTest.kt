@@ -92,6 +92,40 @@ class PlayerFormatErrorTest {
         }
     }
 
+    private fun videoError(w: Int, h: Int, support: Int, code: Int, mime: String = MimeTypes.VIDEO_H265): ExoPlaybackException {
+        val f = Format.Builder().setSampleMimeType(mime).setWidth(w).setHeight(h).build()
+        return ExoPlaybackException.createForRenderer(RuntimeException("decoder"), "video", 0, f, support, false, code)
+    }
+
+    @Test
+    fun aPictureTooBigForTheDecoderSaysItsSize() {
+        val cases = listOf(
+            C.FORMAT_HANDLED to PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            C.FORMAT_EXCEEDS_CAPABILITIES to PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            C.FORMAT_HANDLED to PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            C.FORMAT_EXCEEDS_CAPABILITIES to PlaybackException.ERROR_CODE_DECODING_FAILED,
+        )
+        for ((support, code) in cases) {
+            val u = ui(videoError(7680, 4320, support, code))
+            assertEquals("$support/$code", "这个视频的画面是 7680×4320，超出了这台头显的解码能力。换一个分辨率低一些的版本试试", u.reason)
+            assertFalse(u.canRetry)
+        }
+        // A 4K too fast for the decoder keeps the codec's 分辨率或帧率 message
+        assertEquals(
+            "HEVC 视频的分辨率或帧率超出了这台头显的解码能力",
+            ui(videoError(3840, 2160, C.FORMAT_EXCEEDS_CAPABILITIES, PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES)).reason,
+        )
+        // A codec nothing decodes is named, whatever its size
+        assertEquals(
+            "这台头显无法解码 VC-1 视频",
+            ui(videoError(7680, 4320, C.FORMAT_UNSUPPORTED_SUBTYPE, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED, MimeTypes.VIDEO_VC1)).reason,
+        )
+        // An 8K that failed part way on a decoder that took it is a decode failure, and retried
+        val failed = ui(videoError(7680, 4320, C.FORMAT_HANDLED, PlaybackException.ERROR_CODE_DECODING_FAILED))
+        assertEquals(strings.get(R.string.player_error_video_decode_failed), failed.reason)
+        assertTrue(failed.canRetry)
+    }
+
     @Test
     fun otherDecodingErrorsKeepTheirMessage() {
         // No renderer format: the message from before, still retryable

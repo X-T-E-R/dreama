@@ -37,31 +37,45 @@
 //     the head, outside a room, head aim's button is an eighth: 15, 16 with
 //     the toast.
 //   The controller models are a projection layer of their own, over the
-//     picture and the panels and under the beam, one more on any of these
-//     while a model shows: the bar to 15, 16 with the toast (16 and 17 with
-//     head aim's button), the Display tab to 15 and the About tab to 12, and
-//     the screen, 3D and Picture tabs to 17 and the Room tab to 18, which go
-//     over, and the head locked screen tab to 20.
+//     picture and the panels, and the ray and the cursor are drawn into it
+//     (xr_pointer_geom.h), so while a model shows their two quads give way to
+//     its one: one fewer on any of these. The bar to 13, 14 with the toast
+//     (14 and 15 with head aim's button), the Display tab to 13 and the About
+//     tab to 10, the screen, 3D and Picture tabs to 15, the Room tab to 16,
+//     and the head locked screen tab to 18. Where the pass could not draw the
+//     pointer (its program would not build) the quads go over the models as
+//     they did, one more than without them: the bar to 15, 16 with the
+//     toast, the screen, 3D and Picture tabs to 17, the Room tab to 18 and
+//     the head locked screen tab to 20.
 // So a frame over the runtime's limit sheds, in this order, the toast, the
-// controller models, the hover ring, the cog button and the clock strip (see
-// nativeEndFrame), which brings every case above to 16 or under with the
+// controller models when the quads draw the pointer, the hover ring, the cog
+// button and the clock strip (see nativeEndFrame), and never the models
+// carrying the pointer, since the ray and the cursor would go with them, as
+// their own quads never go. That brings every case above to 16 or under with the
 // toast up. The head locked screen tab at its fullest, models and toast
-// included, is 21 and comes down to exactly 16; the head locked bar at its
-// fullest is 17 and comes down to 16.
+// included, is 19 with the models carrying the pointer and comes down to 16
+// shedding the toast, the hover ring and the cog button; 21 with the quads,
+// down to exactly 16 as before. The head locked bar at its fullest is 15
+// with the toast, and with the quads 17, down to 16.
 // Switching the 3D off only ever takes a layer away: both eyes are then one.
 // The keyboard sheds the bar furniture and adds only its panel and one ring,
 // so it comes to 9. The report sheet puts the settings panel away and brings
 // the keyboard up under it, so it is the keyboard's 9 and its own sheet: 10.
-// Each is one more with the controller models up.
+// Each is one fewer with the controller models up and carrying the pointer,
+// one more with the quads.
 // The exit prompt sheds the furniture too and adds its own sheet and the
 // button that opened it, so it comes to less again. The hand lock hint is a
 // modal the same way: it sheds the furniture and adds its sheet and the ring
 // on the button under the ray, which takes the hover ring's slot and so goes
 // with it, so the room, the glow, both eyes, the stats, the sheet, the ring,
-// ray and cursor: 9, with the models and the toast 11. A panel fading out
-// keeps the bar furniture down until it has gone, and one opening cuts any
-// other's fade short, so a fade never stacks two of these. The launch splash is two layers and all the frame carries while it is fully up; as it
-// fades the room, the glow, the eyes and the stats come up under it, five
+// ray and cursor: 9, with the models and the toast 9 (11 with the quads).
+// Round the viewer the toast goes under the models (pointerModelsOverToast),
+// out where the panel is, so a hand at arm's length is never covered by
+// something metres off; on a flat screen it is over them as before.
+// A panel fading out keeps the bar furniture down until it has gone, and one
+// opening cuts any other's fade short, so a fade never stacks two of these.
+// The launch splash is two layers and all the frame carries while it is
+// fully up; as it fades the room, the glow, the eyes and the stats come up under it, five
 // more, with no furniture and no toast, since neither input nor notices move
 // until it has gone.
 // Sized well past all that anyway: an overflow here is a smashed stack, and
@@ -74,6 +88,15 @@ _Static_assert(MARK_VALUES == COG_OPTION_COUNT, "a mark for every display tab ro
 // Every composition layer a frame can carry, on nativeEndFrame's stack for as
 // long as xrEndFrame needs them
 typedef struct {
+    // The picture round the viewer: the compositor's sphere, an eye a layer,
+    // or our own pass's projection
+    XrCompositionLayerEquirect2KHR immersiveEquirect[2];
+    XrCompositionLayerProjection immersiveProj;
+    XrCompositionLayerProjectionView immersiveViews[ROOM_EYES];
+    // The dim over the compositor's sphere while something is up over it,
+    // and the colour scale it fades by
+    XrCompositionLayerQuad immersiveDim;
+    XrCompositionLayerColorScaleBiasKHR immersiveDimScale;
     XrCompositionLayerProjection room;
     XrCompositionLayerProjectionView roomViews[ROOM_EYES];
     XrCompositionLayerQuad dimmer;
@@ -96,6 +119,8 @@ typedef struct {
     XrCompositionLayerQuad transport;
     XrCompositionLayerCylinderKHR transportCylinder;
     XrCompositionLayerQuad palette;
+    // The transport's dock over the palette's top edge round the viewer
+    XrCompositionLayerQuad dock;
     XrCompositionLayerQuad stickBadge;
     XrCompositionLayerQuad handle;
     XrCompositionLayerQuad envButton;
@@ -125,10 +150,15 @@ typedef struct {
     XrCompositionLayerQuad kbMark;
     XrCompositionLayerQuad beam;
     XrCompositionLayerQuad dot;
-    // The controller models, over the picture and the panels and under the
-    // beam and the dot
+    // The controller models, over the picture and the panels, with the beam
+    // and the dot drawn into them where they can be (xr_pointer_geom.h) and
+    // as the two quads above, over them, where not. Whether the layer went up
+    // this frame, and whether it carries the ray, which keeps it off the
+    // drop ladder as the ray's own quads are (OVERLAY_SLOT_MODELS_POINTER).
     XrCompositionLayerProjection models;
     XrCompositionLayerProjectionView modelViews[ROOM_EYES];
+    int modelsUp;
+    int modelsCarryPointer;
     XrCompositionLayerQuad toast;
     XrCompositionLayerQuad splashGround;
     XrCompositionLayerQuad splashSheet;
@@ -181,6 +211,9 @@ typedef struct {
     int roomOn;
     int headLocked;
     int eyeSwap;
+    // The distance the overlays size against: the screen's as placed, or the
+    // fixed panel's with the picture round the viewer
+    float placedDistM;
     // The bar and the two buttons beside it share a hover area, so reaching
     // for one keeps the others on screen rather than swapping them. A modal
     // takes it away on the very frame it opens: the hover is still on the
@@ -198,7 +231,9 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->groundContact) return OVERLAY_SLOT_GROUND_GLOW;
     if (layer == &layers->groundGrid) return OVERLAY_SLOT_GROUND_GRID;
     if (layer == &layers->stickBadge) return OVERLAY_SLOT_STICK_BADGE;
-    if (layer == &layers->models) return OVERLAY_SLOT_MODELS;
+    if (layer == &layers->models) {
+        return layers->modelsCarryPointer ? OVERLAY_SLOT_MODELS_POINTER : OVERLAY_SLOT_MODELS;
+    }
     if (layer == &layers->cogMark[COG_OPTION_COUNT]) return OVERLAY_SLOT_COG_HOVER;
     if (layer == &layers->cogButton) return OVERLAY_SLOT_COG_BUTTON;
     if (layer == &layers->cogClock) return OVERLAY_SLOT_COG_CLOCK;
@@ -213,7 +248,21 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->subtitleQuad || layer == &layers->subtitleCyl) {
         return OVERLAY_SLOT_SUBTITLE;
     }
+    if (layer == &layers->immersiveDim) return OVERLAY_SLOT_IMMERSIVE_DIM;
     return OVERLAY_SLOT_OTHER;
+}
+
+// Closes the frame's list up over the layers keep[] leaves out, in order
+static void keepLayers(FrameLayers* layers, const int* keep) {
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < layers->count; i++) {
+        if (keep[i]) {
+            layers->order[dst] = layers->order[i];
+            layers->slotKind[dst] = layers->slotKind[i];
+            dst++;
+        }
+    }
+    layers->count = dst;
 }
 
 // Adds a layer to the frame. One past the array would be a smashed stack, so a
@@ -612,6 +661,26 @@ static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     pushLayer(ctx, layers, &layers->palette);
 }
 
+// Round the viewer the bar's controls are on a strip over the palette's top
+// edge, in its plane, as wide as it and DOCK_TEX_H of its texels tall, so a
+// point on it is the palette's own px and a py above 0 (paletteFaceVMin). It
+// fades and grows with the palette, whose colour scale it shares.
+static void addDockLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (!immersiveDockShown(ctx)) {
+        return;
+    }
+    float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
+    float palW = paletteWidthM(&ctx->palette) * s;
+    float palH = paletteHeightM(&ctx->palette) * s;
+    float dockH = paletteDockHeightM(&ctx->palette) * s;
+    Vec3 up = { 0.0f, 0.5f * (palH + dockH), 0.0f };
+    const void* next = fadeNext(ctx, layers, FADE_SLOT_PALETTE, 1, ctx->palettePose.alpha);
+    quadLayer(&layers->dock, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+              ctx->dockSwapchain, DOCK_TEX_W, DOCK_TEX_H, view->space,
+              poseOffset(ctx->palettePose.pose, up), palW, dockH);
+    pushLayer(ctx, layers, &layers->dock);
+}
+
 // G1: Controller-attached stick badge (9 cm round disc, 256x256, local playback only).
 static void addStickBadgeLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!ctx->localMedia || !ctx->stickBadgeVisible || !ctx->stickBadgeArtReady
@@ -698,8 +767,8 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         // The swap toggle reroutes which half each eye sees. Any stereo
         // inversion bug found later is then depth or warp, not routing
         int half = viewCount == 2 && view->eyeSwap ? (1 - eye) : eye;
-        int x = view->stereo ? half * ctx->videoWidth : 0;
-        int w = ctx->videoWidth;
+        int x = view->stereo ? half * ctx->chainEyeW : 0;
+        int w = ctx->chainEyeW;
         // Both eyes share one chain, side by side, and the compositor's filter
         // reads a texel past the rectangle it is given, which at the seam is
         // the other eye's picture. Both ends come in by a texel, so the two
@@ -712,7 +781,7 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         subImage.imageRect.offset.x = x;
         subImage.imageRect.offset.y = 0;
         subImage.imageRect.extent.width = w;
-        subImage.imageRect.extent.height = ctx->videoHeight;
+        subImage.imageRect.extent.height = ctx->chainEyeH;
         subImage.imageArrayIndex = 0;
 
         XrEyeVisibility visibility = viewCount == 1 ? XR_EYE_VISIBILITY_BOTH :
@@ -750,14 +819,99 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         }
         else {
             XrCompositionLayerQuad* quad = &layers->video[eye];
-            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->videoWidth,
-                      ctx->videoHeight, view->space, view->screenPose, view->screenWidth,
+            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->chainEyeW,
+                      ctx->chainEyeH, view->space, view->screenPose, view->screenWidth,
                       view->screenHeight);
             quad->eyeVisibility = visibility;
             quad->subImage = subImage;
             pushLayer(ctx, layers, quad);
         }
     }
+}
+
+// The picture round the viewer, backmost and opaque, in place of the screen.
+// No sampling settings chained on: the layer is new to the runtimes this runs
+// on, and one that turned the chain down would cost the sphere for nothing.
+static void addImmersiveLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (ctx->imm.path == IMMERSIVE_PATH_MESH) {
+        if (immersiveProjectionLayer(ctx, &layers->immersiveProj, layers->immersiveViews)) {
+            pushLayer(ctx, layers, &layers->immersiveProj);
+        }
+        return;
+    }
+    int n = immersiveEquirectLayers(ctx, view->eyeSwap, layers->immersiveEquirect);
+    for (int i = 0; i < n; i++) {
+        pushLayer(ctx, layers, &layers->immersiveEquirect[i]);
+    }
+}
+
+_Static_assert(IMMERSIVE_DIM_ALPHA_BYTE == DIMMER_ALPHA_BYTE,
+               "the dim's depth is the dimmer art's alpha");
+
+// The dim's level for the frame, heading for what is up over the picture: the
+// input pass's word on whether something is up to point at, the notice
+// board's on whether a notice is. Straight back to none whenever the picture
+// is not round the viewer, so it never comes back dimmed.
+static void stepImmersiveDim(XrCtx* ctx, int imm, int64_t now) {
+    XrImmersive* im = &ctx->imm;
+    if (!imm) {
+        im->dimLevel = 0.0f;
+        im->dimLastNs = 0;
+        im->dimSaid = 0;
+        return;
+    }
+    int noticeUp = ctx->localMedia && ctx->toastArtReady && noticeShowing(&ctx->notices, now);
+    float target = immersiveDimTarget(im->uiShown, noticeUp);
+    int64_t dt = im->dimLastNs != 0 ? now - im->dimLastNs : 0;
+    im->dimLastNs = now;
+    im->dimLevel = immersiveDimStep(im->dimLevel, target, dt);
+    int said = target >= IMMERSIVE_DIM_UI ? 2 : (target > 0.0f ? 1 : 0);
+    if (said != im->dimSaid) {
+        LOGI("immersive dim %s (%s)", said == 2 ? "full" : (said == 1 ? "half" : "off"),
+             im->path == IMMERSIVE_PATH_MESH ? "own pass"
+             : (ctx->colorScaleSupported ? "quad, faded" : "quad, cut"));
+        im->dimSaid = said;
+    }
+}
+
+// The dim over the compositor's sphere: the dimmer art hung off the head
+// between the sphere and everything over it, faded by a colour scale where
+// the runtime has one and otherwise all or nothing (immersiveDimQuadScale).
+// Our own pass dims as it draws instead. Not a colour scale chained onto the
+// sphere's own layers: one the runtime turned down would count against the
+// sphere, and the sphere would be given up for a dim, while a quad behind a
+// colour scale is what every fade here already goes up as.
+static void addImmersiveDimLayer(XrCtx* ctx, FrameLayers* layers) {
+    XrImmersive* im = &ctx->imm;
+    if (im->path == IMMERSIVE_PATH_MESH || !ctx->dimmerArtReady
+            || ctx->dimmerSwapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    float scale = immersiveDimQuadScaleAt(im->dimLevel, immersiveDimDepth(ctx),
+                                          ctx->colorScaleSupported);
+    if (scale <= 0.0f) {
+        return;
+    }
+    const void* next = NULL;
+    if (scale < 1.0f) {
+        XrCompositionLayerColorScaleBiasKHR* cs = &layers->immersiveDimScale;
+        memset(cs, 0, sizeof(*cs));
+        cs->type = XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR;
+        // Every channel, the art's alpha being premultiplied
+        cs->colorScale.r = scale;
+        cs->colorScale.g = scale;
+        cs->colorScale.b = scale;
+        cs->colorScale.a = scale;
+        next = cs;
+    }
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+    pose.position.z = -IMMERSIVE_DIM_QUAD_DIST_M;
+    float side = immersiveDimQuadSizeM();
+    quadLayer(&layers->immersiveDim, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+              ctx->dimmerSwapchain, DIMMER_TEX, DIMMER_TEX, ctx->viewSpace, pose, side, side);
+    pushLayer(ctx, layers, &layers->immersiveDim);
 }
 
 // depth3d G4/G5a: optional screen-plane drop shadow (0 or 1 layer, default OFF) +
@@ -983,7 +1137,7 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
     overlayComputeSubtitleScreenContext(view->screenPose, view->headLocked, view->roomOn,
                                         head, view->screenWidth, view->aspect,
                                         ctx->screenRadius, view->screenCurved,
-                                        ctx->screenPlacedDistM,
+                                        view->placedDistM,
                                         &screenDist, &curFov, &vFov,
                                         &scrCenterElevDeg, &scrPitchDeg);
 
@@ -1103,6 +1257,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                           ctx->subtitleDepthAnimFlag, subDt,
                           &farPhiDeg, &popOutM);
         ctx->subtitleDepthAnimFlag = 0;
+        // Round the viewer they stay on the panel. The margin they keep over a
+        // 3d picture's content would bring them in from 8 m to about 6.5 and
+        // still clear nothing: it goes by the flat picture's depth, not by the
+        // film's own, whose near subjects can be nearer than the panel and
+        // are drawn over all the same, a known trade (IMMERSIVE_PANEL_DIST_M).
+        int imm = immersiveActive(ctx);
+        if (imm) {
+            popOutM = 0.0f;
+        }
 
         if (!overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
                                    ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
@@ -1112,8 +1275,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
             return;
         }
-        // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
-        float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
+        // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m).
+        // Not round the viewer: the panel is far but keeps its 50 degrees, so the text is
+        // already the size to the eye it is chosen at, and the floor would grow it by a fifth
+        float subScale = imm ? 1.0f : screenSubtitlePhysicalScale(curFov, screenDist);
         overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
     }
 
@@ -1190,11 +1355,13 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // picture, in front of it like the stats. In local playback Java controls its
 // visibility explicitly; in PC streaming it shows automatically whenever the
 // VR control bar is visible (view->barArea) AND whenever Java turns it on for
-// a red network-degradation warning (ctx->transportVisible).
+// a red network-degradation warning (ctx->transportVisible). Round the viewer
+// it stands down while the ray is on the palette, unless Java holds it up
+// (immersiveTransportShown).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!screenShowTransportLayer(ctx->localMedia,
                                   ctx->screenAdjustActive || ctx->dmZoneDrag.active,
-                                  ctx->transportVisible, view->barArea,
+                                  immersiveTransportShown(ctx), view->barArea,
                                   ctx->transportHasContent)
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
@@ -1775,8 +1942,10 @@ static void addKeyboardLayers(XrCtx* ctx, const FrameView* view, FrameLayers* la
 
 // The controller models' own projection layer, alpha blended over everything
 // in the room before it: a controller is nearer than the picture and the
-// panels, so it is drawn over them wherever the two cross. World locked, with
-// the poses its image was drawn from.
+// panels, so it is drawn over them wherever the two cross, and the palette
+// and the dock are in its depth so a hand behind them is hidden. World
+// locked, with the poses its image was drawn from, the ray and its dot in it
+// where the pass could draw them.
 static void addModelLayer(XrCtx* ctx, FrameLayers* layers) {
     if (!ctx->modelsShowing || !ctx->modelRendered || ctx->passthrough) {
         return;
@@ -1801,11 +1970,30 @@ static void addModelLayer(XrCtx* ctx, FrameLayers* layers) {
         projView->subImage.imageRect.extent.height = ctx->modelEyeHeight;
         projView->subImage.imageArrayIndex = 0;
     }
+    layers->modelsCarryPointer = ctx->modelImagePointer ? 1 : 0;
+    uint32_t before = layers->count;
     pushLayer(ctx, layers, models);
+    layers->modelsUp = layers->count > before;
+    if (!layers->modelsUp) {
+        layers->modelsCarryPointer = 0;
+    }
 }
 
-// The laser and the cursor at the end of it
-static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+// The ray, its dot and the near panels' depth this frame, from where the
+// input pass left the ray and the palette: worked out once, before the
+// models' pass, which draws them into its image where it can (xr_model.c,
+// xr_pointer_geom.h), and read again by the quads, which draw them where it
+// cannot (addPointerLayers)
+static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
+    PointerScene* sc = &ctx->pointerScene;
+    memset(sc, 0, sizeof(*sc));
+    sc->headPose.orientation.w = 1.0f;
+    sc->inHeadFrame = view->space == ctx->viewSpace;
+    sc->placed = !sc->inHeadFrame || ctx->headWorldPoseValid;
+    if (sc->inHeadFrame && ctx->headWorldPoseValid) {
+        sc->headPose = ctx->headWorldPose;
+    }
+
     // The beam goes when the ray is switched off, the hands' as well, unless
     // a panel is up or C5 screen adjust is active. Only the beam: the dot stays.
     int beamShown = rayDrawn(ctx->raySetting, ctx->rayFlipped,
@@ -1819,114 +2007,134 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
         ctx->rayDrawnSaid = beamShown;
     }
 
-    // Laser and cursor, submitted last so they sit over the picture. Two
-    // quad layers, so this costs no drawing at all: the art was uploaded
-    // once and the compositor places it from these poses.
     if (ctx->beamVisible && !ctx->beamGaze && ctx->pointerArtReady) {
         Vec3 start = { ctx->beamStart.x, ctx->beamStart.y, ctx->beamStart.z };
         Vec3 end = { ctx->beamEnd.x, ctx->beamEnd.y, ctx->beamEnd.z };
         Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         Vec3 along = vecSub(end, start);
-        float length = sqrtf(along.x * along.x + along.y * along.y + along.z * along.z);
-
-        Vec3 mid = { (start.x + end.x) * 0.5f, (start.y + end.y) * 0.5f,
-                     (start.z + end.z) * 0.5f };
-        Vec3 beamY = vecNorm(along);
-        Vec3 toHead = vecNorm(vecSub(head, mid));
-        Vec3 beamX = vecCross(beamY, toHead);
-        float sideLen = sqrtf(beamX.x * beamX.x + beamX.y * beamX.y + beamX.z * beamX.z);
-
-        // A quad has one orientation, so the ribbon is turned to face the
-        // head. Aimed nearly along the line of sight there is no such
-        // direction to find, and any perpendicular will do: the ribbon is
-        // edge on either way. This used to give up instead, which is why
-        // the ray vanished over the lower half of the screen.
-        if (sideLen < 0.15f) {
-            Vec3 up = { 0.0f, 1.0f, 0.0f };
-            beamX = vecCross(beamY, up);
-            sideLen = sqrtf(beamX.x * beamX.x + beamX.y * beamX.y + beamX.z * beamX.z);
-            if (sideLen < 0.15f) {
-                Vec3 side = { 1.0f, 0.0f, 0.0f };
-                beamX = vecCross(beamY, side);
-            }
-        }
-
+        float length = sqrtf(vecDot(along, along));
         int nearPalette = ctx->localMedia && ctx->paletteNearRayActive
                 && (ctx->hoverKind == HOVER_PALETTE || ctx->hoverKind == HOVER_PALETTE_DEADZONE);
         float minBeamLen = nearPalette ? 0.015f : 0.10f;
-        float drawBeamW = nearPalette ? (ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE) : ctx->beamWidth;
-
-        if (length > minBeamLen && beamShown && !ctx->beamDotOnly
-                && !(nearPalette && ctx->paletteHit.isPoke)) {
-            if (nearPalette) {
-                // Q8/S9 (§6.3): Orientation-independent near-ray beam — quad +X runs explicitly
-                // from start (hand) to end (panel tip) while the strip is Y-symmetric, so any
-                // runtime vertical texture flip leaves the hand->tip 10% fade bit-identical.
-                XrPosef beamPose;
-                float quadW = 0.0f, quadH = 0.0f;
-                paletteBuildNearBeamQuad(start, end, head, drawBeamW, &beamPose, &quadW, &quadH);
-                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                          ctx->pointerSwapchain, PTR_TEX_W, PTR_NEAR_BEAM_H, view->space,
-                          beamPose, quadW, quadH);
-                layers->beam.subImage.imageRect.offset.y = PTR_NEAR_BEAM_Y;
-            }
-            else {
-                beamX = vecNorm(beamX);
-                Vec3 beamZ = vecCross(beamX, beamY);
-                XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ),
-                                     { mid.x, mid.y, mid.z } };
-
-                quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                          ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
-                          drawBeamW, length);
-                layers->beam.subImage.imageRect.offset.y = 0;
-            }
-            pushLayer(ctx, layers, &layers->beam);
-        }
+        sc->start = start;
+        sc->end = end;
+        sc->head = head;
+        sc->nearPalette = nearPalette;
+        sc->beamWidthM = nearPalette ? ctx->beamWidth * PALETTE_NEAR_BEAM_WIDTH_SCALE
+                                     : ctx->beamWidth;
+        sc->beam = length > minBeamLen && beamShown && !ctx->beamDotOnly
+                && !(nearPalette && ctx->paletteHit.isPoke);
+        // The palette's near ray dims toward the panel as its strip of art
+        // does; any other comes in off the hand, runs at full light into the
+        // dot, and aimed at nothing fades out over its far end
+        sc->profile = nearPalette
+                ? pointerNearBeamProfile(length, PTR_NEAR_BEAM_START_FRAC,
+                                         PALETTE_NEAR_BEAM_TIP_ALPHA)
+                : pointerBeamProfile(length, ctx->beamFree,
+                                     ctx->localMedia && immersiveActive(ctx));
 
         // Cursor sits just off the surface facing the viewer, which works
         // on the cylinder as well as the flat screen. In G5b near-ray mode,
-        // the 0.6 cm dot sits flush on the palette plane on the same cursor layer.
+        // the 0.6 cm dot sits flush on the palette plane instead.
         if (!ctx->beamFree) {
-            XrPosef dotPose;
-            float dotSize;
+            sc->dot = 1;
             if (nearPalette && ctx->palettePose.visible) {
-                dotSize = PALETTE_NEAR_CURSOR_M;
-                Vec3 palNLocal = { 0.0f, 0.0f, 1.0f };
-                Vec3 palN = quatRotate(ctx->palettePose.pose.orientation, palNLocal);
-                dotPose.orientation = ctx->palettePose.pose.orientation;
-                dotPose.position.x = end.x + palN.x * 0.002f;
-                dotPose.position.y = end.y + palN.y * 0.002f;
-                dotPose.position.z = end.z + palN.z * 0.002f;
+                sc->paletteDot = 1;
+                sc->dotSizeM = PALETTE_NEAR_CURSOR_M;
+                sc->dotPose = pointerPaletteDotPose(end, ctx->palettePose.pose.orientation,
+                                                    PTR_PALETTE_DOT_LIFT_M);
             }
             else {
                 // C5: During screen adjust the cursor dot scales like a real physical object
                 // (1.5 cm at 2 m, min 0.35 deg); otherwise constant angular width.
                 Vec3 toHeadDot = vecSub(head, end);
                 float away = sqrtf(vecDot(toHeadDot, toHeadDot));
-                dotSize = (ctx->localMedia && ctx->screenAdjustActive)
+                sc->dotSizeM = (ctx->localMedia && ctx->screenAdjustActive)
                         ? pointerDotSizeAdjust(away) : pointerDotSize(away);
-                if (fabsf(dotSize - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
-                    LOGI("cursor dot %.1f cm across at %.2f m", dotSize * 100.0f, away);
-                    ctx->dotSizeSaid = dotSize;
+                if (fabsf(sc->dotSizeM - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
+                    LOGI("cursor dot %.1f cm across at %.2f m", sc->dotSizeM * 100.0f, away);
+                    ctx->dotSizeSaid = sc->dotSizeM;
                 }
-                Vec3 dotZ = vecNorm(toHeadDot);
-                Vec3 worldUp = { 0.0f, 1.0f, 0.0f };
-                Vec3 dotX = vecNorm(vecCross(worldUp, dotZ));
-                Vec3 dotY = vecCross(dotZ, dotX);
-                dotPose.orientation = quatFromBasis(dotX, dotY, dotZ);
-                dotPose.position.x = end.x + dotZ.x * 0.012f;
-                dotPose.position.y = end.y + dotZ.y * 0.012f;
-                dotPose.position.z = end.z + dotZ.z * 0.012f;
+                sc->dotPose = pointerDotPose(end, head, PTR_DOT_LIFT_M);
             }
-
-            quadLayer(&layers->dot, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
-                      ctx->pointerSwapchain, PTR_TEX_W, PTR_DOT_H, view->space, dotPose,
-                      dotSize, dotSize);
-            // The dot is the strip under the beam in the swapchain they share
-            layers->dot.subImage.imageRect.offset.y = PTR_BEAM_H;
-            pushLayer(ctx, layers, &layers->dot);
         }
+    }
+
+    // The palette, held or pinned, and the dock over it round the viewer:
+    // the panels near enough to have a hand behind them
+    int paletteUp = paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
+                                     ctx->paletteArtReady, ctx->palettePose.alpha)
+            && ctx->paletteSwapchain != XR_NULL_HANDLE;
+    if (sc->placed && pointerProxyShown(paletteUp, ctx->palettePose.alpha,
+                                        ctx->palettePose.dimFallback)) {
+        float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
+        float palW = paletteWidthM(&ctx->palette) * s;
+        float palH = paletteHeightM(&ctx->palette) * s;
+        sc->proxy[sc->proxyCount++] = pointerPaletteProxy(ctx->palettePose.pose, palW, palH,
+                                                          PALETTE_CORNER_PX, PALETTE_TEX_W);
+        if (immersiveDockShown(ctx)) {
+            float dockH = paletteDockHeightM(&ctx->palette) * s;
+            Vec3 up = { 0.0f, 0.5f * (palH + dockH), 0.0f };
+            sc->proxy[sc->proxyCount++] = pointerDockProxy(
+                    poseOffset(ctx->palettePose.pose, up), palW, dockH, DOCK_TEX_W, DOCK_TEX_H,
+                    DOCK_GAP_H, PTR_DOCK_CARD_RADIUS_PX);
+        }
+    }
+}
+
+// The laser and the cursor at the end of it as two quad layers, over the
+// models' layer, where that layer does not draw them itself
+static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    const PointerScene* sc = &ctx->pointerScene;
+    if (pointerInModels(layers->modelsUp, layers->modelsCarryPointer)) {
+        return;
+    }
+
+    // Submitted last so they sit over the picture. Two quad layers, so this
+    // costs no drawing at all: the art was uploaded once and the compositor
+    // places it from these poses.
+    if (sc->beam) {
+        if (sc->nearPalette) {
+            // Q8/S9 (§6.3): Orientation-independent near-ray beam — quad +X runs explicitly
+            // from start (hand) to end (panel tip) while the strip is Y-symmetric, so any
+            // runtime vertical texture flip leaves the hand->tip 10% fade bit-identical.
+            XrPosef beamPose;
+            float quadW = 0.0f, quadH = 0.0f;
+            paletteBuildNearBeamQuad(sc->start, sc->end, sc->head, sc->beamWidthM, &beamPose,
+                                     &quadW, &quadH);
+            quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->pointerSwapchain, PTR_TEX_W, PTR_NEAR_BEAM_H, view->space,
+                      beamPose, quadW, quadH);
+            layers->beam.subImage.imageRect.offset.y = PTR_NEAR_BEAM_Y;
+        }
+        else {
+            // A quad has one orientation, so the ribbon is turned to face the
+            // head (pointerBeamSide). This used to give up looking along the
+            // line of sight, which is why the ray vanished over the lower half
+            // of the screen.
+            Vec3 along = vecSub(sc->end, sc->start);
+            float length = sqrtf(vecDot(along, along));
+            Vec3 mid = { (sc->start.x + sc->end.x) * 0.5f, (sc->start.y + sc->end.y) * 0.5f,
+                         (sc->start.z + sc->end.z) * 0.5f };
+            Vec3 beamY = vecNorm(along);
+            Vec3 beamX = pointerBeamSide(sc->start, sc->end, sc->head);
+            Vec3 beamZ = vecCross(beamX, beamY);
+            XrPosef beamPose = { quatFromBasis(beamX, beamY, beamZ), { mid.x, mid.y, mid.z } };
+            quadLayer(&layers->beam, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                      ctx->pointerSwapchain, PTR_TEX_W, PTR_BEAM_H, view->space, beamPose,
+                      sc->beamWidthM, length);
+            layers->beam.subImage.imageRect.offset.y = 0;
+        }
+        pushLayer(ctx, layers, &layers->beam);
+    }
+
+    if (sc->dot) {
+        quadLayer(&layers->dot, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+                  ctx->pointerSwapchain, PTR_TEX_W, PTR_DOT_H, view->space, sc->dotPose,
+                  sc->dotSizeM, sc->dotSizeM);
+        // The dot is the strip under the beam in the swapchain they share
+        layers->dot.subImage.imageRect.offset.y = PTR_BEAM_H;
+        pushLayer(ctx, layers, &layers->dot);
     }
 }
 
@@ -1938,6 +2146,7 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // eye.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
                           float screenViewerDistM) {
+    int imm = immersiveActive(ctx);
     int dmActive = ctx->localMedia && ctx->lastDanmakuAvoidance.active;
     int dmEffPos = ctx->lastDanmakuAvoidance.effectivePos;
     float dmTopElev = ctx->lastDanmakuAvoidance.topElevDeg;
@@ -1972,7 +2181,9 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
         XrPosef pose;
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
-        float dist = screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
+        // Sized by its angles, so out at the panel it is as big to the eye
+        float dist = imm ? immersiveUiDistM(ctx)
+                         : screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
         pose.position.y = dist * tanf(readoutElevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
@@ -1993,8 +2204,12 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
     int toastVisible = (level > 0.0f && ctx->toastArtReady
             && ctx->toastDrawnKind != TOAST_SCREEN_READOUT
             && ctx->toastDrawnKind != TOAST_DMZONE_READOUT) ? 1 : 0;
-    float toastDist = screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
-    float toastW = TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
+    // Round the viewer as far as the panel, the eyes staying where the picture
+    // has them, and the same size to the eye
+    float toastDist = imm ? immersiveUiDistM(ctx)
+                          : screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
+    float toastW = imm ? immersiveHeadUiWidthM(TOAST_W_M, TOAST_DISTANCE_M, toastDist)
+                       : TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
     float toastH = toastW * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
     float toastHalfH = atanf((toastH * 0.5f) / toastDist) * (180.0f / (float)M_PI);
     float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
@@ -2063,7 +2278,14 @@ static int splashWaiting(XrCtx* ctx) {
     if (!ctx->panelArtArrived) {
         waiting |= SPLASH_WAIT_PANELS;
     }
-    int style = roomEffective(ctx);
+    // Whether the picture goes round the viewer or on the screen, which a file
+    // whose shape only its tracks say is not known at once
+    if (immersivePictureHidden(ctx)) {
+        waiting |= SPLASH_WAIT_SHAPE;
+    }
+    // A room is not drawn under a picture round the viewer, so it is not
+    // waited on either
+    int style = immersiveActive(ctx) ? 0 : roomEffective(ctx);
     if (style > 0 && !ctx->roomFailed
             && !(ctx->roomRendered && ctx->roomBuiltStyle == style)) {
         waiting |= SPLASH_WAIT_ROOM;
@@ -2080,13 +2302,16 @@ static int splashWaiting(XrCtx* ctx) {
 // The line that says when the splash went and why: the floor, everything
 // being ready, or the ceiling with whatever it was still waiting on
 static void logSplashLift(XrCtx* ctx) {
-    static const char* const NAMES[3] = { "panels", "room", "depth model" };
+    static const char* const NAMES[SPLASH_WAIT_KINDS] = {
+        "panels", "room", "depth model", "picture's shape"
+    };
     long upMs = (long)((ctx->splash.liftNs - ctx->splash.firstNs) / 1000000L);
-    char parts[160];
+    char parts[200];
     parts[0] = '\0';
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < SPLASH_WAIT_KINDS; i++) {
         int wanted = i == 0 || (i == 1 && roomEffective(ctx) > 0)
-                || (i == 2 && ctx->stereoMode == DEPTH_MODE_MODEL);
+                || (i == 2 && ctx->stereoMode == DEPTH_MODE_MODEL)
+                || (i == 3 && ctx->imm.holdSeen);
         if (!wanted) {
             continue;
         }
@@ -2114,8 +2339,10 @@ static void stepSplash(XrCtx* ctx, int64_t now) {
     }
     int waiting = splashWaiting(ctx);
     if (ctx->splash.firstNs != 0) {
-        int bits[3] = { SPLASH_WAIT_PANELS, SPLASH_WAIT_ROOM, SPLASH_WAIT_DEPTH };
-        for (int i = 0; i < 3; i++) {
+        int bits[SPLASH_WAIT_KINDS] = {
+            SPLASH_WAIT_PANELS, SPLASH_WAIT_ROOM, SPLASH_WAIT_DEPTH, SPLASH_WAIT_SHAPE
+        };
+        for (int i = 0; i < SPLASH_WAIT_KINDS; i++) {
             if (ctx->splashReadyMs[i] < 0 && !(waiting & bits[i])) {
                 ctx->splashReadyMs[i] = (int)((now - ctx->splash.firstNs) / 1000000L);
             }
@@ -2442,6 +2669,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     ctx->prefCurvature = curvature;
     pollCaptureRequest(ctx);
     propFlag(PROP_PASSTHROUGH, &ctx->passthrough);
+    // Java's switch for a picture round the viewer, taken before anything
+    // below asks whether it is up. Up, it fills the view, so the cameras have
+    // nothing to show through.
+    immersiveFrameStep(ctx, newFrame ? 1 : 0, endFrameEnterNs);
+    int imm = immersiveActive(ctx);
+    // A new file's picture, held back until its shape is known
+    int pictureHidden = immersivePictureHidden(ctx);
+    if (imm) {
+        ctx->passthrough = 0;
+    }
+    // Ahead of our own pass, which draws with it
+    stepImmersiveDim(ctx, imm, endFrameEnterNs);
     // The panel first, then the debug property over the top of it, so a blind
     // A/B still wins whatever the panel was left on
     if (ctx->panelSeparation >= 0.0f) {
@@ -2485,21 +2724,21 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Lazily upgrade a local 2D single-wide swapchain to double-wide when 3D or
     // SBS/OU is turned on mid-session, BEFORE acquiring or drawing the frame.
     int depthGaveUpNow = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
-    int wantStereoChain = paletteNeedStereoSwapchain(
+    int wantStereoChain = !imm && paletteNeedStereoSwapchain(
             ctx->localMedia, ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
             depthGaveUpNow);
-    if (wantStereoChain && !ctx->swapchainStereo && ctx->shouldRender) {
-        ensureVideoSwapchainStereo(ctx);
-    }
+    // Round the viewer, the chain the sphere wants (the decoded frame's own
+    // size, single wide); back on the screen, the session's again
+    syncVideoSwapchainShape(ctx, imm, wantStereoChain);
 
     // Resolve actual screen placement BEFORE warping so S4 safe disparity clamping
     // uses this frame's exact screen width W and viewer distance D.
     FrameView view;
-    view.aspect = paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
-                                              ctx->stereoSourceFormat);
+    view.aspect = screenHOverW(ctx);
     view.stereo = ctx->swapchainStereo && wantStereoChain;
-    // The held room's, across a switch, so the picture stays on the wall drawn
-    int roomStyle = roomPlaced(ctx);
+    // The held room's, across a switch, so the picture stays on the wall drawn.
+    // Round the viewer there is no wall, and the room comes back as it was.
+    int roomStyle = imm ? 0 : roomPlaced(ctx);
     view.roomOn = roomStyle > 0;
     view.headLocked = headLocked;
     view.eyeSwap = eyeSwap;
@@ -2564,6 +2803,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     else {
         ctx->screenViewDist.valid = 0;
     }
+    view.placedDistM = ctx->screenPlacedDistM;
+    // Round the viewer the screen is not drawn, and what goes against it (the
+    // subtitles, the bar, the panels) goes against a panel of its own at a
+    // fixed, comfortable distance and size, whatever 巨幕 or a room had the
+    // screen at. The screen's own placement is left as it was, for after.
+    if (imm) {
+        view.screenPose = immersivePanelPose(ctx, view.headLocked);
+        view.screenWidth = immersiveUiPanelWidthM(ctx);
+        view.screenHeight = view.screenWidth * view.aspect;
+        view.curve = 0.0f;
+        view.screenCurved = 0;
+        view.placedDistM = immersiveUiDistM(ctx);
+    }
     float effScreenWidthM = view.screenCurved
             ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
             : view.screenWidth;
@@ -2625,7 +2877,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             && ctx->stereoLive
             && ctx->stereoSourceFormat == STEREO_SRC_AUTO
             && ctx->depthModelGlReady
-            && !depthGaveUpNow;
+            && !depthGaveUpNow
+            && !imm;
     int64_t selectStartNs = nowNs();
     syncDepthAlignState(ctx, stereoModelActive, alignNowNs);
     int alignUseRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
@@ -2637,7 +2890,31 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // A switch of the 3D redraws the frame already latched, since the decoder
     // sends nothing while the picture stands still
     int redraw = ctx->warpRedraw && ctx->everRendered;
-    if (alignUseRing && ctx->shouldRender) {
+    if (imm && ctx->imm.path == IMMERSIVE_PATH_MESH) {
+        // Our own sphere pass draws each eye's view every display frame,
+        // straight from the latched frame, so the flat picture's pass has
+        // nothing to do. Its redraw stays asked for, for when it is back.
+        selectWallNs = nowNs() - selectStartNs;
+        if (ctx->shouldRender) {
+            int64_t startNs = nowNs();
+            float texMatrix[16];
+            (*env)->GetFloatArrayRegion(env, texMatrixArr, 0, 16, texMatrix);
+            if (newFrame) {
+                ctx->imm.meshSawVideo = 1;
+            }
+            if (immersiveRender(ctx, texMatrix, eyeSwap ? 1 : 0)) {
+                didWarp = 1;
+                warpWallNs = nowNs() - startNs;
+                if (newFrame) {
+                    didNewVideoFrame = 1;
+                }
+                if (ctx->imm.meshSawVideo) {
+                    ctx->everRendered = 1;
+                }
+            }
+        }
+    }
+    else if (alignUseRing && ctx->shouldRender) {
         DepthAlignDecision dec;
         depthAlignSelectPresentAt(&ctx->alignRing, alignNowNs,
                                   ctx->predictedDisplayMonoNs, ctx->displayPeriodNs, &dec);
@@ -2701,7 +2978,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             int glowOn;
             float glowLevel;
             ambiEffective(ctx, &glowOn, &glowLevel);
-            int sampled = glowOn || roomEffective(ctx) > 0;
+            int sampled = glowOn || (roomEffective(ctx) > 0 && !imm);
             if (sampled && ctx->ambiBarDetect) {
                 finishAmbiBarDetect(ctx);
                 if (++ctx->ambiBarCounter >= AMBI_BAR_PERIOD) {
@@ -2750,7 +3027,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     }
     // The controller models on every frame, a new picture or not, since a
     // controller moves on its own. After the warp, so the picture never
-    // waits on them.
+    // waits on them. The ray and the near panels first, which the pass draws
+    // with them and the quads read again if it cannot.
+    buildPointerScene(ctx, &view);
     if (ctx->shouldRender && ctx->everRendered) {
         renderControllerModels(ctx);
     }
@@ -2766,8 +3045,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         // B2/M1: Use the held viewing distance (screenViewDistStep: the head's, through its
         // sway) for a stable angular layout, while passing the real viewer distance so the
         // 1.50 m comfort floor is always held.
-        float refDist = ctx->screenPlacedDistM >= 0.25f
-                ? ctx->screenPlacedDistM : viewerDistForClamp;
+        float refDist = view.placedDistM >= 0.25f ? view.placedDistM : viewerDistForClamp;
         float viewerDist = viewerDistForClamp;
         float curFov = screenFovFromPlacement(view.screenWidth, refDist, ctx->screenRadius,
                                               view.screenCurved);
@@ -2831,14 +3109,27 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         overlayResolveSubtitleBelowPlacement(&subCfg, &subLay);
 
         int64_t dmStartNs = nowNs();
-        danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
-                          ctx->screenRadius, view.screenCurved,
-                          view.roomOn, roomMaxW,
-                          curFov, curVFov, refDist, viewerDist, scrCenterElevDeg, scrPitchDeg,
-                          subLay.belowReserveDeg,
-                          view.headLocked, view.space,
-                          dimmerAlpha, inRoomOrVoid, outlineOverride,
-                          dmDt, frameNs, view.stereo);
+        if (!imm) {
+            danmakuRenderEyes(ctx, view.screenPose, view.screenWidth, view.screenHeight,
+                              ctx->screenRadius, view.screenCurved,
+                              view.roomOn, roomMaxW,
+                              curFov, curVFov, refDist, viewerDist, scrCenterElevDeg,
+                              scrPitchDeg, subLay.belowReserveDeg,
+                              view.headLocked, view.space,
+                              dimmerAlpha, inRoomOrVoid, outlineOverride,
+                              dmDt, frameNs, view.stereo);
+        }
+        else {
+            // Round the viewer the comments stay down: a band across the
+            // picture there would sit over whatever the viewer turns to, and
+            // in a stereo picture at a depth that fights it. The subtitles
+            // keep their place, on the 16:9 panel nobody sees, below the
+            // middle where the screen would be.
+            ctx->danmaku.zoneActive = 0;
+            ctx->danmaku.drawnEyes = 0;
+            ctx->danmaku.drawnSurroundProj = 0;
+            ctx->danmaku.drawnShadow = 0;
+        }
         dmWallNs = nowNs() - dmStartNs;
 
         // Compute unified avoidance inputs (including manual SURROUND projected per column onto
@@ -2972,23 +3263,51 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     FrameLayers layers;
     layers.count = 0;
+    layers.modelsUp = 0;
+    layers.modelsCarryPointer = 0;
     setLayerSettings(ctx, &layers);
+    int toastAdded = 0;
 
     // Behind the splash while it is fully up there is nothing to see, so
     // nothing else goes up with it
-    if (!splashUp) {
+    if (!splashUp && !imm) {
         addRoomLayer(ctx, &view, &layers);
         addDimmerLayer(ctx, &view, &layers);
         addGroundRefLayer(ctx, &view, &layers);
-        addGlowLayer(ctx, &view, &layers);
+        if (!pictureHidden) {
+            addGlowLayer(ctx, &view, &layers);
+        }
     }
+    // Only the sphere's own layers, so what xrEndFrame says can be put down
+    // to them
+    ctx->imm.layersSubmitted = 0;
+    ctx->imm.sphereAlone = 0;
+    uint32_t sphereFrom = 0;
+    uint32_t sphereTo = 0;
     if (!splashUp && ctx->everRendered && ctx->shouldRender) {
-        addVideoLayers(ctx, &view, &layers);
-        addDanmakuLayers(ctx, &view, &layers);
+        if (pictureHidden) {
+            // Nothing of the picture until its shape is known
+        }
+        else if (imm) {
+            sphereFrom = layers.count;
+            addImmersiveLayers(ctx, &view, &layers);
+            sphereTo = layers.count;
+            // Over the sphere and under everything else; outside its span, so
+            // a probe of the sphere alone goes up undimmed
+            if (sphereTo > sphereFrom) {
+                addImmersiveDimLayer(ctx, &layers);
+            }
+        }
+        else {
+            addVideoLayers(ctx, &view, &layers);
+            addDanmakuLayers(ctx, &view, &layers);
+        }
         addSubtitleLayer(ctx, &view, &layers, frameNs);
         addOverlayLayer(ctx, &view, &layers);
         addTransportLayer(ctx, &view, &layers);
-        addHandleLayer(ctx, &view, &layers);
+        if (!imm) {
+            addHandleLayer(ctx, &view, &layers);
+        }
         addBarButtonLayers(ctx, &view, &layers);
         addExitPromptLayer(ctx, &view, &layers);
         addPickerLayers(ctx, &view, &layers);
@@ -2997,36 +3316,54 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         addHandHintLayers(ctx, &view, &layers);
         addKeyboardLayers(ctx, &view, &layers);
         addPaletteLayer(ctx, &view, &layers);
+        addDockLayer(ctx, &view, &layers);
+        // Round the viewer the toast is out at the panel's distance, past
+        // the hands and every end the ray has there, so they go over it: laid
+        // over them it covered a hand at arm's length with something metres
+        // off (pointerModelsOverToast)
+        if (pointerModelsOverToast(imm)) {
+            addToastLayer(ctx, &layers, frameNs, viewerDistForClamp);
+            toastAdded = 1;
+        }
         addModelLayer(ctx, &layers);
         addStickBadgeLayer(ctx, &view, &layers);
         addPointerLayers(ctx, &view, &layers);
     }
-    // Over everything in the scene, since it hangs off the eyes, but under
-    // the splash, which keeps it back until it has gone
-    addToastLayer(ctx, &layers, frameNs, viewerDistForClamp);
+    // Over everything in the scene, since it hangs off the eyes 0.8 m out,
+    // but under the splash, which keeps it back until it has gone
+    if (!toastAdded) {
+        addToastLayer(ctx, &layers, frameNs, viewerDistForClamp);
+    }
     // Last, so it is in front of everything
     addSplashLayers(ctx, &layers, frameNs);
 
+    // The frame after one the compositor turned down with the sphere in goes
+    // up with the sphere alone, to tell whether it was the sphere's doing: for
+    // that one frame the panels go, not the picture. Everything else was drawn
+    // as ever and only left out of the list, so none of it falls behind; the
+    // dim over the sphere goes with the rest (overlayKeepSphereAlone).
+    int keep[FRAME_MAX_LAYERS];
+    if (sphereTo > sphereFrom && ctx->imm.layersSubmitted > 0
+            && immersiveSphereAloneWanted(ctx)) {
+        overlayKeepSphereAlone(layers.slotKind, (int)layers.count, (int)sphereFrom,
+                               (int)sphereTo, keep);
+        keepLayers(&layers, keep);
+        ctx->imm.sphereAlone = 1;
+    }
+
     // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
-    // the shared host-tested production drop ladder: toast -> models -> cogHover ->
-    // cogButton -> cogClock -> danmaku. Never let xrEndFrame receive > 16 layers.
+    // the shared host-tested production drop ladder: toast -> immersive dim ->
+    // models -> cogHover -> cogButton -> cogClock -> danmaku -> ... -> stick
+    // badge. The ray is never dropped, as its own quads or in the models'
+    // layer carrying it. Never let xrEndFrame receive > 16 layers.
     int effectiveLimit = ctx->maxLayerCount;
     if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
         effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
     }
-    int keep[FRAME_MAX_LAYERS];
     int keptCount = overlayApplyLayerBudget(layers.slotKind, (int)layers.count,
                                             effectiveLimit, keep);
     if (keptCount < (int)layers.count) {
-        uint32_t dst = 0;
-        for (uint32_t i = 0; i < layers.count; i++) {
-            if (keep[i]) {
-                layers.order[dst] = layers.order[i];
-                layers.slotKind[dst] = layers.slotKind[i];
-                dst++;
-            }
-        }
-        layers.count = dst;
+        keepLayers(&layers, keep);
     }
 
     // Said once and only once, since a frame that crowds the limit is usually
@@ -3040,7 +3377,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     endInfo.layerCount = layers.count;
     endInfo.layers = layers.order;
     int64_t xrEndStartNs = nowNs();
-    checkXr(xrEndFrame(ctx->session, &endInfo), "xrEndFrame");
+    XrResult endRes = xrEndFrame(ctx->session, &endInfo);
+    checkXr(endRes, "xrEndFrame");
+    immersiveFrameEnded(ctx, endRes);
     int64_t xrEndDoneNs = nowNs();
 
     // Drain all render-context GPU timer queries (warp, room, depth, danmaku, other)

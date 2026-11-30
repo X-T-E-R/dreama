@@ -33,6 +33,29 @@ static ScreenInputFrame baseFrame(int64_t nowNs, float dt) {
     return f;
 }
 
+// Lets a stick adjust that was just let go of glide to rest: frames of f->dt with the trigger /
+// grip as the test left them. Returns how many frames saved it, counting the one already in
+// res (one is right: on the frame it comes to rest), or -1 if it never came to rest.
+static int glideToRest(ScreenInputState* st, ScreenInputFrame* f, ScreenInputResult* res) {
+    int saves = res->adjustSaved ? 1 : 0;
+    float dt = f->dt > 0.0f ? f->dt : 1.0f / 72.0f;
+    for (int i = 0; i < 2000 && res->adjustGliding; i++) {
+        f->nowNs += (int64_t)(dt * 1e9f);
+        f->dt = dt;
+        screenInputStep(st, f, res);
+        if (res->adjustSaved) {
+            saves++;
+        }
+    }
+    return res->adjustGliding ? -1 : saves;
+}
+
+// How far the stick moves an axis in t seconds of holding it at rate cmd from rest: the ramp
+// (SCREEN_ADJUST_RAMP_TAU_S) leaves it rate x tau behind the instant response
+static float rampTravel(float cmd, float t) {
+    return cmd * (t - SCREEN_ADJUST_RAMP_TAU_S * (1.0f - expf(-t / SCREEN_ADJUST_RAMP_TAU_S)));
+}
+
 static void testInchesAndNorms(void) {
     // Exact spec §6.12 worked examples
     CHECK(screenDiagonalInches(50.0f, 3.0f) == 126);
@@ -46,11 +69,12 @@ static void testInchesAndNorms(void) {
     CHECK(screenSizePresetIndex(80.0f) == SCREEN_PRESET_GIANT);
     CHECK(screenSizePresetIndex(54.0f) == SCREEN_PRESET_NONE);
 
-    // Log distance scale (C2: 0.5..12.0 m) and linear size scale (30..90 deg) endpoints & detents
+    // Log distance scale (C2: 0.5..40 m) and linear size scale (30..90 deg) endpoints & detents
     CHECK_NEAR(screenDistNorm(0.5f), 0.0f, 1e-5);
-    CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-5);
-    CHECK_NEAR(screenDistNorm(sqrtf(0.5f * 12.0f)), 0.5f, 1e-5); // geometric midpoint of 0.5..12
-    CHECK_NEAR(screenDistNorm(SCREEN_DIST_COMFORT_M), logf(2.4f) / logf(24.0f), 1e-5); // 0.2755
+    CHECK_NEAR(screenDistNorm(40.0f), 1.0f, 1e-5);
+    CHECK_NEAR(screenDistNorm(sqrtf(0.5f * 40.0f)), 0.5f, 1e-5); // geometric midpoint of 0.5..40
+    CHECK_NEAR(screenDistNorm(SCREEN_DIST_COMFORT_M), logf(2.4f) / logf(80.0f), 1e-5); // 0.1998
+    CHECK_NEAR(screenDistNorm(SCREEN_GIANT_DIST_M), logf(60.0f) / logf(80.0f), 1e-5); // 0.934
     CHECK_NEAR(screenSizeNorm(30.0f), 0.0f, 1e-5);
     CHECK_NEAR(screenSizeNorm(60.0f), 0.5f, 1e-5);
     CHECK_NEAR(screenSizeNorm(90.0f), 1.0f, 1e-5);
@@ -309,7 +333,7 @@ static void testRules1And2ClickVsControl(void) {
     CHECK(res.playPause == 1);
 
     // F4(d): stick leaving deadzone (0.30 > 0.25) while trigger held on screen immediately enters adjust
-    // and saves on release without triggering playPause!
+    // and saves once it has come to rest after the release, without triggering playPause!
     f = baseFrame(MS(3000), 0.016f);
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
@@ -322,7 +346,8 @@ static void testRules1And2ClickVsControl(void) {
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    CHECK(res.playPause == 0);
+    CHECK(glideToRest(&st, &f, &res) == 1);
     CHECK(res.playPause == 0);
 }
 
@@ -352,13 +377,20 @@ static void testRules3And4And6AdjustAndHint(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.adjustActive == 1);
 
-    // Release saves and does NOT toggle play/pause
+    // Release glides to rest, then saves, and does NOT toggle play/pause; the bar stays
+    // hidden until the screen has stopped
     f.nowNs = MS(1150);
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustSaved == 0);
     CHECK(res.adjustActive == 0);
+    CHECK(res.adjustGliding == 1);
+    CHECK(res.hideControlBar == 1);
+    CHECK(res.playPause == 0);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.hideControlBar == 0);
     CHECK(res.playPause == 0);
 
     // Rule 4 (G1): hold >= 350 ms without stick push -> old text hint toast is replaced by
@@ -405,7 +437,7 @@ static void testRules3And4And6AdjustAndHint(void) {
     f.triggerDown = 0;
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    CHECK(glideToRest(&st, &f, &res) == 1);
 
     // Rule 6: ray leaves screen before adjust begins -> cancels, release does not pause
     f = baseFrame(MS(4000), 0.016f);
@@ -480,11 +512,13 @@ static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.adjustActive == 1);
     CHECK(res.distM > 3.5f);
+    CHECK_NEAR(res.distM, 3.0f * expf(rampTravel(logf(SCREEN_DIST_LOG_RATE), 0.5f)), 1e-3f);
     CHECK(res.fovDeg < 60.0f); // visibly shrinks as it recedes!
     CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), origPhysW, 1e-3f);
     CHECK(screenDiagonalInches(res.fovDeg, res.distM) == origInches);
 
     // Pull back (-Y) moves closer and grows angular size back at the SAME physical width!
+    // (the half second turns the push around through the ramp, so it lands short of 3 m)
     float distAfterPush = res.distM;
     float fovAfterPush = res.fovDeg;
     f.nowNs = MS(2000);
@@ -493,13 +527,24 @@ static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.distM < distAfterPush);
     CHECK(res.fovDeg > fovAfterPush);
-    CHECK_NEAR(res.distM, 3.0f, 1e-3f);
-    CHECK_NEAR(res.fovDeg, 60.0f, 1e-2f);
+    CHECK(res.distM > 3.0f && res.distM < 3.3f);
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), origPhysW, 1e-3f);
+    // Another half second pulling brings it well inside 3 m, at the same physical width
+    f.nowNs = MS(2500);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.distM < 2.6f);
+    CHECK(res.fovDeg > 60.0f);
     CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), origPhysW, 1e-3f);
 
     // 2. Simultaneous X and Y act together (no Rule 7 axis lock!)
-    f.nowNs = MS(2200);
-    f.dt = 0.2f;
+    screenInputInit(&st);
+    f = baseFrame(MS(2200), 0.1f);
+    f.curFovDeg = 60.0f;
+    f.curDistM = 3.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(2600);
+    f.dt = 0.4f;
     f.rStickX = 1.0f; // bigger
     f.rStickY = 1.0f; // farther
     screenInputStep(&st, &f, &res);
@@ -515,14 +560,15 @@ static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
     screenInputStep(&st, &f, &res);
     f.nowNs = MS(3100);
     f.dt = 0.5f;
-    f.rStickX = 0.625f; // (0.625 - 0.25) / 0.75 = 0.5 -> 0.5^2 = 0.25 -> 24 * 0.25 * 0.5 = +3.0 deg
+    f.rStickX = 0.625f; // (0.625 - 0.25) / 0.75 = 0.5 -> 0.5^2 = 0.25 -> 24 * 0.25 = 6 deg/s
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.fovDeg, 53.0f, 1e-3f);
+    CHECK_NEAR(res.fovDeg, 50.0f + rampTravel(6.0f, 0.5f), 1e-3f); // 52.40: 3 deg less the ramp
     CHECK_NEAR(res.distM, 3.0f, 1e-5f);
 
-    // 4. Full-deflection speeds (F4e):
-    //    - Size: 30 deg -> 90 deg in exact 2.5 s (24.0 deg/s)
+    // 4. Full-deflection speeds (F4e), after the ramp (0.1 s time constant: 95% of the rate
+    //    by 0.3 s, and from then on 0.1 s behind where the instant response would be):
+    //    - Size: 30 deg -> 90 deg at 24.0 deg/s, so 2.5 s of it plus the 0.1 s the ramp costs
     screenInputInit(&st);
     f = baseFrame(MS(4000), 0.1f);
     f.curFovDeg = 30.0f;
@@ -534,8 +580,16 @@ static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
         f.dt = 0.1f;
         f.rStickX = 1.0f;
         screenInputStep(&st, &f, &res);
+        if (step == 3) {
+            CHECK(st.sizeMotion.vel > 0.95f * SCREEN_FOV_SPEED_DEG_S); // full rate by 0.3 s
+            CHECK(st.sizeMotion.vel < SCREEN_FOV_SPEED_DEG_S);
+        }
     }
-    CHECK_NEAR(res.fovDeg, 90.0f, 1e-3f);
+    CHECK_NEAR(res.fovDeg, 90.0f - SCREEN_FOV_SPEED_DEG_S * SCREEN_ADJUST_RAMP_TAU_S, 1e-3f);
+    f.nowNs = MS(6600);
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.fovDeg, 90.0f, 1e-4f);
+    CHECK(res.hapticEvent == SCREEN_HAPTIC_LIMIT);
 
     //    - Distance: log rate 1.7411011f covers 4x (e.g. 1.5->6 m or 2->8 m) in 2.5 s;
     //      starting at 90 deg @ 2.0 m reaches 30 deg angular limit at D = 2/tan(15 deg) = 7.4641 m in ~2.37 s!
@@ -546,10 +600,11 @@ static void testF4SimultaneousAxesConstantPhysicalWidthAndSquaredCurve(void) {
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
     f.nowNs = MS(8250);
-    f.dt = 1.25f; // half of 2.5 s -> exact 2.0x distance (2.0 -> 4.0 m)
+    f.dt = 1.25f; // half of 2.5 s -> 2.0x distance (2.0 -> 4.0 m), less the ramp
     f.rStickY = 1.0f;
     screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.distM, 4.0f, 1e-3f);
+    CHECK_NEAR(res.distM, 2.0f * expf(rampTravel(logf(SCREEN_DIST_LOG_RATE), 1.25f)), 1e-3f);
+    CHECK(res.distM > 3.7f && res.distM < 3.8f);
     CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), screenFlatWidth(90.0f, 2.0f), 1e-3f);
 }
 
@@ -684,13 +739,17 @@ static void testRules9And10And12(void) {
     f.rStickX = 0.95f;
     screenInputStep(&st, &f, &res);
     CHECK(res.adjustActive == 1);
-    // Release trigger while X is STILL 0.95 -> saves, zero seek!
+    // Release trigger while X is STILL 0.95 -> glides to rest and saves, zero seek!
     f.nowNs = MS(1100);
     f.triggerDown = 0;
     f.rStickX = 0.95f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
     CHECK(res.adjustActive == 0);
+    CHECK(res.seekDeltaSec == 0);
+    float fovAtRelease = res.fovDeg;
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK(res.fovDeg > fovAtRelease); // carried on gliding, the held stick did not drive it
+    CHECK(res.fovDeg < fovAtRelease + 2.0f);
     CHECK(res.seekDeltaSec == 0);
     // Holding deflected for 1.5 s still produces ZERO seek until stick returns to deadzone
     f.nowNs = MS(1600);
@@ -722,7 +781,8 @@ static void testRules9And10And12(void) {
     f.gripDown = 0;
     f.rStickY = 0.95f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    CHECK(res.seekDeltaSec == 0);
+    CHECK(glideToRest(&st, &f, &res) == 1);
     CHECK(res.seekDeltaSec == 0);
     // Roll stick directly from Y=0.95 to X=0.95 without passing through deadzone
     f.nowNs = MS(1150);
@@ -828,47 +888,81 @@ static void testRules9And10And12(void) {
     f.gripDown = 0;
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    CHECK(glideToRest(&st, &f, &res) == 1);
 }
 
-// F4(c)+(a): Light detent haptic tick with ZERO freeze/snap, plus FOV & distance LIMIT haptics
+// F4(c)+(a): Light detent haptic tick with ZERO freeze/snap while moving, plus FOV & distance
+// LIMIT haptics; detents only pull at rest (a glide re-timed onto one, or a settle)
 static void testF4DetentTickWithoutFreezeAndLimits(void) {
     ScreenInputState st;
     ScreenInputResult res;
     screenInputInit(&st);
 
     // 1. Crossing 62 deg detent fires SCREEN_HAPTIC_DETENT with ZERO freeze!
-    ScreenInputFrame f = baseFrame(MS(1000), 0.1f);
+    ScreenInputFrame f = baseFrame(MS(1000), 0.05f);
     f.curFovDeg = 60.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
 
-    // Full right: 24 deg/s * 0.15 s = +3.6 deg -> 63.6 deg (crosses 62 deg smoothly without sticking!)
-    f.nowNs = MS(1150);
-    f.dt = 0.15f;
-    f.rStickX = 1.0f;
-    screenInputStep(&st, &f, &res);
+    int detentTicks = 0;
+    float prevFov = 60.0f;
+    int monotonic = 1;
+    for (int i = 1; i <= 8; i++) { // 0.4 s full right: 60 -> ~67.3 deg
+        f.nowNs = MS(1000 + i * 50);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+        if (res.hapticEvent == SCREEN_HAPTIC_DETENT) {
+            detentTicks++;
+            CHECK(prevFov < 62.0f && res.fovDeg > 62.0f); // on the frame that crosses it
+        }
+        if (res.fovDeg <= prevFov) {
+            monotonic = 0;
+        }
+        prevFov = res.fovDeg;
+    }
     CHECK(res.adjustActive == 1);
-    CHECK_NEAR(res.fovDeg, 63.6f, 1e-3f);
-    CHECK(res.hapticEvent == SCREEN_HAPTIC_DETENT);
+    CHECK(detentTicks == 1);
+    CHECK(monotonic); // never held on the detent
+    CHECK_NEAR(res.fovDeg, 60.0f + rampTravel(SCREEN_FOV_SPEED_DEG_S, 0.4f), 1e-3f);
 
-    // Next frame keeps moving immediately (no 300 ms stall!)
-    f.nowNs = MS(1350);
-    f.dt = 0.2f;
-    screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.fovDeg, 68.4f, 1e-3f);
-    CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
-
-    // Releasing near 62 deg (63.2 deg) does NOT snap back to 62 deg!
+    // Let go just past 62 deg (63.2 deg) at full speed: the glide carries on forward a third of
+    // speed x 0.35 s and never comes back for the detent behind it, nor overshoots its end
     st.adjustFovDeg = 63.2f;
+    float vAtRelease = st.sizeMotion.vel;
+    float expectEnd = 63.2f + vAtRelease * SCREEN_ADJUST_GLIDE_S / 3.0f;
     f.nowNs = MS(1600);
+    f.dt = 1.0f / 72.0f;
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
-    CHECK_NEAR(res.fovDeg, 63.2f, 1e-3f);
+    CHECK(res.adjustSaved == 0);
+    CHECK(res.adjustGliding == 1);
+    CHECK(res.fovDeg > 63.2f);
+    prevFov = res.fovDeg;
+    monotonic = 1;
+    int over = 0;
+    int saves = 0;
+    while (res.adjustGliding) {
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+        if (res.fovDeg < prevFov - 1e-5f) {
+            monotonic = 0;
+        }
+        if (res.fovDeg > expectEnd + 1e-4f) {
+            over = 1;
+        }
+        saves += res.adjustSaved;
+        prevFov = res.fovDeg;
+    }
+    CHECK(saves == 1);
+    CHECK(monotonic);
+    CHECK(!over);
+    CHECK_NEAR(res.fovDeg, expectEnd, 1e-3f);
+    CHECK(res.fovDeg > 65.5f); // ~66 deg, 62 deg is well behind
 
-    // 2. Releasing near 3.0 m (3.10 m) does NOT snap back to 3.0 m!
+    // 2. Let go at rest within snapping reach of the 3 m detent (3.10 m, 3.3% < 4%): it eases
+    //    onto 3 m from rest over SCREEN_ADJUST_SETTLE_S (no jump on the release frame), keeps the
+    //    physical width, ticks once on landing and saves exactly 3 m
     screenInputInit(&st);
     f = baseFrame(MS(3000), 0.1f);
     f.curDistM = 3.10f;
@@ -878,74 +972,180 @@ static void testF4DetentTickWithoutFreezeAndLimits(void) {
     f.rStickY = 0.6f;
     f.dt = 0.001f;
     screenInputStep(&st, &f, &res);
+    // Stick centred with the trigger still held: the nudge glides out to rest first
+    f.rStickY = 0.0f;
+    f.dt = 0.05f;
+    for (int i = 0; i < 10; i++) {
+        f.nowNs += MS(50);
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(res.distM > 3.10f && res.distM < 3.102f);
     float distBeforeRel = res.distM;
-    f.nowNs = MS(3100);
+    float widthBeforeRel = screenFlatWidth(res.fovDeg, res.distM);
+    f.nowNs += MS(11);
+    f.dt = 1.0f / 90.0f;
     f.triggerDown = 0;
     f.rStickY = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK_NEAR(res.distM, distBeforeRel, 1e-4f);
-    CHECK(res.distM > 3.09f);
+    CHECK(res.adjustGliding == 1);
+    CHECK_NEAR(res.distM, distBeforeRel, 5e-3f);
+    float maxStep = 0.0f;
+    float prevDist = res.distM;
+    detentTicks = 0;
+    saves = 0;
+    float settleT = 0.0f;
+    while (res.adjustGliding) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        settleT += f.dt;
+        maxStep = fmaxf(maxStep, fabsf(res.distM - prevDist));
+        prevDist = res.distM;
+        detentTicks += res.hapticEvent == SCREEN_HAPTIC_DETENT;
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 1);
+    CHECK(detentTicks == 1);
+    CHECK_NEAR(res.distM, 3.0f, 1e-5f);
+    CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), widthBeforeRel, 1e-3f);
+    CHECK(maxStep < 0.02f); // 0.1 m over 0.2 s: 1.5x the mean step at most
+    CHECK(settleT > SCREEN_ADJUST_SETTLE_S - 0.02f && settleT < SCREEN_ADJUST_SETTLE_S + 0.03f);
 
-    // 3. Limit haptic fires ONCE when hitting 90 deg max FOV
+    //    3.20 m (6.7%) is out of reach: it stays where the nudge's glide left it
+    screenInputInit(&st);
+    f = baseFrame(MS(3500), 0.1f);
+    f.curDistM = 3.20f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(3550);
+    f.rStickY = 0.6f;
+    f.dt = 0.001f;
+    screenInputStep(&st, &f, &res);
+    distBeforeRel = res.distM;
+    f.nowNs = MS(3600);
+    f.dt = 1.0f / 90.0f;
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK(res.distM >= distBeforeRel && res.distM < distBeforeRel + 1e-3f);
+
+    //    A size-only adjust near a FOV detent settles the size; the distance it never drove
+    //    stays as it was even though 2.95 m is near the 3 m detent
+    screenInputInit(&st);
+    f = baseFrame(MS(3800), 0.1f);
+    f.curFovDeg = 49.0f;
+    f.curDistM = 2.95f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(3850);
+    f.rStickX = 0.6f;
+    f.dt = 0.001f;
+    screenInputStep(&st, &f, &res);
+    f.nowNs = MS(3900);
+    f.dt = 1.0f / 72.0f;
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.fovDeg, 50.0f, 1e-5f);
+    CHECK_NEAR(res.distM, 2.95f, 1e-5f);
+
+    // 3. Limit haptic fires ONCE when hitting 90 deg max FOV, holds exactly there, and the glide
+    //    after letting go does not carry it past
     screenInputInit(&st);
     f = baseFrame(MS(4000), 0.1f);
     f.curFovDeg = 89.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
-    f.nowNs = MS(4100);
-    f.dt = 0.1f;
-    f.rStickX = 1.0f;
-    screenInputStep(&st, &f, &res);
+    int limitTicks = 0;
+    for (int i = 1; i <= 6; i++) {
+        f.nowNs = MS(4000 + i * 100);
+        f.dt = 0.1f;
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+        limitTicks += res.hapticEvent == SCREEN_HAPTIC_LIMIT;
+        CHECK(res.fovDeg <= 90.0f);
+    }
     CHECK_NEAR(res.fovDeg, 90.0f, 1e-4);
-    CHECK(res.hapticEvent == SCREEN_HAPTIC_LIMIT);
-    f.nowNs = MS(4200);
+    CHECK(limitTicks == 1);
+    f.nowNs = MS(4700);
     screenInputStep(&st, &f, &res);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
+    CHECK_NEAR(st.sizeMotion.vel, 0.0f, 1e-6f); // stopped dead at the limit
+    f.nowNs = MS(4800);
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.fovDeg, 90.0f, 1e-5f);
 
-    // 4. F4(a) + C2: Distance push forward stops cleanly when angular width hits 12 deg min, with LIMIT haptic!
-    //    From 30 deg @ 2.0 m: halfW = 2*tan(15 deg) = 0.53590 m -> D_max = halfW/tan(6 deg) = 5.0987 m!
+    // 4. F4(a) + C2: Distance push forward keeps the width until the screen is 12 deg wide
+    //    (30 deg @ 2.0 m: halfW = 2*tan(15 deg) = 0.53590 m -> 12 deg at 5.0987 m), then holds
+    //    12 deg by growing, and goes on out to 40 m: ONE limit haptic, there and nowhere else
     screenInputInit(&st);
     f = baseFrame(MS(5000), 0.1f);
     f.curFovDeg = 30.0f;
     f.curDistM = 2.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
+    float expectedDistAt12 = (2.0f * tanf(15.0f * (float)M_PI / 180.0f)) / tanf(6.0f * (float)M_PI / 180.0f);
     int limitCount = 0;
-    for (int step = 1; step <= 35; step++) {
+    prevDist = 2.0f;
+    for (int step = 1; step <= 80; step++) {
         f.nowNs = MS(5000 + step * 100);
         f.dt = 0.1f;
         f.rStickY = 1.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
             limitCount++;
+            CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
         }
+        CHECK(res.distM >= prevDist - 1e-5f); // never sticks, never comes back
+        if (res.distM < expectedDistAt12 - 1e-2f) {
+            CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), screenFlatWidth(30.0f, 2.0f), 1e-3f);
+        }
+        else if (res.distM > expectedDistAt12 + 1e-2f) {
+            CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+        }
+        prevDist = res.distM;
     }
-    float expectedDistAt12 = (2.0f * tanf(15.0f * (float)M_PI / 180.0f)) / tanf(6.0f * (float)M_PI / 180.0f);
     CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
-    CHECK_NEAR(res.distM, expectedDistAt12, 1e-3f);
-    CHECK(limitCount == 1); // latched: fires ONCE at limit!
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK(limitCount == 1); // latched: fires ONCE, at 40 m
 
-    // 5. F4(a) + C2: Pulling distance closer stops cleanly when angular width hits 110 deg max, with LIMIT haptic!
-    //    From 80 deg @ 6.0 m: halfW = 6*tan(40 deg) = 5.03460 m -> D_min = halfW/tan(55 deg) = 3.52527 m!
+    // 5. F4(a) + C2: Pulling closer keeps the width until the screen is 110 deg wide
+    //    (80 deg @ 6.0 m: halfW = 6*tan(40 deg) = 5.03460 m -> 110 deg at 3.52527 m), then holds
+    //    110 deg by shrinking, and comes on in to 0.5 m: ONE limit haptic, there
     screenInputInit(&st);
-    f = baseFrame(MS(8000), 0.1f);
+    f = baseFrame(MS(20000), 0.1f);
     f.curFovDeg = 80.0f;
     f.curDistM = 6.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
+    float expectedDistAt110 = (6.0f * tanf(40.0f * (float)M_PI / 180.0f)) / tanf(55.0f * (float)M_PI / 180.0f);
     limitCount = 0;
-    for (int step = 1; step <= 35; step++) {
-        f.nowNs = MS(8000 + step * 100);
+    prevDist = 6.0f;
+    for (int step = 1; step <= 60; step++) {
+        f.nowNs = MS(20000 + step * 100);
         f.dt = 0.1f;
         f.rStickY = -1.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
             limitCount++;
+            CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
         }
+        CHECK(res.distM <= prevDist + 1e-5f);
+        if (res.distM > expectedDistAt110 + 1e-2f) {
+            CHECK_NEAR(screenFlatWidth(res.fovDeg, res.distM), screenFlatWidth(80.0f, 6.0f), 2e-3f);
+        }
+        else if (res.distM < expectedDistAt110 - 1e-2f) {
+            CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
+        }
+        prevDist = res.distM;
     }
-    float expectedDistAt110 = (6.0f * tanf(40.0f * (float)M_PI / 180.0f)) / tanf(55.0f * (float)M_PI / 180.0f);
     CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
-    CHECK_NEAR(res.distM, expectedDistAt110, 1e-3f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
     CHECK(limitCount == 1);
 }
 
@@ -2340,7 +2540,9 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     screenComputeStickBadgePose(aimBadge, origin, cMid, 1, 0, &bp, &hystShifted);
     CHECK(hystShifted == 0);
 
-    // --- A12 + C2: One haptic tick at distance angular-width limit (12/110 deg), silence until stick centres ---
+    // --- A12 + C2: One haptic tick at the distance limit (40 / 0.5 m), silence until stick centres ---
+    // 12 / 110 deg are no limit: a screen at 12.2 deg pushed on out reaches 12 deg and keeps going
+    // (it grows to hold 12 deg) with no tick and no FAR on the badge
     ScreenInputState st;
     screenInputInit(&st);
     ScreenInputResult res;
@@ -2349,23 +2551,43 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     f.curDistM = 3.0f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
+    for (int i = 1; i <= 25; i++) {
+        f.nowNs = MS(1000 + i * 16);
+        f.rStickY = 1.0f;
+        f.rStickX = 0.0f;
+        screenInputStep(&st, &f, &res);
+        CHECK(res.hapticEvent != SCREEN_HAPTIC_LIMIT);
+        CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) == 0);
+    }
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-2f);
+    CHECK(res.distM > 3.1f);
+
+    // Near the 40 m end: one tick there, and FAR held while it is pushed into it
+    screenInputInit(&st);
+    f = baseFrame(MS(1000), 0.016f);
+    f.curFovDeg = 12.2f;
+    f.curDistM = 39.5f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
 
     int limitTicks = 0;
     for (int i = 1; i <= 25; i++) {
         f.nowNs = MS(1000 + i * 16);
-        f.rStickY = 1.0f; // push farther -> shrinks FOV to 12 deg distance floor
+        f.rStickY = 1.0f; // push farther -> 40 m
         f.rStickX = 0.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
             limitTicks++;
         }
-        if (i >= 5) {
-            // Badge MUST dim the FAR direction while blocked at 12 deg
+        if (i >= 20) {
+            // Badge MUST dim the FAR direction while blocked at 40 m
             CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
         }
     }
     CHECK(limitTicks == 1); // Exactly ONE tick, never buzzes repeatedly!
-    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-2f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    // Still wider than 12 deg there: the width it had (12.05 deg at 40 m)
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(screenFlatWidth(12.2f, 39.5f), 40.0f), 1e-2f);
 
     // Return stick Y to centre -> latch resets, pushing forward again emits ONE tick
     f.nowNs = MS(1500);
@@ -2381,28 +2603,29 @@ static void testPartAReviewFixesA1A2A7A12(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.hapticEvent == SCREEN_HAPTIC_NONE);
 
-    // Same for pulling nearer into 110 deg distance ceiling
+    // Same for pulling nearer into the 0.5 m floor; 110 deg on the way is no limit
     screenInputInit(&st);
     f = baseFrame(MS(2000), 0.016f);
     f.curFovDeg = 109.8f;
-    f.curDistM = 3.0f;
+    f.curDistM = 0.52f;
     f.triggerDown = 1;
     screenInputStep(&st, &f, &res);
 
     int nearTicks = 0;
     for (int i = 1; i <= 25; i++) {
         f.nowNs = MS(2000 + i * 16);
-        f.rStickY = -1.0f; // pull nearer -> widens FOV to 110 deg ceiling
+        f.rStickY = -1.0f; // pull nearer -> 0.5 m
         f.rStickX = 0.0f;
         screenInputStep(&st, &f, &res);
         if (res.hapticEvent == SCREEN_HAPTIC_LIMIT) {
             nearTicks++;
         }
-        if (i >= 5) {
+        if (i >= 20) {
             CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_NEAR) != 0);
         }
     }
     CHECK(nearTicks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
     CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-2f);
 }
 
@@ -2536,32 +2759,45 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
     screenInputStep(&st, &f, &res);
     CHECK(res.stickBadgeArmed == 0);
 
-    // 4. 4-direction limit bitmask (C2: distance uses 0.5..12 m & 12..110 deg; size keeps 30..90 deg)
+    // 4. 4-direction limit bitmask (C2: distance stops only at 0.5 / 40 m, whatever the size;
+    //    size keeps 30..90 deg)
     CHECK(screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) == 0);
     int limMaxSizeFov = screenComputeStickBadgeLimits(90.0f, 3.0f, 0, 0);
     CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
-    CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_NEAR) == 0); // 90 deg can still pull closer up to 110 deg!
+    CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_NEAR) == 0);
     CHECK((limMaxSizeFov & STICK_BADGE_LIMIT_SHRINK) == 0);
     int limMinSizeFov = screenComputeStickBadgeLimits(30.0f, 3.0f, 0, 0);
     CHECK((limMinSizeFov & STICK_BADGE_LIMIT_SHRINK) != 0);
-    CHECK((limMinSizeFov & STICK_BADGE_LIMIT_FAR) == 0); // 30 deg can still push farther down to 12 deg!
+    CHECK((limMinSizeFov & STICK_BADGE_LIMIT_FAR) == 0);
+    // 110 / 12 deg wide at 3 m: the size is at its end, the distance is not
     int limMaxDistFov = screenComputeStickBadgeLimits(110.0f, 3.0f, 0, 0);
-    CHECK((limMaxDistFov & STICK_BADGE_LIMIT_NEAR) != 0);
+    CHECK((limMaxDistFov & STICK_BADGE_LIMIT_NEAR) == 0);
+    CHECK((limMaxDistFov & STICK_BADGE_LIMIT_FAR) == 0);
     CHECK((limMaxDistFov & STICK_BADGE_LIMIT_ENLARGE) != 0);
     int limMinDistFov = screenComputeStickBadgeLimits(12.0f, 3.0f, 0, 0);
-    CHECK((limMinDistFov & STICK_BADGE_LIMIT_FAR) != 0);
+    CHECK((limMinDistFov & STICK_BADGE_LIMIT_FAR) == 0);
+    CHECK((limMinDistFov & STICK_BADGE_LIMIT_NEAR) == 0);
     CHECK((limMinDistFov & STICK_BADGE_LIMIT_SHRINK) != 0);
-    int limMaxDist = screenComputeStickBadgeLimits(50.0f, 12.0f, 0, 0);
-    CHECK((limMaxDist & STICK_BADGE_LIMIT_FAR) != 0);
+    // FAR at 40 m for every size, and nowhere short of it
+    float sizes[] = { 12.0f, 30.0f, 50.0f, 80.0f, 90.0f, 110.0f };
+    for (int i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+        CHECK((screenComputeStickBadgeLimits(sizes[i], 40.0f, 0, 0) & STICK_BADGE_LIMIT_FAR) != 0);
+        CHECK((screenComputeStickBadgeLimits(sizes[i], 13.31f, 0, 0) & STICK_BADGE_LIMIT_FAR) == 0);
+        CHECK((screenComputeStickBadgeLimits(sizes[i], 39.5f, 0, 0) & STICK_BADGE_LIMIT_FAR) == 0);
+        CHECK((screenComputeStickBadgeLimits(sizes[i], 0.5f, 0, 0) & STICK_BADGE_LIMIT_NEAR) != 0);
+        CHECK((screenComputeStickBadgeLimits(sizes[i], 0.98f, 0, 0) & STICK_BADGE_LIMIT_NEAR) == 0);
+    }
+    CHECK((screenComputeStickBadgeLimits(50.0f, 12.0f, 0, 0) & STICK_BADGE_LIMIT_FAR) == 0);
+    CHECK((screenComputeStickBadgeLimits(SCREEN_GIANT_FOV_DEG, SCREEN_GIANT_DIST_M, 0, 0)
+           & STICK_BADGE_LIMIT_FAR) == 0);
     // 30 deg at the 0.5 m floor reads NEAR; at the former 1.2 m floor it can still come closer
     int limMinDist = screenComputeStickBadgeLimits(30.0f, 0.5f, 0, 0);
     CHECK((limMinDist & STICK_BADGE_LIMIT_NEAR) != 0);
     int limComfort = screenComputeStickBadgeLimits(50.0f, 1.2f, 0, 0);
     CHECK((limComfort & STICK_BADGE_LIMIT_NEAR) == 0);
-    // 50 deg at 3 m (2.80 m wide) can come no nearer than 110 deg allows: 0.98 m
-    CHECK((screenComputeStickBadgeLimits(50.0f, 3.0f, 0, 0) & STICK_BADGE_LIMIT_NEAR) == 0);
-    CHECK((screenComputeStickBadgeLimits(screenFovFromFlatWidth(screenFlatWidth(50.0f, 3.0f), 0.98f),
-                                         0.98f, 0, 0) & STICK_BADGE_LIMIT_NEAR) != 0);
+    // The latched direction from the stick reads as the limit too
+    CHECK((screenComputeStickBadgeLimits(50.0f, 3.0f, 1, 0) & STICK_BADGE_LIMIT_FAR) != 0);
+    CHECK((screenComputeStickBadgeLimits(50.0f, 3.0f, -1, 0) & STICK_BADGE_LIMIT_NEAR) != 0);
 
     // 5. Placement: 6 cm above + 16 cm forward along aim -Z, upright billboard toward head
     Vec3 head = { 0.0f, 0.0f, 0.0f };
@@ -2620,39 +2856,101 @@ static void testG1StickBadgeTimingArmingLimitsAndPose(void) {
 // saved poses outside old limits) + C3 (ground reference visibility predicate, 600 ms hold + 250 ms fade,
 // passthrough line+glow only, floor height & screen-bottom floor line geometry).
 static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
-    // --- C2: Distance range 0.5..12.0 m & angular width 12..110 deg ---
+    // --- C2: Distance range 0.5..40.0 m & angular width 12..110 deg ---
     CHECK_NEAR(screenClampDist(0.3f), 0.5f, 1e-4f);
     CHECK_NEAR(screenClampDist(0.5f), 0.5f, 1e-4f);
     CHECK_NEAR(screenClampDist(1.2f), 1.2f, 1e-4f);
-    CHECK_NEAR(screenClampDist(20.0f), 12.0f, 1e-4f);
+    CHECK_NEAR(screenClampDist(20.0f), 20.0f, 1e-4f);
+    CHECK_NEAR(screenClampDist(55.0f), 40.0f, 1e-4f);
     CHECK_NEAR(screenDistNorm(0.5f), 0.0f, 1e-4f);
     CHECK_NEAR(screenDistNorm(0.3f), 0.0f, 1e-4f);
-    CHECK_NEAR(screenDistNorm(12.0f), 1.0f, 1e-4f);
+    CHECK_NEAR(screenDistNorm(40.0f), 1.0f, 1e-4f);
 
-    // 1. Default 50 deg screen at 3.0 m (W = 2.798 m) travels out to 12 m and in until it is
-    //    110 deg wide (0.98 m): the 0.5 m floor is for screens narrower than 1.43 m.
+    // 1. Default 50 deg screen at 3.0 m (W = 2.798 m) keeps its width out to 13.31 m, where it
+    //    is 12 deg wide, then grows to stay 12 deg wide on out to 40 m (8.41 m wide there); in,
+    //    it keeps its width to 0.98 m (110 deg) and shrinks to stay 110 deg on in to 0.5 m.
     float fov = 0.0f, dist = 0.0f;
-    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 12.0f, &fov, &dist) == 1); // hits 12 m dist cap
+    float w50 = screenFlatWidth(50.0f, 3.0f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 12.0f, &fov, &dist) == 0); // 12 m is no limit now
     CHECK_NEAR(dist, 12.0f, 1e-3f);
     CHECK(fov > 12.5f && fov < 14.5f); // ~13.3 deg, cleanly below old 30 deg clamp!
-    CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
+    CHECK_NEAR(screenFlatWidth(fov, dist), w50, 1e-3f);
+    float d12 = w50 / (2.0f * tanf(6.0f * (float)M_PI / 180.0f));
+    CHECK(d12 > 13.2f && d12 < 13.4f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 20.0f, &fov, &dist) == 0); // 12 deg is no stop
+    CHECK_NEAR(dist, 20.0f, 1e-4f);
+    CHECK_NEAR(fov, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 40.0f, &fov, &dist) == 1); // the 40 m end
+    CHECK_NEAR(dist, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(fov, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+    CHECK_NEAR(screenFlatWidth(fov, dist), 2.0f * 40.0f * tanf(6.0f * (float)M_PI / 180.0f), 1e-3f);
+    // Already at 12 deg (the old dead end: it returned 1 and stayed put) it still recedes
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(12.0f, 13.31f, 14.0f, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 14.0f, 1e-4f);
+    CHECK_NEAR(fov, SCREEN_DIST_FOV_MIN_DEG, 1e-4f);
+    // At 40 m, pushing on is the limit and moves nothing
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(12.0f, 40.0f, 41.0f, &fov, &dist) == 1);
+    CHECK_NEAR(dist, SCREEN_DIST_MAX_M, 1e-5f);
+    CHECK_NEAR(fov, 12.0f, 1e-3f);
+    // The 巨幕 (80 deg at 30 m, 50.3 m wide) goes out to the 40 m cap, 64.3 deg wide there
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(SCREEN_GIANT_FOV_DEG, SCREEN_GIANT_DIST_M, 60.0f,
+                                                  &fov, &dist) == 1);
+    CHECK_NEAR(dist, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(80.0f, 30.0f), 1e-2f);
+    CHECK(fov > 64.0f && fov < 64.6f);
 
     CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 1.2f, &fov, &dist) == 0); // 1.2 m is no limit now
     CHECK_NEAR(dist, 1.2f, 1e-3f);
     CHECK(fov > 97.0f && fov < 101.0f); // ~98.7 deg, cleanly above old 90 deg clamp!
-    CHECK_NEAR(screenFlatWidth(fov, dist), screenFlatWidth(50.0f, 3.0f), 1e-3f);
-    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 0.5f, &fov, &dist) == 1); // 110 deg cap
+    CHECK_NEAR(screenFlatWidth(fov, dist), w50, 1e-3f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 0.75f, &fov, &dist) == 0); // 110 deg is no stop
+    CHECK_NEAR(dist, 0.75f, 1e-4f);
     CHECK_NEAR(fov, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
-    CHECK_NEAR(dist, screenFlatWidth(50.0f, 3.0f) / (2.0f * tanf(55.0f * (float)M_PI / 180.0f)), 1e-3f);
-    CHECK(dist > 0.97f && dist < 0.99f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 0.5f, &fov, &dist) == 1); // the 0.5 m end
+    CHECK_NEAR(dist, SCREEN_DIST_MIN_M, 1e-5f);
+    CHECK_NEAR(fov, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(110.0f, 0.98f, 0.9f, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 0.9f, 1e-4f);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(110.0f, 0.5f, 0.4f, &fov, &dist) == 1);
+    CHECK_NEAR(dist, SCREEN_DIST_MIN_M, 1e-5f);
+    // A non-finite target stays where it is
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, NAN, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 3.0f, 1e-5f);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
 
-    // 2. Small 30 deg screen at 2.0 m can travel far past old 30 deg floor down to 12 deg (~5.10 m)!
+    // 2. Small 30 deg screen at 2.0 m passes the old 30 deg floor, is 12 deg wide at ~5.10 m and
+    //    goes on to 12 m without stopping
     CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 4.0f, &fov, &dist) == 0);
     CHECK_NEAR(dist, 4.0f, 1e-3f);
     CHECK(fov < 16.0f && fov > 14.5f); // ~15.27 deg
-    CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 12.0f, &fov, &dist) == 1);
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(30.0f, 2.0f, 12.0f, &fov, &dist) == 0);
     CHECK_NEAR(fov, 12.0f, 1e-3f);
-    CHECK(dist > 5.0f && dist < 5.2f);
+    CHECK_NEAR(dist, 12.0f, 1e-4f);
+
+    // Every size, every start: the far end is 40 m and the near end 0.5 m, and the result
+    // stays inside 12..110 deg and the width cap
+    for (int fi = 0; fi <= 20; fi++) {
+        float f0 = 12.0f + 98.0f * (float)fi / 20.0f;
+        for (int di = 0; di <= 20; di++) {
+            float d0 = SCREEN_DIST_MIN_M * powf(SCREEN_DIST_MAX_M / SCREEN_DIST_MIN_M, (float)di / 20.0f);
+            float of = 0.0f, od = 0.0f;
+            int hit = screenApplyDistanceKeepingPhysicalWidth(f0, d0, 1000.0f, &of, &od);
+            CHECK_NEAR(od, SCREEN_DIST_MAX_M, 1e-5f);
+            CHECK(hit == 1);
+            CHECK(of >= SCREEN_DIST_FOV_MIN_DEG - 1e-4f && of <= SCREEN_DIST_FOV_MAX_DEG + 1e-4f);
+            hit = screenApplyDistanceKeepingPhysicalWidth(f0, d0, 0.01f, &of, &od);
+            CHECK_NEAR(od, SCREEN_DIST_MIN_M, 1e-6f);
+            CHECK(hit == 1);
+            CHECK(of >= SCREEN_DIST_FOV_MIN_DEG - 1e-4f && of <= SCREEN_DIST_FOV_MAX_DEG + 1e-4f);
+            for (int ci = 0; ci <= 20; ci++) {
+                float w = 0.0f, r = 0.0f;
+                screenPlacementForLocal(of, od, (float)ci / 20.0f, 1, &w, &r);
+                CHECK(w < SCREEN_LOCAL_MAX_WIDTH);
+            }
+        }
+    }
+    // The widest any local screen can be, 110 deg at 40 m flat, is under the 120 m cap
+    CHECK(screenFlatWidth(SCREEN_DIST_FOV_MAX_DEG, SCREEN_DIST_MAX_M) < SCREEN_LOCAL_MAX_WIDTH);
 
     // 3. Size axis keeps 30..90 deg limits; when starting at 18 deg (from a far push),
     //    shrinking hits size limit without snapping up to 30 deg, while enlarging grows smoothly!
@@ -2675,7 +2973,7 @@ static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
     f.nowNs = MS(1200);
     f.rStickX = 1.0f; // enlarge smoothly from 18 deg
     screenInputStep(&st, &f, &res);
-    CHECK(res.fovDeg > 19.5f && res.fovDeg < 22.0f); // smooth +2.4 deg/step, no jump to 30 deg!
+    CHECK(res.fovDeg > 18.5f && res.fovDeg < 22.0f); // smooth ramp from rest, no jump to 30 deg!
 
     // Enlarge all the way -> stops cleanly at size-axis max 90 deg
     for (int i = 1; i <= 40; i++) {
@@ -2685,11 +2983,16 @@ static void testPartCC2LimitsAndC3GroundRefTimingVisibilityFloorAndLine(void) {
     }
     CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
 
-    // Saved wide local pose at 12 m @ 105 deg fits inside SCREEN_LOCAL_MAX_WIDTH = 36 m without truncation
+    // Saved wide local pose at 12 m @ 105 deg fits inside SCREEN_LOCAL_MAX_WIDTH = 120 m without truncation
     float w12_105 = 0.0f, r12_105 = 0.0f;
     screenPlacementForLocal(105.0f, 12.0f, 0.0f, 1, &w12_105, &r12_105);
     CHECK_NEAR(w12_105, screenFlatWidth(105.0f, 12.0f), 1e-2f);
     CHECK(w12_105 > 30.0f && w12_105 <= SCREEN_LOCAL_MAX_WIDTH);
+    // ... and so does the widest the range allows: 110 deg at 40 m (114.25 m flat)
+    float w40_110 = 0.0f, r40_110 = 0.0f;
+    screenPlacementForLocal(110.0f, 40.0f, 0.0f, 1, &w40_110, &r40_110);
+    CHECK_NEAR(w40_110, screenFlatWidth(110.0f, 40.0f), 1e-2f);
+    CHECK(w40_110 > 114.0f && w40_110 <= SCREEN_LOCAL_MAX_WIDTH);
 
     // --- C3: Ground reference visibility predicate & 600 ms hold + 250 ms fade timing ---
     ScreenGroundRefState gr;
@@ -2987,7 +3290,7 @@ static void testReviewRound2R1R3R4R8R9(void) {
 static void testNearFloorLimitsDetentsAndStreamingUnchanged(void) {
     CHECK_NEAR(SCREEN_DIST_MIN_M, 0.5f, 1e-6f);
     CHECK_NEAR(SCREEN_DIST_COMFORT_M, 1.2f, 1e-6f);
-    CHECK_NEAR(SCREEN_DIST_MAX_M, 12.0f, 1e-6f);
+    CHECK_NEAR(SCREEN_DIST_MAX_M, 40.0f, 1e-6f);
     CHECK(SCREEN_DIST_DETENT_COUNT == 4);
     CHECK_NEAR(SCREEN_DIST_DETENTS[0], 1.2f, 1e-6f);
     CHECK_NEAR(SCREEN_DIST_DETENTS[1], 2.0f, 1e-6f);
@@ -2998,7 +3301,8 @@ static void testNearFloorLimitsDetentsAndStreamingUnchanged(void) {
     CHECK_NEAR(screenClampDist(0.5f), 0.5f, 1e-6f);
     CHECK_NEAR(screenClampDist(0.8f), 0.8f, 1e-6f);   // was held at 1.2
     CHECK_NEAR(screenClampDist(1.2f), 1.2f, 1e-6f);
-    CHECK_NEAR(screenClampDist(20.0f), 12.0f, 1e-6f);
+    CHECK_NEAR(screenClampDist(20.0f), 20.0f, 1e-6f);
+    CHECK_NEAR(screenClampDist(50.0f), 40.0f, 1e-6f);
 
     // Streaming: same limits as before
     CHECK_NEAR(screenStreamClampDist(0.5f), SCREEN_STREAM_DIST_MIN_M, 1e-6f);
@@ -3111,14 +3415,16 @@ static void testOldComfortPlacementLoadsWithoutJump(void) {
     CHECK(res.adjustActive == 1);
     CHECK_NEAR(res.distM, 1.2f, 1e-6f);
     CHECK(res.fovDeg > 50.0f && res.fovDeg < 50.1f);
-    float fovBefore = res.fovDeg;
     f.nowNs = MS(1400);
     f.triggerDown = 0;
     f.rStickX = 0.0f;
     screenInputStep(&st, &f, &res);
-    CHECK(res.adjustSaved == 1);
+    float fovBefore = res.fovDeg;
+    CHECK(glideToRest(&st, &f, &res) == 1);
     CHECK_NEAR(res.distM, 1.2f, 1e-6f);
-    CHECK_NEAR(res.fovDeg, fovBefore, 1e-5f);
+    // Let go still moving away from the 50 deg detent: the nudge glides on a little and stays
+    // (a settle never turns back against the glide)
+    CHECK(res.fovDeg >= fovBefore && res.fovDeg < fovBefore + 0.01f);
 
     Vec3 head = { 0.0f, 0.0f, 0.0f };
     ScreenPlacementState ps;
@@ -4273,6 +4579,1407 @@ static void testRestoreKeepsTheSavedPoseAndFaceRef(void) {
     }
 }
 
+// ---- Inertia of the stick adjust: ramp, glide, detents at rest, limits, frame rate ----
+
+typedef struct {
+    float vel03;           // rate 0.3 s into the push (deg/s for size, ln m/s for distance)
+    float velAtRelease;    // rate on the last held frame
+    float maxVelAfter;     // fastest frame after the release
+    float valAtRelease;    // fov (size) or distance on the release frame
+    float valMid;          // 1/6 s after the release (release frame counted)
+    float valEnd;          // where it came to rest
+    float widthEnd;        // flat width at rest
+    float glideS;          // release frame to the frame that saved, inclusive
+    int saves;
+    int monotonic;         // never turned back after the release
+    int pastEnd;           // went beyond where it came to rest
+    int detentTicks;       // after the release
+    int limitTicks;        // after the release
+    int hiddenBarThrough;  // the bar stayed hidden until the save frame
+} GlideRun;
+
+// Holds the trigger on the picture and the stick at (sx, sy) for holdS at hz, then lets go of
+// both on the same frame and runs to rest
+static GlideRun runGlide(int hz, float fov0, float dist0, float sx, float sy, float holdS) {
+    GlideRun r;
+    memset(&r, 0, sizeof(r));
+    int isDist = sy != 0.0f;
+    float dt = 1.0f / (float)hz;
+    int64_t stepNs = (int64_t)(1e9 / hz);
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), dt);
+    f.curFovDeg = fov0;
+    f.curDistM = dist0;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    int holdFrames = (int)lroundf(holdS * (float)hz);
+    int at03 = (int)lroundf(0.3f * (float)hz);
+    float prev = isDist ? logf(dist0) : fov0;
+    for (int i = 1; i <= holdFrames; i++) {
+        f.nowNs += stepNs;
+        f.rStickX = sx;
+        f.rStickY = sy;
+        screenInputStep(&st, &f, &res);
+        float v = isDist ? logf(res.distM) : res.fovDeg;
+        float rate = (v - prev) / dt;
+        if (i == at03) {
+            r.vel03 = rate;
+        }
+        r.velAtRelease = rate;
+        prev = v;
+    }
+    int dir = (sx + sy) > 0.0f ? 1 : -1;
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    int frames = 0;
+    int midFrame = hz / 6;
+    float vals[2048];
+    r.monotonic = 1;
+    r.hiddenBarThrough = 1;
+    do {
+        f.nowNs += stepNs;
+        screenInputStep(&st, &f, &res);
+        float v = isDist ? logf(res.distM) : res.fovDeg;
+        float rate = (v - prev) / dt;
+        if ((float)dir * (v - prev) < -1e-5f) {
+            r.monotonic = 0;
+        }
+        r.maxVelAfter = fmaxf(r.maxVelAfter, fabsf(rate));
+        prev = v;
+        if (frames < 2048) {
+            vals[frames] = isDist ? res.distM : res.fovDeg;
+        }
+        frames++;
+        if (frames == 1) {
+            r.valAtRelease = isDist ? res.distM : res.fovDeg;
+        }
+        if (frames == midFrame) {
+            r.valMid = isDist ? res.distM : res.fovDeg;
+        }
+        r.saves += res.adjustSaved;
+        r.detentTicks += res.hapticEvent == SCREEN_HAPTIC_DETENT;
+        r.limitTicks += res.hapticEvent == SCREEN_HAPTIC_LIMIT;
+        if (!res.hideControlBar && !res.adjustSaved) {
+            r.hiddenBarThrough = 0;
+        }
+    } while (res.adjustGliding && frames < 2000);
+    r.glideS = (float)frames * dt;
+    r.valEnd = isDist ? res.distM : res.fovDeg;
+    r.widthEnd = screenFlatWidth(res.fovDeg, res.distM);
+    for (int i = 0; i < frames && i < 2048; i++) {
+        if ((float)dir * (vals[i] - r.valEnd) > 1e-5f) {
+            r.pastEnd = 1;
+        }
+    }
+    return r;
+}
+
+static void testStickRampGlideAndFrameRateIndependence(void) {
+    const int rates[3] = { 72, 90, 120 };
+    GlideRun size[3];
+    GlideRun dist[3];
+    for (int k = 0; k < 3; k++) {
+        // Size: 40 deg, full right for 0.5 s -> 49.6 deg at release, glides on 2.78 deg to 52.4
+        // (no detent within reach ahead)
+        size[k] = runGlide(rates[k], 40.0f, 3.0f, 1.0f, 0.0f, 0.5f);
+        GlideRun* s = &size[k];
+        // Ramp: 95% of the 24 deg/s by 0.3 s (the frame's mean rate lags the end-of-frame one)
+        CHECK(s->vel03 > 0.93f * SCREEN_FOV_SPEED_DEG_S && s->vel03 < SCREEN_FOV_SPEED_DEG_S);
+        CHECK(s->velAtRelease > 0.98f * SCREEN_FOV_SPEED_DEG_S);
+        // Glide: no faster than at the release, never back, never past where it stops
+        CHECK(s->maxVelAfter <= s->velAtRelease * 1.001f);
+        CHECK(s->monotonic);
+        CHECK(!s->pastEnd);
+        CHECK(s->saves == 1);
+        CHECK(s->detentTicks == 0);
+        CHECK(s->hiddenBarThrough);
+        // ~0.35 s, a third of release speed x 0.35 s
+        CHECK(s->glideS >= SCREEN_ADJUST_GLIDE_S - 1e-4f);
+        CHECK(s->glideS < SCREEN_ADJUST_GLIDE_S + 1.0f / (float)rates[k] + 1e-4f);
+        float startFov = 40.0f + rampTravel(SCREEN_FOV_SPEED_DEG_S, 0.5f);
+        float vRel = SCREEN_FOV_SPEED_DEG_S * (1.0f - expf(-0.5f / SCREEN_ADJUST_RAMP_TAU_S));
+        CHECK_NEAR(s->valEnd, startFov + vRel * SCREEN_ADJUST_GLIDE_S / 3.0f, 1e-3f);
+        CHECK(s->valEnd > 52.0f && s->valEnd < 52.6f);
+
+        // Distance: 3 m, full forward for 0.5 s -> 3.75 m, glides on to ~4.0 m
+        dist[k] = runGlide(rates[k], 50.0f, 3.0f, 0.0f, 1.0f, 0.5f);
+        GlideRun* d = &dist[k];
+        float lnRate = logf(SCREEN_DIST_LOG_RATE);
+        CHECK(d->vel03 > 0.93f * lnRate && d->vel03 < lnRate);
+        CHECK(d->maxVelAfter <= d->velAtRelease * 1.001f);
+        CHECK(d->monotonic);
+        CHECK(!d->pastEnd);
+        CHECK(d->saves == 1);
+        CHECK(d->hiddenBarThrough);
+        CHECK(d->glideS < SCREEN_ADJUST_GLIDE_S + 1.0f / (float)rates[k] + 1e-4f);
+        float vlRel = lnRate * (1.0f - expf(-0.5f / SCREEN_ADJUST_RAMP_TAU_S));
+        CHECK_NEAR(d->valEnd, 3.0f * expf(rampTravel(lnRate, 0.5f) + vlRel * SCREEN_ADJUST_GLIDE_S / 3.0f),
+                   1e-3f);
+        CHECK_NEAR(d->widthEnd, screenFlatWidth(50.0f, 3.0f), 1e-3f); // constant physical width
+    }
+    // The same push lands in the same place at 72, 90 and 120 Hz, and is in the same place
+    // 1/6 s into the glide
+    for (int k = 1; k < 3; k++) {
+        CHECK_NEAR(size[k].valEnd, size[0].valEnd, 1e-3f);
+        CHECK_NEAR(size[k].valMid, size[0].valMid, 2e-3f);
+        CHECK_NEAR(dist[k].valEnd, dist[0].valEnd, 1e-4f);
+        CHECK_NEAR(dist[k].valMid, dist[0].valMid, 2e-4f);
+    }
+    // The glide eases out: 1/6 s in (~48% of its time) it has covered most of the way
+    float sizeGlide = size[0].valEnd - (40.0f + rampTravel(SCREEN_FOV_SPEED_DEG_S, 0.5f));
+    float sizeMidDone = size[0].valMid - (40.0f + rampTravel(SCREEN_FOV_SPEED_DEG_S, 0.5f));
+    CHECK(sizeMidDone > 0.8f * sizeGlide && sizeMidDone < 0.9f * sizeGlide); // 1-(1-0.476)^3 = 0.856
+    printf("  stick inertia: 95%% rate by 0.3 s (%.1f deg/s of 24 at 72 Hz), glide %.3f / %.3f / %.3f s"
+           " at 72 / 90 / 120 Hz, ends %.4f / %.4f / %.4f deg\n",
+           size[0].vel03, size[0].glideS, size[1].glideS, size[2].glideS,
+           size[0].valEnd, size[1].valEnd, size[2].valEnd);
+}
+
+static void testGlideLandsOnDetentsAheadAndStopsAtLimits(void) {
+    const int rates[3] = { 72, 90, 120 };
+    for (int k = 0; k < 3; k++) {
+        // Size: 49 deg, full right 0.5 s -> 58.6 deg, natural end 61.4 deg: re-timed to land
+        // on 62 exactly, without passing it, one tick on landing
+        GlideRun s = runGlide(rates[k], 49.0f, 3.0f, 1.0f, 0.0f, 0.5f);
+        CHECK_NEAR(s.valEnd, 62.0f, 1e-5f);
+        CHECK(s.monotonic);
+        CHECK(!s.pastEnd);
+        CHECK(s.detentTicks == 1);
+        CHECK(s.saves == 1);
+        CHECK(s.maxVelAfter <= s.velAtRelease * 1.001f);
+
+        // Distance: 3.7 m, full forward 0.5 s -> 4.63 m, natural end 4.93 m (1.5% short of 5 m):
+        // lands on 5 m exactly, at the same physical width
+        GlideRun d = runGlide(rates[k], 50.0f, 3.7f, 0.0f, 1.0f, 0.5f);
+        CHECK_NEAR(d.valEnd, 5.0f, 1e-5f);
+        CHECK(d.monotonic);
+        CHECK(!d.pastEnd);
+        CHECK(d.detentTicks == 1);
+        CHECK_NEAR(d.widthEnd, screenFlatWidth(50.0f, 3.7f), 1e-3f);
+
+        // Past a detent on the way out: no coming back for it (natural end 52.4, 50 is behind)
+        GlideRun past = runGlide(rates[k], 40.0f, 3.0f, 1.0f, 0.0f, 0.5f);
+        CHECK(past.valEnd > 52.0f);
+        CHECK(past.detentTicks == 0);
+
+        // Size limit mid-glide: 83 deg, full right 0.3 s -> 87.9 deg, would glide to 90.6:
+        // stops at 90 exactly, never beyond
+        GlideRun lim = runGlide(rates[k], 83.0f, 3.0f, 1.0f, 0.0f, 0.3f);
+        CHECK_NEAR(lim.valEnd, SCREEN_FOV_MAX_DEG, 1e-5f);
+        CHECK(!lim.pastEnd);
+        CHECK(lim.monotonic);
+        CHECK(lim.saves == 1);
+
+        // Far limit mid-glide: the 巨幕's 80 deg at 35 m, forward 0.3 s -> 39.2 m, would glide
+        // to 41.7 m: stops at 40 m exactly, the physical width kept
+        GlideRun far = runGlide(rates[k], 80.0f, 35.0f, 0.0f, 1.0f, 0.3f);
+        CHECK_NEAR(far.valEnd, SCREEN_DIST_MAX_M, 1e-4f);
+        CHECK(!far.pastEnd);
+        CHECK(far.saves == 1);
+        CHECK_NEAR(far.widthEnd, screenFlatWidth(80.0f, 35.0f), 1e-2f);
+
+        // Near limit mid-glide: a 30 deg screen pulled in from 0.86 m for 1 s (0.52 m, would
+        // glide to 0.49 m) stops at the 0.5 m floor
+        GlideRun nearRun = runGlide(rates[k], 30.0f, 0.86f, 0.0f, -1.0f, 1.0f);
+        CHECK_NEAR(nearRun.valEnd, SCREEN_DIST_MIN_M, 1e-5f);
+        CHECK(!nearRun.pastEnd);
+    }
+
+    // Held into the far limit: stops at 40 m exactly with one limit tick, and stays there
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 1.0f / 90.0f);
+    f.curFovDeg = 80.0f;
+    f.curDistM = 38.0f;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    int limitTicks = 0;
+    for (int i = 0; i < 90; i++) {
+        f.nowNs += MS(11);
+        f.rStickY = 1.0f;
+        screenInputStep(&st, &f, &res);
+        limitTicks += res.hapticEvent == SCREEN_HAPTIC_LIMIT;
+        CHECK(res.distM <= SCREEN_DIST_MAX_M);
+    }
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-5f);
+    CHECK(limitTicks == 1);
+    CHECK((screenComputeStickBadgeLimits(res.fovDeg, res.distM, 0, 0) & STICK_BADGE_LIMIT_FAR) != 0);
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-5f);
+}
+
+static void testGlideUndoCommitAndHandOff(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+
+    // B while it glides undoes the whole adjust: back to where it started, never saved
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 1.0f / 72.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 22; i++) {
+        f.nowNs += MS(14);
+        f.rStickX = 1.0f;
+        f.rStickY = 0.7f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(screenInputAdjustHoldsScreen(&st) == 1);
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    int saves = 0;
+    for (int i = 0; i < 6; i++) {
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustGliding == 1);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 1);
+    f.nowNs += MS(14);
+    f.btnB = 1;
+    screenInputStep(&st, &f, &res);
+    saves += res.adjustSaved;
+    CHECK(res.bAction == SCREEN_B_UNDO_ADJUST);
+    CHECK(res.adjustUndone == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK_NEAR(res.fovDeg, 50.0f, 1e-5f);
+    CHECK_NEAR(res.distM, 3.0f, 1e-5f);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    f.btnB = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+        CHECK_NEAR(res.fovDeg, 50.0f, 1e-5f);
+    }
+    CHECK(saves == 0);
+
+    // A new trigger press while it glides lands it where it is and saves there
+    screenInputInit(&st);
+    f = baseFrame(MS(5000), 1.0f / 90.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    for (int i = 0; i < 8; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        CHECK(res.adjustSaved == 0);
+    }
+    float fovMidGlide = res.fovDeg;
+    f.nowNs += MS(11);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK_NEAR(res.fovDeg, fovMidGlide, 1e-5f);
+    // ... and the press goes on as a fresh hold on the picture (from the saved size, which is
+    // what the screen now reports)
+    f.curFovDeg = res.fovDeg;
+    f.nowNs += MS(11);
+    f.rStickX = 1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustStarted == 1);
+    CHECK(res.fovDeg > fovMidGlide);
+
+    // A grab taking the screen mid-glide saves it where the glide had it
+    screenInputInit(&st);
+    f = baseFrame(MS(8000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickY = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    f.gripDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustGliding == 1);
+    float distMidGlide = res.distM;
+    f.nowNs += MS(11);
+    f.externalGrabActive = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustUndone == 0);
+    CHECK(res.adjustGliding == 0);
+    CHECK_NEAR(res.distM, distMidGlide, 1e-5f);
+
+    // Something else setting the screen (palette, recentre) stops a glide without a save
+    screenInputInit(&st);
+    f = baseFrame(MS(9000), 1.0f / 90.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 20; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = -1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(screenInputStopGlide(&st) == 1);
+    CHECK(screenInputStopGlide(&st) == 0);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    f.curFovDeg = 62.0f; // what the palette set
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.fovDeg, 62.0f, 1e-5f); // follows the frame's own size again
+    CHECK(screenInputAdjustHoldsScreen(NULL) == 0);
+    CHECK(screenInputStopGlide(NULL) == 0);
+
+    // The stick centred while the trigger is still held glides to a stop too (no save until
+    // the trigger is let go, and nothing more to glide then)
+    screenInputInit(&st);
+    f = baseFrame(MS(11000), 1.0f / 120.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(8);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    float fovStickLet = res.fovDeg;
+    f.rStickX = 0.0f;
+    for (int i = 0; i < 60; i++) {
+        f.nowNs += MS(8);
+        screenInputStep(&st, &f, &res);
+        CHECK(res.adjustSaved == 0);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(res.fovDeg > fovStickLet + 2.0f); // carried on ~2.8 deg after the stick came back
+    float fovHeldRest = res.fovDeg;
+    f.triggerDown = 0;
+    f.nowNs += MS(8);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.fovDeg, fovHeldRest, 1e-5f); // 50 + ~8.7 = 58.7: no detent in reach
+
+    // Hand-tracking pinch keeps its own release: saved on the release frame, no glide
+    screenInputInit(&st);
+    f = baseFrame(MS(13000), 1.0f / 72.0f);
+    f.isHandTracking = 1;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 40 && !res.adjustActive; i++) {
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    f.nowNs += MS(14);
+    f.triggerDown = 0;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+}
+
+static void testGiantPlacementPose(void) {
+    // Head off the origin; screen 3 m ahead of it, square to it
+    Vec3 head = { 0.2f, 0.1f, -0.3f };
+    XrPosef cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.orientation.w = 1.0f;
+    cur.position.x = head.x;
+    cur.position.y = head.y;
+    cur.position.z = head.z - 3.0f;
+    XrPosef g = screenGiantPose(cur, head, head, SCREEN_GIANT_DIST_M, SCREEN_GIANT_ELEV_DEG, 1);
+    Vec3 gp = { g.position.x, g.position.y, g.position.z };
+    Vec3 rel = vecSub(gp, head);
+    CHECK_NEAR(sqrtf(vecDot(rel, rel)), 30.0f, 1e-3f);
+    CHECK_NEAR(asinf(rel.y / 30.0f) * 180.0f / (float)M_PI, SCREEN_GIANT_ELEV_DEG, 1e-3f);
+    CHECK_NEAR(rel.x, 0.0f, 1e-4f); // same bearing
+    CHECK(rel.z < -29.0f);
+    // Faces the head: its back (+Z) points straight at it, so tilted back by the elevation
+    Vec3 back = { 0.0f, 0.0f, 1.0f };
+    Vec3 n = quatRotate(g.orientation, back);
+    Vec3 toHead = vecNorm(vecSub(head, gp));
+    CHECK(vecDot(n, toHead) > 0.99999f);
+    CHECK_NEAR(screenPosePitch(g.orientation) * 180.0f / (float)M_PI, -SCREEN_GIANT_ELEV_DEG, 1e-2f);
+    CHECK_NEAR(screenPoseRoll(g.orientation), 0.0f, 1e-4f);
+    // Its centre sits 3.4 m above the eye; 80 deg wide flat it is 50.3 m across
+    CHECK(rel.y > 3.3f && rel.y < 3.45f);
+    CHECK_NEAR(screenFlatWidth(SCREEN_GIANT_FOV_DEG, SCREEN_GIANT_DIST_M), 50.35f, 0.05f);
+    float w = 0.0f, r = 0.0f;
+    screenPlacementForLocal(SCREEN_GIANT_FOV_DEG, SCREEN_GIANT_DIST_M, 0.0f, 1, &w, &r);
+    CHECK_NEAR(w, screenFlatWidth(80.0f, 30.0f), 1e-2f); // inside SCREEN_LOCAL_MAX_WIDTH
+    screenPlacementForLocal(SCREEN_GIANT_FOV_DEG, SCREEN_GIANT_DIST_M, 0.25f, 1, &w, &r);
+    CHECK_NEAR(r, 120.0f, 1e-2f); // 25% curve: a 120 m radius, PICO's own runs ~130 m
+    CHECK(w > 46.5f && w < 47.2f); // the arc: its edges come nearer than a flat screen's
+
+    // A screen off to the side keeps its bearing; a cog Tilt offset and roll are kept
+    XrPosef side = cur;
+    float yaw = 40.0f * (float)M_PI / 180.0f;
+    side.position.x = head.x - sinf(yaw) * 4.0f;
+    side.position.z = head.z - cosf(yaw) * 4.0f;
+    side.orientation = screenComputeFacingOrientation((Vec3){ side.position.x, side.position.y, side.position.z }, head, 0.05f, 0.03f, 0.0f);
+    XrPosef gs = screenGiantPose(side, head, head, 30.0f, SCREEN_GIANT_ELEV_DEG, 1);
+    Vec3 rs = vecSub((Vec3){ gs.position.x, gs.position.y, gs.position.z }, head);
+    CHECK_NEAR(atan2f(-rs.x, -rs.z), yaw, 1e-4f);
+    CHECK_NEAR(screenPoseYaw(gs.orientation), yaw, 1e-3f);
+    CHECK_NEAR(screenPoseRoll(gs.orientation), 0.03f, 1e-3f);
+    CHECK_NEAR(screenPosePitch(gs.orientation),
+               0.05f - SCREEN_GIANT_ELEV_DEG * (float)M_PI / 180.0f, 1e-3f);
+
+    // Face viewer off: turned to the head but upright as it was
+    XrPosef gu = screenGiantPose(cur, head, head, 30.0f, SCREEN_GIANT_ELEV_DEG, 0);
+    CHECK_NEAR(screenPosePitch(gu.orientation), 0.0f, 1e-4f);
+    CHECK_NEAR(screenPoseYaw(gu.orientation), 0.0f, 1e-4f);
+
+    // Straight overhead: goes out the way it faces
+    XrPosef up = cur;
+    up.position.x = head.x;
+    up.position.y = head.y + 2.0f;
+    up.position.z = head.z;
+    XrPosef gup = screenGiantPose(up, head, head, 30.0f, SCREEN_GIANT_ELEV_DEG, 1);
+    CHECK(gup.position.z < head.z - 29.0f);
+    CHECK(isfinite(gup.orientation.w));
+
+    // Asked past the cap it stays on the 40 m range
+    XrPosef gfar = screenGiantPose(cur, head, head, 90.0f, 0.0f, 1);
+    Vec3 rf = vecSub((Vec3){ gfar.position.x, gfar.position.y, gfar.position.z }, head);
+    CHECK_NEAR(sqrtf(vecDot(rf, rf)), SCREEN_DIST_MAX_M, 1e-3f);
+}
+
+// A trigger adjust from f: the stick held at (sx, sy) for n frames of stepMs, then the trigger
+// and the stick let go together. It is gliding on return.
+static void startGlide(ScreenInputState* st, ScreenInputFrame* f, ScreenInputResult* res,
+                       float sx, float sy, int n, int stepMs) {
+    f->triggerDown = 1;
+    screenInputStep(st, f, res);
+    for (int i = 0; i < n; i++) {
+        f->nowNs += MS(stepMs);
+        f->rStickX = sx;
+        f->rStickY = sy;
+        screenInputStep(st, f, res);
+    }
+    f->triggerDown = 0;
+    f->rStickX = 0.0f;
+    f->rStickY = 0.0f;
+    f->nowNs += MS(stepMs);
+    screenInputStep(st, f, res);
+}
+
+static void testGlideLandsBeforeAPaletteEditADragOrANewAdjust(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+    ScreenInputFrame f;
+    int saves;
+
+    // A palette press (a poke here: the screen sees no trigger) asks the glide to land: the next
+    // step saves it where the last frame had it, before the press is heard
+    screenInputInit(&st);
+    f = baseFrame(MS(20000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustGliding == 1);
+    CHECK(res.adjustSaved == 0);
+    float fovAtPress = res.fovDeg;
+    float distAtPress = res.distM;
+    CHECK(fovAtPress > 52.0f); // the adjust's size, not the 50 it started from
+    CHECK(screenInputRequestGlideCommit(&st) == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustUndone == 0);
+    CHECK_NEAR(res.fovDeg, fovAtPress, 1e-5f);
+    CHECK_NEAR(res.distM, distAtPress, 1e-5f);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    // From then on the frame's own numbers (where the glue put it), and no second save
+    f.curFovDeg = res.fovDeg;
+    f.curDistM = res.distM;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.fovDeg, fovAtPress, 1e-5f);
+    // Nothing gliding: nothing to land
+    CHECK(screenInputRequestGlideCommit(&st) == 0);
+    CHECK(screenInputRequestGlideCommit(NULL) == 0);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 0);
+
+    // The palette's numbers overtaking the request (StopGlide) drop it with the glide
+    screenInputInit(&st);
+    f = baseFrame(MS(22000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(screenInputRequestGlideCommit(&st) == 1);
+    CHECK(screenInputStopGlide(&st) == 1);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 0);
+    CHECK(res.adjustSavedInPlace == 0);
+
+    // A palette row the stick steps while it glides lands it first, on the same frame
+    screenInputInit(&st);
+    f = baseFrame(MS(24000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.nowNs += MS(11);
+    f.rStickX = 1.0f;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.paletteRowStep == 1);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.fovDeg > 52.0f);
+    float fovStepped = res.fovDeg;
+    f.curFovDeg = res.fovDeg;
+    f.rStickX = 0.0f;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.fovDeg, fovStepped, 1e-5f);
+    // ... and so does the stick click resetting a row
+    screenInputInit(&st);
+    f = baseFrame(MS(26000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 0.0f, 1.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    f.paletteOpen = 1;
+    f.target = SCREEN_TARGET_PALETTE_ROW;
+    f.rStickClick = 1;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.paletteRowReset == 1);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.distM > 3.2f);
+
+    // The grip held on the picture through a trigger adjust takes it as a drag again when the
+    // trigger is let go: the glide lands first, saved, and the drag holds that distance
+    screenInputInit(&st);
+    f = baseFrame(MS(28000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.sphereDragActive == 1);
+    f.nowNs += MS(11);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickY = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 0);
+    CHECK(res.sphereDragActive == 0);
+    float distHeld = res.distM;
+    CHECK(distHeld > 3.2f);
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.sphereDragActive == 1);
+    float distSaved = res.distM;
+    CHECK(distSaved >= distHeld - 1e-4f);
+    f.curDistM = distSaved;
+    saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved;
+        CHECK(res.sphereDragActive == 1);
+        CHECK(res.adjustGliding == 0);
+    }
+    CHECK(saves == 0);
+    CHECK_NEAR(res.distM, distSaved, 1e-5f);
+
+    // The trigger let go with the stick still pushed and the grip still held: the trigger
+    // adjust's glide lands and is saved first, and the grip's adjust starts on the next frame
+    // from there, so B then undoes the grip's adjust alone
+    screenInputInit(&st);
+    f = baseFrame(MS(32000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    f.nowNs += MS(11);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 0);
+    float fovTrigHeld = res.fovDeg;
+    f.triggerDown = 0;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustStarted == 0);
+    CHECK(res.adjustActive == 0);
+    CHECK(res.adjustGliding == 0);
+    CHECK(res.sphereDragActive == 0); // not a drag on the frame between
+    CHECK(res.seekDeltaSec == 0);
+    float fovLanded = res.fovDeg;
+    CHECK(fovLanded >= fovTrigHeld - 1e-4f);
+    f.curFovDeg = res.fovDeg; // what the glue put the screen at
+    f.curDistM = res.distM;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustStarted == 1);
+    CHECK(res.adjustActive == 1);
+    CHECK(res.adjustSaved == 0);
+    CHECK(st.adjustByGrip == 1);
+    CHECK_NEAR(st.preAdjustFovDeg, fovLanded, 1e-5f);
+    for (int i = 0; i < 10; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.fovDeg > fovLanded + 0.5f);
+    f.nowNs += MS(11);
+    f.btnB = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustUndone == 1);
+    CHECK_NEAR(res.fovDeg, fovLanded, 1e-5f);
+
+    // The same with the grip's own adjust glided off and the trigger held, stick pushed again
+    screenInputInit(&st);
+    f = baseFrame(MS(36000), 1.0f / 90.0f);
+    f.gripDown = 1;
+    screenInputStep(&st, &f, &res);
+    for (int i = 0; i < 30; i++) {
+        f.nowNs += MS(11);
+        f.rStickX = 1.0f;
+        screenInputStep(&st, &f, &res);
+    }
+    CHECK(res.adjustActive == 1);
+    CHECK(st.adjustByGrip == 1);
+    f.gripDown = 0;
+    f.rStickX = 0.0f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustGliding == 1);
+    f.nowNs += MS(11);
+    f.triggerDown = 1; // the press itself lands it
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSaved == 1);
+    CHECK(res.adjustGliding == 0);
+}
+
+static void testLandGlideAndRecentreSaveInPlace(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+    ScreenInputFrame f;
+
+    // Focus going: the glide lands where it is and the caller saves those numbers
+    screenInputInit(&st);
+    f = baseFrame(MS(40000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 0.0f, 1.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    float fl = -1.0f, dl = -1.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 1);
+    CHECK_NEAR(fl, res.fovDeg, 1e-5f);
+    CHECK_NEAR(dl, res.distM, 1e-5f);
+    CHECK(dl > 3.2f);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    fl = -1.0f;
+    dl = -1.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 0);
+    CHECK(fl == -1.0f && dl == -1.0f);
+    CHECK(screenInputLandGlide(NULL, &fl, &dl) == 0);
+    f.curFovDeg = res.fovDeg;
+    f.curDistM = res.distM;
+    int saves = 0;
+    for (int i = 0; i < 40; i++) {
+        f.nowNs += MS(11);
+        screenInputStep(&st, &f, &res);
+        saves += res.adjustSaved + res.adjustSavedInPlace;
+    }
+    CHECK(saves == 0);
+    // Out on the range's far end mid glide: the numbers handed back are the range's
+    st.adjustGliding = 1;
+    st.adjustDistM = 99.0f;
+    CHECK(screenInputLandGlide(&st, &fl, &dl) == 1);
+    CHECK_NEAR(dl, SCREEN_DIST_MAX_M, 1e-5f);
+    CHECK(screenInputLandGlide(&st, NULL, NULL) == 0);
+
+    // A recentre stopping it: the next step saves the screen as it then reads (turned round,
+    // not placed again from the adjust's old bearing)
+    screenInputInit(&st);
+    f = baseFrame(MS(44000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(res.adjustGliding == 1);
+    CHECK(screenInputStopGlideSaveNext(&st) == 1);
+    CHECK(screenInputAdjustHoldsScreen(&st) == 0);
+    f.curFovDeg = 57.5f;
+    f.curDistM = 3.4f;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK(res.adjustSaved == 0);
+    CHECK(res.adjustGliding == 0);
+    CHECK_NEAR(res.fovDeg, 57.5f, 1e-4f);
+    CHECK_NEAR(res.distM, 3.4f, 1e-4f);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 0);
+    // Nothing gliding: nothing to save
+    CHECK(screenInputStopGlideSaveNext(&st) == 0);
+    CHECK(screenInputStopGlideSaveNext(NULL) == 0);
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 0);
+    // A grab taking the screen on that next frame does not lose the save
+    screenInputInit(&st);
+    f = baseFrame(MS(48000), 1.0f / 90.0f);
+    startGlide(&st, &f, &res, 1.0f, 0.0f, 30, 11);
+    CHECK(screenInputStopGlideSaveNext(&st) == 1);
+    f.externalGrabActive = 1;
+    f.nowNs += MS(11);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK(res.adjustSaved == 0);
+}
+
+static void testGiantToggleSnapshotAndLocalCmdOrder(void) {
+    Vec3 head = { 0.2f, 0.1f, -0.3f };
+    XrPosef cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.orientation.w = 1.0f;
+    cur.position.x = head.x;
+    cur.position.y = head.y;
+    cur.position.z = head.z - 3.0f;
+    const Vec3 faceRef0 = { 0.0f, 0.0f, 0.0f };
+    ScreenGiantSnap snap;
+    memset(&snap, 0, sizeof(snap));
+    Vec3 faceRef = faceRef0;
+
+    // On: the far giant pose, what it replaced kept, the face reference turned to the head
+    XrPosef on = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef want = screenGiantPose(cur, head, faceRef0, SCREEN_GIANT_DIST_M, SCREEN_GIANT_ELEV_DEG, 1);
+    CHECK(memcmp(&on, &want, sizeof(on)) == 0);
+    CHECK(snap.valid == 1);
+    CHECK(memcmp(&snap.pose, &cur, sizeof(cur)) == 0);
+    CHECK(memcmp(&snap.appliedPose, &on, sizeof(on)) == 0);
+    CHECK(snap.faceRef.x == faceRef0.x && snap.faceRef.y == faceRef0.y && snap.faceRef.z == faceRef0.z);
+    CHECK(faceRef.x == head.x && faceRef.y == head.y && faceRef.z == head.z);
+    // Off while it still sits there: exactly what it replaced, face reference and all
+    XrPosef off = screenGiantToggle(&snap, 0, on, &faceRef, head, 3.0f, 1);
+    CHECK(memcmp(&off, &cur, sizeof(off)) == 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+    CHECK(snap.valid == 0);
+
+    // On again while still on it keeps the first snapshot, and off goes back to that
+    faceRef = faceRef0;
+    XrPosef on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef on2 = screenGiantToggle(&snap, 1, on1, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    CHECK(screenPoseNear(on1, on2) == 1);
+    CHECK(memcmp(&snap.pose, &cur, sizeof(cur)) == 0);
+    off = screenGiantToggle(&snap, 0, on2, &faceRef, head, 3.0f, 1);
+    CHECK(memcmp(&off, &cur, sizeof(off)) == 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+
+    // Moved since: off puts it level with the eye at the distance asked, on the bearing it is
+    // on now, and the snapshot is spent
+    faceRef = faceRef0;
+    on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    XrPosef moved = on1;
+    moved.position.x += 4.0f;
+    off = screenGiantToggle(&snap, 0, moved, &faceRef, head, 3.0f, 1);
+    CHECK(snap.valid == 0);
+    Vec3 rel = vecSub((Vec3){ off.position.x, off.position.y, off.position.z }, head);
+    CHECK_NEAR(sqrtf(vecDot(rel, rel)), 3.0f, 1e-3f);
+    CHECK_NEAR(rel.y, 0.0f, 1e-3f);
+    CHECK(rel.x > 0.2f); // its new bearing, not the old pose's straight ahead
+    CHECK(screenPoseNear(off, cur) == 0);
+    CHECK(faceRef.x == head.x && faceRef.y == head.y && faceRef.z == head.z);
+    // ... and an on after a move takes a new snapshot
+    faceRef = faceRef0;
+    on1 = screenGiantToggle(&snap, 1, cur, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    moved = on1;
+    moved.position.x += 4.0f;
+    screenGiantToggle(&snap, 1, moved, &faceRef, head, SCREEN_GIANT_DIST_M, 1);
+    CHECK(memcmp(&snap.pose, &moved, sizeof(moved)) == 0);
+
+    // Face viewer off leaves the face reference alone; past the range it stays on its far end
+    memset(&snap, 0, sizeof(snap));
+    faceRef = faceRef0;
+    on = screenGiantToggle(&snap, 1, cur, &faceRef, head, 90.0f, 0);
+    CHECK(faceRef.x == faceRef0.x && faceRef.y == faceRef0.y && faceRef.z == faceRef0.z);
+    rel = vecSub((Vec3){ on.position.x, on.position.y, on.position.z }, head);
+    CHECK_NEAR(sqrtf(vecDot(rel, rel)), SCREEN_DIST_MAX_M, 1e-3f);
+
+    // Near: within a millimetre and a hair of rotation
+    XrPosef p = cur;
+    CHECK(screenPoseNear(p, cur) == 1);
+    p.position.x += 5e-4f;
+    CHECK(screenPoseNear(p, cur) == 1);
+    p.position.x += 1e-3f;
+    CHECK(screenPoseNear(p, cur) == 0);
+    p = cur;
+    p.orientation.y += 2e-4f;
+    CHECK(screenPoseNear(p, cur) == 0);
+
+    // Two screen commands in one batch run in the order sent, the counter wrapping
+    CHECK(screenLocalCmdGiantFirst(5u, 4u) == 1);
+    CHECK(screenLocalCmdGiantFirst(4u, 5u) == 0);
+    CHECK(screenLocalCmdGiantFirst(1u, 0xFFFFFFFFu) == 1);
+    CHECK(screenLocalCmdGiantFirst(0xFFFFFFFFu, 2u) == 0);
+    CHECK(screenLocalCmdGiantFirst(7u, 7u) == 0);
+}
+
+// Held stick frames of 1/72 s with the trigger down; returns how many LIMIT ticks fired and
+// leaves the last frame's result in res
+static int holdStick(ScreenInputState* st, ScreenInputFrame* f, ScreenInputResult* res,
+                     float sx, float sy, float seconds) {
+    int ticks = 0;
+    int frames = (int)(seconds * 72.0f + 0.5f);
+    for (int i = 0; i < frames; i++) {
+        f->nowNs += MS(14);
+        f->dt = 1.0f / 72.0f;
+        f->triggerDown = 1;
+        f->rStickX = sx;
+        f->rStickY = sy;
+        screenInputStep(st, f, res);
+        ticks += res->hapticEvent == SCREEN_HAPTIC_LIMIT;
+    }
+    return ticks;
+}
+
+// Review: past 12 / 110 deg the distance rewrote the width for good, so a distance round trip
+// changed the size (50 deg at 3 m out to 40 m and back came back 109 deg; in to 0.5 m and back,
+// 26.8 deg). The nominal width is kept through distance changes, and only the size sets it.
+static void testNominalWidthRoundTrip(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f); // 2.7978 m
+    float fov = 0.0f;
+    float dist = 0.0f;
+
+    // --- The helpers, with the numbers the JVM test holds too ---
+    CHECK(screenApplyDistanceNominal(w0, 3.0f, 40.0f, &fov, &dist) == 1);
+    CHECK_NEAR(dist, 40.0f, 1e-5f);
+    CHECK_NEAR(fov, 12.0f, 1e-4f);
+    CHECK(screenApplyDistanceNominal(w0, 40.0f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 3.0f, 1e-5f);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+    CHECK(screenApplyDistanceNominal(w0, 3.0f, 0.5f, &fov, &dist) == 1);
+    CHECK_NEAR(fov, 110.0f, 1e-4f);
+    CHECK(screenApplyDistanceNominal(w0, 0.5f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 7.0f), 22.6029f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 13.3f), 12.0088f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 20.0f), 12.0f, 1e-4f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 1.5f), 86.0061f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 0.98f), 109.9745f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(screenFlatWidth(80.0f, 30.0f), 3.0f), 110.0f, 1e-4f);
+    // Small steps out to the end and back, as a held stick takes it: back to 50 deg
+    float d = 3.0f;
+    float fv = 50.0f;
+    for (int i = 0; i < 200; i++) {
+        screenApplyDistanceNominal(w0, d, d * 1.03f, &fv, &d);
+    }
+    CHECK_NEAR(d, 40.0f, 1e-5f);
+    CHECK_NEAR(fv, 12.0f, 1e-4f);
+    for (int i = 0; i < 400 && d > 3.0f + 1e-4f; i++) {
+        float next = d / 1.03f < 3.0f ? 3.0f : d / 1.03f;
+        screenApplyDistanceNominal(w0, d, next, &fv, &d);
+    }
+    CHECK_NEAR(d, 3.0f, 1e-5f);
+    CHECK_NEAR(fv, 50.0f, 1e-3f);
+    for (int i = 0; i < 200; i++) {
+        screenApplyDistanceNominal(w0, d, d / 1.03f, &fv, &d);
+    }
+    CHECK_NEAR(d, 0.5f, 1e-5f);
+    CHECK_NEAR(fv, 110.0f, 1e-4f);
+    for (int i = 0; i < 400 && d < 3.0f - 1e-4f; i++) {
+        float next = d * 1.03f > 3.0f ? 3.0f : d * 1.03f;
+        screenApplyDistanceNominal(w0, d, next, &fv, &d);
+    }
+    CHECK_NEAR(fv, 50.0f, 1e-3f);
+    // A screen whose width is the one it shows: the old call is the same thing
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 40.0f, &fov, &dist) == 1);
+    CHECK_NEAR(fov, 12.0f, 1e-4f);
+
+    // --- What a kept width is worth (screenNominalWidthFor) ---
+    CHECK_NEAR(screenNominalWidthFor(0.0f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(-1.0f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(NAN, 50.0f, 3.0f), w0, 1e-5f);
+    // Pushed out past 12 deg: the narrower width it was given is kept, also with the head a
+    // little off where it was (12.09 deg read at 39.7 m)
+    CHECK_NEAR(screenNominalWidthFor(w0, 12.0f, 40.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 12.09f, 39.7f), w0, 1e-5f);
+    // ...but one wider than a 12 deg screen shows cannot be (it would show more than 12 deg)
+    CHECK_NEAR(screenNominalWidthFor(screenFlatWidth(20.0f, 40.0f), 12.0f, 40.0f),
+               screenFlatWidth(12.0f, 40.0f), 1e-4f);
+    // Pulled in past 110 deg: the wider width is kept, a narrower one cannot be
+    CHECK_NEAR(screenNominalWidthFor(w0, 110.0f, 0.5f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(0.5f, 110.0f, 0.5f), screenFlatWidth(110.0f, 0.5f), 1e-4f);
+    // In between, it has to be the width shown, give or take 1%: else the size was changed
+    // somewhere that keeps none (2D Settings, a corner resize) and the width shown is the one
+    CHECK_NEAR(screenNominalWidthFor(w0 * 1.005f, 50.0f, 3.0f), w0 * 1.005f, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0 * 1.2f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 30.0f, 3.0f), screenFlatWidth(30.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(1000.0f, 110.0f, 40.0f), SCREEN_NOMINAL_MAX_W, 1e-3f);
+    CHECK_NEAR(SCREEN_NOMINAL_MAX_W, screenFlatWidth(110.0f, 40.0f), 1e-3f);
+    CHECK_NEAR(SCREEN_NOMINAL_MIN_W, screenFlatWidth(12.0f, 0.5f), 1e-5f);
+
+    // --- One gesture: out to 40 m and back in, the angle follows the width it started with ---
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 1.0f / 72.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 6.0f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 3.0f);
+    CHECK(res.distM > 1.0f && res.distM < 13.0f);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    // On in past 110 deg and back out to about 3 m: still the width it started with
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 6.0f);
+    CHECK_NEAR(res.distM, 0.5f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 110.0f, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 2.0f);
+    CHECK(res.distM > 1.0f && res.distM < 13.0f);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    // Let go: the glide (and its detent) keeps it, and the save carries it
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+
+    // --- Two gestures: saved pushed out at 40 m (12 deg), then brought back by another ---
+    screenInputInit(&st);
+    f = baseFrame(MS(100000), 1.0f / 72.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 6.0f);
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    float savedW = res.nominalWidthM;
+    CHECK_NEAR(savedW, w0, 1e-4f);
+    // What the caller keeps: the screen as placed (read off the head, a little off), and W
+    for (int kept = 0; kept < 2; kept++) {
+        ScreenInputState st2;
+        screenInputInit(&st2);
+        ScreenInputFrame g = baseFrame(MS(200000 + kept * 100000), 1.0f / 72.0f);
+        g.curFovDeg = 12.05f;
+        g.curDistM = 39.8f;
+        g.curNominalWidthM = kept ? savedW : 0.0f;
+        for (int i = 0; i < 5; i++) { // idle frames first: they keep it as well
+            g.nowNs += MS(14);
+            screenInputStep(&st2, &g, &res);
+        }
+        g.triggerDown = 1;
+        g.nowNs += MS(14);
+        screenInputStep(&st2, &g, &res);
+        holdStick(&st2, &g, &res, 0.0f, -1.0f, 3.5f);
+        CHECK(res.distM > 1.0f && res.distM < 13.0f);
+        if (kept) {
+            CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+            CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+        }
+        else {
+            // Without it (an old save): the width the 12 deg screen shows, so it comes in larger
+            CHECK(res.fovDeg > screenFovFromFlatWidth(w0, res.distM) + 5.0f);
+        }
+    }
+    // Right back to 3 m by the palette's way in (one call): 50 deg, as it left
+    CHECK(screenApplyDistanceNominal(savedW, 40.0f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+
+    // --- A new size after the push sets the width from the angle shown; B puts the old back ---
+    screenInputInit(&st);
+    f = baseFrame(MS(500000), 1.0f / 72.0f);
+    f.curFovDeg = 12.0f;
+    f.curDistM = 40.0f;
+    f.curNominalWidthM = w0;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    // Smaller at 12 deg: at the limit, nothing changes (the narrower width is kept)
+    holdStick(&st, &f, &res, -1.0f, 0.0f, 0.5f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 1.0f, 0.0f, 1.0f);
+    CHECK(res.fovDeg > 20.0f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, screenFlatWidth(res.fovDeg, 40.0f), 1e-3f);
+    // ...and the distance keeps that one now (once the size has stopped gliding)
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    CHECK_NEAR(res.nominalWidthM, screenFlatWidth(res.fovDeg, 40.0f), 1e-3f);
+    float wBig = res.nominalWidthM;
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 1.0f);
+    CHECK(res.distM < 39.0f);
+    CHECK_NEAR(res.fovDeg, screenFovForNominalWidth(wBig, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, wBig, 1e-3f);
+    // B: all of it undone, the pushed-out width with it
+    f.btnB = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustUndone == 1);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+}
+
+// Review: at 0.5 m and 110 deg a head 5 mm back reads 109.5 deg off the same screen, which the
+// adjust used to take for a screen of that width (W dropped: back at 3 m it was 26.8 deg). The
+// W the caller keeps is the screen's whatever the head reads; only a save is checked, once.
+static void headOffKeepsW(float setDist, float headDist, float pushTo) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    float shownFov = screenFovForNominalWidth(w0, setDist);
+    float physical = screenFlatWidth(shownFov, setDist);
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(900000), 1.0f / 72.0f);
+    f.curDistM = headDist;
+    f.curFovDeg = screenClampDistFov(screenFovFromFlatWidth(physical, headDist));
+    f.curNominalWidthM = w0;
+    for (int i = 0; i < 5; i++) { // idle frames with the head off: W stays
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+        CHECK_NEAR(screenInputNominalWidth(&st), w0, 1e-5f);
+    }
+    // A recentre's save in place, read off the head: W with it
+    st.restSavePending = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    // The stick from there: the angle is W's wherever it goes
+    f.triggerDown = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, pushTo > headDist ? 1.0f : -1.0f, 1.5f);
+    CHECK(fabsf(res.distM - headDist) > 0.3f);
+    CHECK_NEAR(res.fovDeg, screenFovForNominalWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    // ...and on to 3 m, the way the palette takes it: 50 deg, as it left
+    float fov = 0.0f, dist = 0.0f;
+    screenApplyDistanceNominal(res.nominalWidthM, res.distM, 3.0f, &fov, &dist);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+}
+
+static void testNominalWidthSurvivesTheHead(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    // 0.5 m, 110 deg, head 5 mm back
+    headOffKeepsW(0.5f, 0.505f, 3.0f);
+    // 0.8 m (still 110 deg for W0), head 1 cm back
+    headOffKeepsW(0.8f, 0.81f, 3.0f);
+    // 14 m, 12 deg, head 0.6 m forward
+    headOffKeepsW(14.0f, 13.4f, 3.0f);
+    // 40 m, 12 deg, head 0.6 m forward
+    headOffKeepsW(40.0f, 39.4f, 3.0f);
+
+    // screenKeptNominalWidth: the one kept, as it is; none, the width shown
+    CHECK_NEAR(screenKeptNominalWidth(w0, 109.5f, 0.505f), w0, 1e-6f);
+    CHECK_NEAR(screenKeptNominalWidth(w0, 40.0f, 3.0f), w0, 1e-6f);
+    CHECK_NEAR(screenKeptNominalWidth(0.0f, 40.0f, 3.0f), screenFlatWidth(40.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenKeptNominalWidth(NAN, 40.0f, 3.0f), screenFlatWidth(40.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenKeptNominalWidth(1000.0f, 40.0f, 3.0f), SCREEN_NOMINAL_MAX_W, 1e-3f);
+    CHECK_NEAR(screenKeptNominalWidth(0.01f, 40.0f, 3.0f), SCREEN_NOMINAL_MIN_W, 1e-6f);
+
+    // The one check, of a save: one saved in place reads its angle off the head too, and keeps W
+    float p05 = screenFlatWidth(110.0f, 0.5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p05, 0.505f), 0.505f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p05, 0.52f), 0.52f), w0, 1e-5f);
+    float p14 = screenFlatWidth(12.0f, 14.0f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p14, 13.4f), 13.4f), w0, 1e-5f);
+    // ...while one that does not fit the size saved with it is still the width that size makes
+    CHECK_NEAR(screenNominalWidthFor(w0, 20.0f, 40.0f), screenFlatWidth(20.0f, 40.0f), 1e-4f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 100.0f, 0.5f), screenFlatWidth(100.0f, 0.5f), 1e-4f);
+}
+
+// Review report: 50 deg at 3 m dragged by a corner to 70 deg at 3 m, restarted, then pushed to
+// 3.1 m came back 48.6 deg: the startup check took W against the size and distance keys (still
+// 50 deg, as the resize only saved the pose) and swapped it for their width. Now the resize is
+// saved as an adjust is (keys and palette, xr_input.c emitResizeSave) and the check is against
+// the restored pose itself (screenNominalWidthForPlacement), so either way W survives.
+static void testCornerResizeKeepsWAcrossRestart(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    const float curves[2] = { 0.0f, 0.5f };
+    for (int i = 0; i < 2; i++) {
+        float curve = curves[i];
+        int curved = curve > SCREEN_CURVE_EPS;
+        // The resize: the placement it makes and the W it sets (xr_input.c applyGrab)
+        float pw = 0.0f, pr = 0.0f;
+        screenPlacementForLocal(70.0f, 3.0f, curve, 1, &pw, &pr);
+        float w = screenKeptNominalWidth(0.0f, 70.0f, 3.0f);
+        CHECK_NEAR(w, screenFlatWidth(70.0f, 3.0f), 1e-5f);
+        CHECK_NEAR(screenFovFromPlacement(pw, 3.0f, pr, curved), 70.0f, 0.05f);
+
+        // Restart: W read back (mm in the prefs) and checked against the pose put back
+        float wSaved = roundf(w * 1000.0f) / 1000.0f;
+        float wBack = screenNominalWidthForPlacement(wSaved, pw, 3.0f, pr, curved);
+        CHECK_NEAR(wBack, wSaved, 1e-6f);
+        // ...and the first push keeps the angle the resize left (no jump to the 50 deg width)
+        float fov31 = screenFovForNominalWidth(wBack, 3.1f);
+        CHECK_NEAR(fov31, 2.0f * atanf(wSaved / 6.2f) * 180.0f / (float)M_PI, 1e-3f);
+        CHECK(fov31 > 68.0f && fov31 < 69.0f);
+        // What the old check did: against the stale 50 deg keys, W became theirs, and 3.1 m
+        // showed 48.6 deg
+        float wOld = screenNominalWidthFor(wSaved, 50.0f, 3.0f);
+        CHECK_NEAR(wOld, w0, 1e-5f);
+        CHECK_NEAR(screenFovForNominalWidth(wOld, 3.1f), 48.6f, 0.1f);
+
+        // A pose saved by an older resize (W from before it, 50 deg's): the check against the
+        // pose swaps it for the width the pose makes, so the push starts from 70 deg there too
+        float wLegacy = screenNominalWidthForPlacement(w0, pw, 3.0f, pr, curved);
+        CHECK_NEAR(screenFovForNominalWidth(wLegacy, 3.0f), 70.0f, 0.05f);
+        CHECK(screenFovForNominalWidth(wLegacy, 3.1f) > 68.0f);
+    }
+    // Flat: the placed distance read a little off the one it was resized at (the head was off the
+    // origin) still keeps W, as a flat screen's width is W whatever the distance
+    {
+        float pw = 0.0f, pr = 0.0f;
+        screenPlacementForLocal(70.0f, 3.0f, 0.0f, 1, &pw, &pr);
+        float w = screenKeptNominalWidth(0.0f, 70.0f, 3.0f);
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 3.3f, pr, 0), w, 1e-6f);
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 2.7f, pr, 0), w, 1e-6f);
+        // None saved: the width the pose makes
+        CHECK_NEAR(screenNominalWidthForPlacement(0.0f, pw, 3.0f, pr, 0), pw, 1e-4f);
+        // A placed distance out of range reads as the nearest end
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 0.1f, pr, 0),
+                   screenNominalWidthFor(w, screenFovFromPlacement(pw, 0.5f, pr, 0), 0.5f), 1e-6f);
+    }
+}
+
+// Review report: the 巨幕 W (50.3 m) pulled in to 0.6 m (110 deg), moved by the bar out to 1.0 m
+// (81.2 deg, the screen keeps its width), then pushed by the stick to 1.05 m jumped to 110 deg:
+// W still read 50 m. The move's end now checks W against the screen where it was let go
+// (screenNominalWidthAfterMove, from grabMoveFinished), so the push goes on from 81 deg.
+static void testMoveRechecksNominalWidth(void) {
+    const float wGiant = 50.3f;
+    Vec3 head = { 0.0f, 0.0f, 0.0f };
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+
+    float pw = 0.0f, pr = 0.0f;
+    screenPlacementForLocal(110.0f, 0.6f, 0.0f, 1, &pw, &pr);
+    pose.position.z = -1.0f;
+    float shown = screenFovFromPlacement(pw, 1.0f, pr, 0);
+    CHECK_NEAR(shown, 81.2f, 0.1f);
+    float w = screenNominalWidthAfterMove(wGiant, pose, head, pw, pr, 0);
+    CHECK_NEAR(w, pw, 1e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w, 1.0f), shown, 0.05f);
+    float pushed = screenFovForNominalWidth(w, 1.05f);
+    CHECK_NEAR(pushed, 78.4f, 0.15f);
+    // What it did before: 110 deg at 1.05 m
+    CHECK_NEAR(screenFovForNominalWidth(wGiant, 1.05f), 110.0f, 1e-3f);
+    // ...and the stick's distance step from there agrees
+    float outFov = 0.0f;
+    float outDist = 0.0f;
+    screenApplyDistanceNominal(w, 1.0f, 1.05f, &outFov, &outDist);
+    CHECK_NEAR(outDist, 1.05f, 1e-4f);
+    CHECK_NEAR(outFov, pushed, 0.05f);
+
+    // Off the head's axis (moved sideways and up): the head's distance is the one read
+    pose.position.x = 0.6f;
+    pose.position.y = 0.8f;
+    pose.position.z = 0.0f;
+    CHECK_NEAR(screenNominalWidthAfterMove(wGiant, pose, head, pw, pr, 0), pw, 1e-3f);
+
+    // A move that leaves the angle where W puts it keeps W: 12 deg at 40 m moved sideways
+    // (still 40 m) keeps the narrower width it was pushed out with
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    float fw = 0.0f, fr = 0.0f;
+    screenPlacementForLocal(12.0f, 40.0f, 0.0f, 1, &fw, &fr);
+    pose.position.x = 40.0f * sinf(0.5f);
+    pose.position.y = 0.0f;
+    pose.position.z = -40.0f * cosf(0.5f);
+    CHECK_NEAR(screenNominalWidthAfterMove(w0, pose, head, fw, fr, 0), w0, 1e-5f);
+    // ...and a mid-range screen moved, not nearer or farther, keeps its own
+    float mw = 0.0f, mr = 0.0f;
+    screenPlacementForLocal(70.0f, 3.0f, 0.0f, 1, &mw, &mr);
+    float w70 = screenFlatWidth(70.0f, 3.0f);
+    pose.position.x = 3.0f * sinf(-0.4f);
+    pose.position.z = -3.0f * cosf(-0.4f);
+    CHECK_NEAR(screenNominalWidthAfterMove(w70, pose, head, mw, mr, 0), w70, 1e-5f);
+
+    // Curved: the same, by the angle the arc shows from the head
+    float cw = 0.0f, cr = 0.0f;
+    screenPlacementForLocal(110.0f, 0.6f, 0.5f, 1, &cw, &cr);
+    pose.position.x = 0.0f;
+    pose.position.z = -1.0f;
+    float cShown = screenFovFromPlacement(cw, 1.0f, cr, 1);
+    float cwN = screenNominalWidthAfterMove(wGiant, pose, head, cw, cr, 1);
+    CHECK_NEAR(screenFovForNominalWidth(cwN, 1.0f), cShown, 0.05f);
+    CHECK(screenFovForNominalWidth(cwN, 1.05f) < cShown);
+}
+
+// Headset report: pushed as far as it goes, then made bigger or smaller, the screen was no longer
+// as far as it goes (the far end was where the screen got to 12 deg wide, so it moved with the
+// size). Now the far end is 40 m and the near end 0.5 m for every size, and a resize never
+// moves the distance.
+static void testFarthestStaysFarthestAcrossResize(void) {
+    ScreenInputState st;
+    ScreenInputResult res;
+
+    // --- Far ---
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 1.0f / 72.0f);
+    f.triggerDown = 1; // default 50 deg at 3 m
+    screenInputStep(&st, &f, &res);
+    // All the way out: 3 -> 40 m is ln(13.3) / ln(1.741) = 4.7 s at full deflection
+    int ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 6.0f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+    CHECK(ticks == 1);
+    CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
+    // Centre, then enlarge for a second: the distance stays at 40 m
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, 1.0f, 0.0f, 1.0f);
+    CHECK(res.fovDeg > 25.0f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
+    // Pushing on is at the limit at once: one tick, nothing moves
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    float fovBig = res.fovDeg;
+    ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 0.5f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(res.fovDeg, fovBig, 1e-3f);
+    // Enlarge to the 90 deg end, then shrink to the 30 deg end: still 40 m, still the limit
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, 1.0f, 0.0f, 4.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 0.3f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, -1.0f, 0.0f, 4.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 0.3f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
+    CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
+    // Let go: it is saved at 40 m
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
+
+    // A new adjust on that saved 40 m screen, after a resize at 40 m, is at the far limit at once
+    float sizesAt40[] = { 12.0f, 30.0f, 50.0f, 64.3f, 90.0f, 110.0f };
+    for (int i = 0; i < (int)(sizeof(sizesAt40) / sizeof(sizesAt40[0])); i++) {
+        screenInputInit(&st);
+        f = baseFrame(MS(100000), 1.0f / 72.0f);
+        f.curFovDeg = sizesAt40[i];
+        f.curDistM = SCREEN_DIST_MAX_M;
+        f.triggerDown = 1;
+        screenInputStep(&st, &f, &res);
+        CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_FAR) != 0);
+        ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 0.3f);
+        CHECK(ticks == 1);
+        CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+        CHECK_NEAR(res.fovDeg, sizesAt40[i], 1e-3f);
+    }
+
+    // --- Near ---
+    screenInputInit(&st);
+    f = baseFrame(MS(200000), 1.0f / 72.0f);
+    f.triggerDown = 1; // default 50 deg at 3 m: 110 deg at 0.98 m, then it shrinks to hold 110
+    screenInputStep(&st, &f, &res);
+    ticks = holdStick(&st, &f, &res, 0.0f, -1.0f, 4.5f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MAX_DEG, 1e-3f);
+    CHECK(ticks == 1);
+    CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_NEAR) != 0);
+    // Shrink (110 deg is past the size axis's 90, so it comes back into range), then pull on
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, -1.0f, 0.0f, 1.0f);
+    CHECK(res.fovDeg < 100.0f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    float fovSmall = res.fovDeg;
+    ticks = holdStick(&st, &f, &res, 0.0f, -1.0f, 0.3f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    CHECK_NEAR(res.fovDeg, fovSmall, 1e-3f);
+    // Shrink to the 30 deg end, enlarge to the 90 deg end: still 0.5 m, still the limit
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, -1.0f, 0.0f, 4.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MIN_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    ticks = holdStick(&st, &f, &res, 0.0f, -1.0f, 0.3f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    holdStick(&st, &f, &res, 1.0f, 0.0f, 4.0f);
+    CHECK_NEAR(res.fovDeg, SCREEN_FOV_MAX_DEG, 1e-3f);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    ticks = holdStick(&st, &f, &res, 0.0f, -1.0f, 0.3f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MIN_M, 1e-5f);
+    CHECK((res.stickBadgeLimits & STICK_BADGE_LIMIT_NEAR) != 0);
+
+    // From the near end straight back out to the far end, whatever the size became
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f); // centred: anything still gliding stops
+    ticks = holdStick(&st, &f, &res, 0.0f, 1.0f, 9.0f);
+    CHECK(ticks == 1);
+    CHECK_NEAR(res.distM, SCREEN_DIST_MAX_M, 1e-4f);
+    CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -4311,5 +6018,17 @@ int main(void) {
     testReleaseFinishesTheTurnTowardTheHead();
     testOffCentreRoundTripComesBack();
     testRestoreKeepsTheSavedPoseAndFaceRef();
+    testStickRampGlideAndFrameRateIndependence();
+    testGlideLandsOnDetentsAheadAndStopsAtLimits();
+    testGlideUndoCommitAndHandOff();
+    testGiantPlacementPose();
+    testGlideLandsBeforeAPaletteEditADragOrANewAdjust();
+    testLandGlideAndRecentreSaveInPlace();
+    testGiantToggleSnapshotAndLocalCmdOrder();
+    testFarthestStaysFarthestAcrossResize();
+    testNominalWidthRoundTrip();
+    testNominalWidthSurvivesTheHead();
+    testCornerResizeKeepsWAcrossRestart();
+    testMoveRechecksNominalWidth();
     return checksDone("xr_screen_ctrl");
 }

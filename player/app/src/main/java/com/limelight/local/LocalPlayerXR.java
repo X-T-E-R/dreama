@@ -1,6 +1,7 @@
 package com.limelight.local;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.media.MediaExtractor;
@@ -12,6 +13,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -56,6 +58,7 @@ import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
 import com.limelight.local.plugin.PluginHostGuards;
+import com.limelight.local.privacy.PrivacyLaunchGate;
 import com.limelight.local.smb.SmbClientPool;
 import com.limelight.local.smb.SmbDataSource;
 import com.limelight.local.smb.SmbFs;
@@ -88,6 +91,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
@@ -121,6 +125,8 @@ public class LocalPlayerXR extends Activity
     public static final String EXTRA_SOURCE_ID = "source_id";
     public static final String EXTRA_ITEM_ID = "item_id";
     public static final String EXTRA_PARENT_ID = "parent_id";
+    // What the library or plugin knows of the picture's shape: a StereoHint's name (VR180, SBS ...)
+    public static final String EXTRA_STEREO_HINT = "stereo_hint";
     // Plugin playback: opaque instance ID + optional known duration (never raw URL or headers)
     public static final String EXTRA_PLUGIN_INSTANCE_ID = "plugin_instance_id";
     public static final String EXTRA_DURATION_MS = "duration_ms";
@@ -135,6 +141,12 @@ public class LocalPlayerXR extends Activity
     private static final long PROBE_WAIT_MS = 8000;
     // The session's screen keeps its shape; a picture further off than this starts it again
     private static final float SHAPE_SLACK = 0.03f;
+    // A flat picture this many times the session's pixels starts it again, or the screen would
+    // show it at the size the session started with
+    private static final float SIZE_GROWTH_SLACK = 1.5f;
+    // How long a local file's tracks get to say what the container knows of its shape (a round
+    // film tagged only in its sv3d box) before the session starts without them
+    private static final long SHAPE_WAIT_MS = 1500;
 
     private Map<String, String> headers = Collections.emptyMap();
 
@@ -179,6 +191,14 @@ public class LocalPlayerXR extends Activity
     private volatile boolean initialVideoHasExplicitStereoOn;
     private volatile StereoSourceFormat savedVideoSourceOverride;
     private volatile StereoSourceFormat activeSourceFormatUi = StereoSourceFormat.AUTO;
+    // What is known of the picture's shape, for 自动 to pick flat, 左右 / 上下 or round (ImmersiveFormat.kt)
+    private final SourceShapeTracker sourceShape = new SourceShapeTracker();
+    private volatile ImmersiveLayout savedVideoImmersiveLayout;
+    // The names the shape is read from: the file's (not a content:// id) and the title
+    private volatile String shapeFileName;
+    private volatile String shapeTitle;
+    // Said once a video, as 自动 puts it round the viewer
+    private volatile boolean immersiveNoticePending;
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
@@ -199,6 +219,31 @@ public class LocalPlayerXR extends Activity
     private boolean activeSubtitleIsUnsupportedOnWorker;
     private boolean barScrubbing;
     private float barScrubFraction = Float.NaN;
+    // ---- round the viewer the bar's controls on the palette's dock (TransportDock) ----
+    // Main thread: the art, a drag of its track, and what was last posted
+    private TransportDock dock;
+    private boolean dockScrubbing;
+    private float dockScrubFraction = Float.NaN;
+    private boolean dockPrimed;
+    private boolean dockForce;
+    private long dockDrawKey;
+    private boolean dockLastOpen;
+    private boolean dockErrorSummoned;
+    private boolean dockLastPlayWhenReady;
+    // The pointer on the dock in its own texels (NaN off it), written by the render thread:
+    // x and y in one word (TransportDock.packPoint), so the main thread never draws the x of
+    // one point with the y of the next
+    private volatile long dockHover = TransportDock.NO_POINT;
+    // Render thread only: the last point published, and a track press held
+    private float rtDockHoverX = Float.NaN;
+    private float rtDockHoverY = Float.NaN;
+    private boolean rtDockScrub;
+    private float rtDockLastX = Float.NaN;
+    private final AtomicBoolean dockRedrawPending = new AtomicBoolean();
+    private final Runnable dockRedrawTask = () -> {
+        dockRedrawPending.set(false);
+        drawDock();
+    };
     private int lastPaletteRowMask = -1;
     private int lastPaletteTabOnWorker = -1;
     private Tracks latestTracks = Tracks.EMPTY;
@@ -234,6 +279,9 @@ public class LocalPlayerXR extends Activity
 
     // What a cast's stream says its picture is, for the session's size
     private final CountDownLatch probed = new CountDownLatch(1);
+    // The current file's tracks are in, so how its picture goes up is known: until then the
+    // session holds it back, so a round film never shows flat for a moment first
+    private volatile boolean pictureShapeKnown;
     private volatile int probeW, probeH;
     private volatile float probeFps;
 
@@ -266,6 +314,12 @@ public class LocalPlayerXR extends Activity
         super.onCreate(savedInstanceState);
         XrLeakDiagnostics.onLocalPlayerCreated();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        // An intent from outside the app that plays a locked source goes to the wall's PIN first
+        if (PrivacyLaunchGate.interceptIfLocked(this, getIntent())) {
+            finish();
+            return;
+        }
 
         final PluginLaunchArgs pluginArgs;
         try {
@@ -556,15 +610,15 @@ public class LocalPlayerXR extends Activity
                             fallbackDurationMs = media.getDurationMs();
                         }
                         final boolean supportsDm = pluginSession != null && pluginSession.getSupportsDanmaku();
-                        final StereoSourceFormat hintFormat =
-                                media.getStereoHint() == StereoHint.SBS ? StereoSourceFormat.SBS
-                                        : (media.getStereoHint() == StereoHint.OU
-                                                ? StereoSourceFormat.OU
-                                                : StereoSourceFormat.AUTO);
+                        // The plugin's own say on the picture, over the one the wall launched with;
+                        // its 2D says nothing (the title or the container may still)
+                        final StereoHint mediaHint = media.getStereoHint();
+                        noteSourceShape(in -> mediaHint != null && mediaHint != StereoHint.MONO
+                                ? in.withHint(mediaHint) : in);
                         // Resolve synchronously BEFORE prepare() so onTracksChanged -> startSession
-                        // sees the plugin SBS/OU hint and skips unnecessary depth-model startup.
+                        // sees the plugin SBS/OU/180/360 hint and skips unnecessary depth-model startup.
                         activeSourceFormatUi = PaletteTrackManager.resolveInitialSourceFormat(
-                                savedVideoSourceOverride, hintFormat);
+                                savedVideoSourceOverride, sourceShape.current().getFormat());
                         danmakuSupportedUi = supportsDm;
                         DanmakuSessionManager dm = danmakuManager;
                         if (dm != null) {
@@ -582,7 +636,7 @@ public class LocalPlayerXR extends Activity
                         postToPaletteWorker(() -> {
                             if (palette != null) {
                                 palette.setDanmakuSupported(supportsDm);
-                                palette.seedDefaultSourceFormat(hintFormat);
+                                palette.seedSourceShape(sourceShape.current());
                                 activeSourceFormatUi = palette.getEffectiveSourceFormat();
                                 updateTransportBarAspect();
                                 syncDanmakuContextOnWorker();
@@ -708,6 +762,7 @@ public class LocalPlayerXR extends Activity
 
     // Off the main thread: start() waits on the OpenXR session's init
     private void startSession(Uri uri, boolean cast, boolean pluginMode, String logLabel) {
+        final int shapeVideo = sourceShape.getVideo();
         int[] size;
         float fps;
         boolean guessed = false;
@@ -729,6 +784,26 @@ public class LocalPlayerXR extends Activity
         } else {
             size = videoSize(uri);
             fps = frameRate(uri);
+            if (!pictureShapeKnown) {
+                // A film only its container says is round starts round, without the depth
+                // model or the screen's double-wide picture
+                try {
+                    probed.await(SHAPE_WAIT_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+
+        if (!guessed) {
+            // The frame's shape, and for a picked file its own name: a round picture is known
+            // before the session starts, so it starts round and without the depth model
+            final int fw = size[0], fh = size[1];
+            final String displayName = cast || pluginMode ? null : displayNameOf(uri);
+            noteSourceShape(shapeVideo, in -> {
+                SourceShapeInputs next = in.withFrame(fw, fh);
+                return displayName != null ? next.withName(shapeNameClue(displayName)) : next;
+            });
         }
 
         PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(getApplicationContext());
@@ -766,7 +841,16 @@ public class LocalPlayerXR extends Activity
         r.setLocalMedia(true);
         r.setDepthAlignedEligible(alignRenderersFactory != null);
         r.setInitialStereoLive(startStereoLive);
-        r.setInitialSourceFormat(activeSourceFormatUi.getNativeCode());
+        // A round picture is not on the screen: the screen's stereo pass starts as for 2D
+        r.setInitialSourceFormat(activeSourceFormatUi.getFlatNativeCode());
+        ImmersiveMode startMode = startImmersiveMode();
+        r.setImmersiveMode(startMode.getProjection(), startMode.getLayout().getNativeCode());
+        if (startMode.isImmersive()) {
+            LimeLog.info("depth3d: starts round the viewer, " + activeSourceFormatUi
+                    + " " + startMode.getLayout());
+        }
+        // Still no tracks: the picture waits for them (applyPaletteStereoOnWorker lets it go)
+        r.setPictureHold(!pictureShapeKnown);
         r.setInputListener(this);
         r.setSessionListener(this);
         if (!r.start(this, size[0], size[1], prefs)) {
@@ -964,8 +1048,24 @@ public class LocalPlayerXR extends Activity
         // Retrying a quality the source refuses is pointless when another one is on offer
         errorSwitchQuality = ui.getSwitchQuality() && qualitySwitcher != null && qualitySwitcher.hasOtherChoice();
         notice(errorReason, null);
+        releasePictureHold();
         probed.countDown();
         tickBar();
+    }
+
+    /**
+     * The current file's tracks are in (or it failed): the picture may show. Queued on the
+     * palette's worker behind the reseed the tracks asked for, so the session has heard how the
+     * picture goes up before it is let go.
+     */
+    private void releasePictureHold() {
+        pictureShapeKnown = true;
+        postToPaletteWorker(() -> {
+            XrRenderer r = renderer;
+            if (r != null && pictureShapeKnown) {
+                r.setPictureHold(false);
+            }
+        });
     }
 
     private boolean isRefreshInFlight() {
@@ -1415,7 +1515,8 @@ public class LocalPlayerXR extends Activity
                     if (xrReady != null && !afterSwap) {
                         xrReady.notifyPalettePlaybackStart();
                     }
-                    if (!afterSwap) {
+                    if (!afterSwap && !showImmersiveNotice(renderer)) {
+                        // The screen's gesture hint is for a screen, which a round picture has not
                         tryShowFirstTimeGestureHint(renderer);
                     }
                     p.setPlayWhenReady(wantPlay);
@@ -1516,7 +1617,15 @@ public class LocalPlayerXR extends Activity
             latestTracks = tracks;
             updatePaletteTracksFromExo(tracks);
             if (checkUndecodableTracks(tracks)) {
+                releasePictureHold();
                 return;
+            }
+            Format shapeFormat = videoFormat(tracks);
+            if (shapeFormat != null) {
+                noteContainerShape(shapeFormat);
+            }
+            if (!tracks.isEmpty()) {
+                releasePictureHold();
             }
             if (tracks.isEmpty() || probed.getCount() == 0) {
                 return;
@@ -1545,8 +1654,12 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             checkShape = false;
-            float off = (size.width / (float) size.height) / (sessionW / (float) sessionH);
-            if (Math.abs(off - 1f) > SHAPE_SLACK && !getIntent().getBooleanExtra(EXTRA_RELAUNCHED, false)) {
+            // Round the viewer the session sizes its picture to the film itself
+            StereoSourceFormat known = PaletteTrackManager.resolveInitialSourceFormat(
+                    savedVideoSourceOverride, sourceShape.current().getFormat());
+            boolean round = activeSourceFormatUi.isImmersive() || known.isImmersive();
+            if (relaunchForSize(size.width, size.height, sessionW, sessionH, round,
+                    getIntent().getBooleanExtra(EXTRA_RELAUNCHED, false))) {
                 relaunch();
             }
         }
@@ -1616,6 +1729,164 @@ public class LocalPlayerXR extends Activity
         return any;
     }
 
+    // ---- The picture's shape: flat, 左右 / 上下, or round the viewer (ImmersiveFormat.kt) ----
+
+    /**
+     * Takes in more of what is known about the picture. When that changes what 自动 picks the
+     * palette is seeded again, on its worker, from the latest of it.
+     */
+    private void noteSourceShape(kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
+        noteSourceShape(sourceShape.getVideo(), change);
+    }
+
+    // As above, for what was looked up for one video (SourceShapeTracker.video): dropped when
+    // another has started since
+    private void noteSourceShape(int forVideo,
+                                 kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
+        SourceShapeDefaults d = sourceShape.update(forVideo, change);
+        if (d == null) {
+            return;
+        }
+        if (renderer == null) {
+            // What the session about to start starts with; once it is up the palette, which
+            // also has the viewer's choices made since, says (on its worker)
+            activeSourceFormatUi = PaletteTrackManager.resolveInitialSourceFormat(
+                    savedVideoSourceOverride, d.getFormat());
+        }
+        postToPaletteWorker(this::reseedSourceShapeOnWorker);
+    }
+
+    // The container's own spatial metadata (MP4 sv3d / st3d, Matroska Projection / StereoMode)
+    private void noteContainerShape(Format f) {
+        final SourceShapeClue clue = SourceShape.fromContainer(f.projectionData, f.stereoMode);
+        boolean turned = f.rotationDegrees == 90 || f.rotationDegrees == 270;
+        final int w = turned ? f.height : f.width;
+        final int h = turned ? f.width : f.height;
+        noteSourceShape(in -> in.withContainer(clue).withFrame(w, h));
+    }
+
+    private void reseedSourceShapeOnWorker() {
+        if (palette == null) {
+            return;
+        }
+        StereoSourceFormat beforeFormat = palette.getEffectiveSourceFormat();
+        ImmersiveMode beforeMode = palette.immersiveMode();
+        palette.seedSourceShape(sourceShape.current());
+        activeSourceFormatUi = palette.getEffectiveSourceFormat();
+        ImmersiveMode mode = palette.immersiveMode();
+        boolean changed = beforeFormat != activeSourceFormatUi || !beforeMode.equals(mode);
+        if (changed) {
+            LimeLog.info("depth3d: the picture's shape is now " + activeSourceFormatUi
+                    + (mode.isImmersive() ? " " + mode.getLayout() : ""));
+            updateTransportBarAspect();
+            syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
+        }
+        XrRenderer xr = renderer;
+        if (xr != null) {
+            if (changed) {
+                applyPaletteStereoOnWorker(xr);
+            }
+            redrawPaletteOnWorker(xr);
+        }
+    }
+
+    // What the session starts with, before the palette's worker has said
+    private ImmersiveMode startImmersiveMode() {
+        StereoSourceFormat f = activeSourceFormatUi;
+        ImmersiveLayout saved = savedVideoImmersiveLayout;
+        return ImmersiveMode.of(f, saved != null ? saved : sourceShape.current().layoutFor(f));
+    }
+
+    private SourceShapeClue shapeNameClue(String displayName) {
+        return SourceShape.fromNames(displayName, shapeFileName, shapeTitle);
+    }
+
+    // A picked file's own name: a content:// address says only its id
+    private String displayNameOf(Uri uri) {
+        if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
+            return null;
+        }
+        try (android.database.Cursor c = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                return i >= 0 ? c.getString(i) : null;
+            }
+        } catch (RuntimeException e) {
+            LimeLog.info("depth3d: no display name for the picked file: " + e.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    /**
+     * As a video is ready: says 自动 put it round the viewer, and how to bring its middle to the
+     * front, the first time a run of the app does that with each projection
+     * ({@link ImmersiveNoticePolicy}). True while the picture is round, so the screen's own hint
+     * stays back.
+     */
+    private boolean showImmersiveNotice(XrRenderer r) {
+        StereoSourceFormat f = activeSourceFormatUi;
+        if (!f.isImmersive()) {
+            return false;
+        }
+        if (immersiveNoticePending && savedVideoSourceOverride == null && r != null) {
+            immersiveNoticePending = false;
+            if (ImmersiveNoticePolicy.PROCESS.take(f)) {
+                r.showNotice(getString(f == StereoSourceFormat.VR360
+                                ? R.string.imm_notice_title_360 : R.string.imm_notice_title_180),
+                        getString(R.string.imm_notice_sub));
+            } else {
+                LimeLog.info("depth3d: immersive notice already said this run for " + f);
+            }
+        }
+        return true;
+    }
+
+    private ImmersiveStrings buildImmersiveStrings() {
+        return new ImmersiveStrings(
+                getString(R.string.imm_palette_source_180),
+                getString(R.string.imm_palette_source_360),
+                getString(R.string.imm_palette_row_layout),
+                getString(R.string.imm_palette_layout_mono),
+                getString(R.string.imm_palette_layout_sbs),
+                getString(R.string.imm_palette_layout_ou),
+                getString(R.string.imm_palette_strength_reason),
+                getString(R.string.imm_palette_row_display),
+                getString(R.string.imm_palette_display_standard),
+                getString(R.string.imm_palette_display_compat),
+                getString(R.string.imm_palette_display_hint),
+                getString(R.string.imm_palette_screen_reason),
+                getString(R.string.imm_palette_environment_reason),
+                getString(R.string.imm_palette_danmaku_hidden),
+                getString(R.string.imm_toast_danmaku_hidden),
+                buildComfortStrings());
+    }
+
+    private ImmersiveComfortStrings buildComfortStrings() {
+        return new ImmersiveComfortStrings(
+                getString(R.string.imm_comfort_tab),
+                getString(R.string.imm_comfort_row_ui_dist),
+                getString(R.string.imm_comfort_row_parallax),
+                getString(R.string.imm_comfort_row_vertical),
+                getString(R.string.imm_comfort_row_pitch),
+                getString(R.string.imm_comfort_row_roll),
+                getString(R.string.imm_comfort_row_dim),
+                getString(R.string.imm_comfort_more),
+                getString(R.string.imm_comfort_back),
+                getString(R.string.imm_comfort_mono_reason),
+                getString(R.string.imm_comfort_none),
+                getString(R.string.imm_comfort_parallax_near),
+                getString(R.string.imm_comfort_parallax_far),
+                getString(R.string.imm_comfort_vertical_up),
+                getString(R.string.imm_comfort_vertical_down),
+                getString(R.string.imm_comfort_pitch_up),
+                getString(R.string.imm_comfort_pitch_down),
+                getString(R.string.imm_comfort_roll_cw),
+                getString(R.string.imm_comfort_roll_ccw),
+                getString(R.string.imm_comfort_dim_off));
+    }
+
     // A notice now, or once the session is up to show it
     private void notice(String text, String more) {
         XrRenderer r = renderer;
@@ -1627,10 +1898,28 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /**
+     * Whether a new picture starts the session again: another shape than the session's screen,
+     * or a flat one much bigger than the session's (shown at the session's size it would be
+     * soft). Round the viewer the session sizes its picture to the film itself. Once a launch.
+     */
+    static boolean relaunchForSize(int newW, int newH, int sessW, int sessH,
+                                   boolean round, boolean relaunched) {
+        if (relaunched || newW <= 0 || newH <= 0 || sessW <= 0 || sessH <= 0) {
+            return false;
+        }
+        float off = (newW / (float) newH) / (sessW / (float) sessH);
+        if (Math.abs(off - 1f) > SHAPE_SLACK) {
+            return true;
+        }
+        return !round && (long) newW * newH > SIZE_GROWTH_SLACK * ((long) sessW * sessH);
+    }
+
     // The session's screen has the shape it started with: a cast or plugin stream of another
     // shape gets a session of its own, at the same place in the video
+    // (or a flat one much bigger than it)
     private void relaunch() {
-        LimeLog.info("depth3d: the picture is another shape, starting the session again");
+        LimeLog.info("depth3d: the picture is another shape or much bigger, starting the session again");
         Intent nextIntent = new Intent(this, LocalPlayerXR.class)
                 .putExtras(getIntent())
                 .putExtra(EXTRA_RELAUNCHED, true)
@@ -1679,6 +1968,9 @@ public class LocalPlayerXR extends Activity
         if (p == null || relaunch != null) {
             return;
         }
+        if (PrivacyLaunchGate.interceptIfLocked(this, intent)) {
+            return;
+        }
         final PluginLaunchArgs incomingPlugin;
         try {
             incomingPlugin = resolvePluginIntentOrThrow(intent);
@@ -1717,6 +2009,24 @@ public class LocalPlayerXR extends Activity
         setIntent(intent);
         initPaletteForIntent(intent, false);
         latestTracks = Tracks.EMPTY;
+        final Uri pickedUri = intent.getData();
+        if (!incomingIsPlugin && next == 0 && pickedUri != null
+                && ContentResolver.SCHEME_CONTENT.equals(pickedUri.getScheme())) {
+            // A picked file's own name, as startSession reads it for the first: off the main thread
+            final int shapeVideo = sourceShape.getVideo();
+            postToPaletteWorker(() -> {
+                String displayName = displayNameOf(pickedUri);
+                if (displayName != null) {
+                    noteSourceShape(shapeVideo, in -> in.withName(shapeNameClue(displayName)));
+                }
+            });
+        }
+        // The next file's picture waits for its tracks too, so a round one never shows flat
+        pictureShapeKnown = false;
+        XrRenderer holdXr = renderer;
+        if (holdXr != null) {
+            holdXr.setPictureHold(true);
+        }
         if (incomingIsPlugin) {
             loadPlugin(incomingPlugin);
         } else {
@@ -1969,7 +2279,8 @@ public class LocalPlayerXR extends Activity
             main.post(() -> {
                 ExoPlayer p = player;
                 TransportBar b = bar;
-                if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()) {
+                if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()
+                        || docked()) {
                     return;
                 }
                 float x = b.texX(u, v);
@@ -2040,6 +2351,11 @@ public class LocalPlayerXR extends Activity
                     }
                 }
                 tickBar();
+                return;
+            }
+            if (docked()) {
+                // Round the viewer the bar is not drawn, its controls being on the palette's
+                // dock: a press into the picture is none of the bar's
                 return;
             }
             if (errored) {
@@ -2127,6 +2443,11 @@ public class LocalPlayerXR extends Activity
         }
         XrRenderer r = renderer;
         TransportBar b = bar;
+        // Round the viewer the bar's controls are on the palette's dock, the bar not drawn
+        boolean docked = r != null && r.isImmersiveDock();
+        if (r != null) {
+            tickDock(r, p, docked);
+        }
         if (r != null && b != null) {
             long since = System.currentTimeMillis() - pointerMovedMs;
             boolean showAdj = handTrackingModeUi;
@@ -2140,29 +2461,27 @@ public class LocalPlayerXR extends Activity
                 }
             }
             if (errored) {
+                // Held up: its retry and back are the way out (round the viewer the dock's)
                 r.setTransportVisible(true);
-                float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
-                boolean primary = errorSwitchQuality || errorCanRetry;
-                boolean retryHot = primary && TransportBar.onErrorRetry(x);
-                boolean backHot = TransportBar.onErrorBack(x);
-                String msg = errorReason != null
-                        ? errorReason
-                        : getString(com.limelight.R.string.plugin_player_error_generic);
-                r.postTransport(b.drawError(
-                        msg,
-                        getString(errorSwitchQuality
-                                ? com.limelight.R.string.plugin_action_switch_quality
-                                : com.limelight.R.string.action_retry),
-                        getString(com.limelight.R.string.player_action_back),
-                        primary,
-                        retryHot,
-                        backHot));
+                if (!docked) {
+                    float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
+                    boolean primary = errorSwitchQuality || errorCanRetry;
+                    boolean retryHot = primary && TransportBar.onErrorRetry(x);
+                    boolean backHot = TransportBar.onErrorBack(x);
+                    r.postTransport(b.drawError(
+                            errorMessage(),
+                            errorPrimaryLabel(),
+                            getString(com.limelight.R.string.player_action_back),
+                            primary,
+                            retryHot,
+                            backHot));
+                }
             } else if (screenAdjusting || dmZoneDragging) {
                 r.setTransportVisible(false);
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
                 r.setTransportVisible(show);
-                if (show) {
+                if (show && !docked) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
                     boolean onAdj = !Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj);
@@ -2178,6 +2497,281 @@ public class LocalPlayerXR extends Activity
             }
         }
         main.postDelayed(barTick, BAR_TICK_MS);
+    }
+
+    private String errorMessage() {
+        return errorReason != null
+                ? errorReason
+                : getString(com.limelight.R.string.plugin_player_error_generic);
+    }
+
+    private String errorPrimaryLabel() {
+        return getString(errorSwitchQuality
+                ? com.limelight.R.string.plugin_action_switch_quality
+                : com.limelight.R.string.action_retry);
+    }
+
+    // Whether the bar's controls are on the palette's dock round the viewer (main thread)
+    private boolean docked() {
+        XrRenderer r = renderer;
+        return r != null && r.isImmersiveDock();
+    }
+
+    /**
+     * Round the viewer, each tick: the dock drawn (drawDock), the palette brought up by an
+     * error, whose way out is on the dock, and a pause with the palette away said, there being
+     * no bar to show it.
+     */
+    private void tickDock(XrRenderer r, ExoPlayer p, boolean docked) {
+        boolean pwr = p.getPlayWhenReady();
+        if (!errored) {
+            dockErrorSummoned = false;
+        }
+        if (!docked) {
+            // A new dock (a new session, or round the viewer again) is drawn afresh
+            dockPrimed = false;
+            dockLastPlayWhenReady = pwr;
+            if (dockScrubbing) {
+                endDockScrub(Float.NaN);
+            }
+            return;
+        }
+        if (errored && !dockErrorSummoned) {
+            dockErrorSummoned = true;
+            r.summonPalette();
+        }
+        if (dockLastPlayWhenReady && !pwr && !errored && ready && !paletteOpenUi
+                && p.getPlaybackState() != Player.STATE_ENDED) {
+            r.showNotice(getString(R.string.imm_notice_paused),
+                    getString(R.string.imm_notice_paused_sub));
+        }
+        dockLastPlayWhenReady = pwr;
+        drawDock();
+    }
+
+    /**
+     * Draws the dock and posts it, on the main thread: while the palette is up, once ahead so it
+     * is there the moment the palette comes, and afresh each time it opens. A sheet the same as
+     * the last one posted is not drawn again.
+     */
+    private void drawDock() {
+        // Main thread, which is the one that sets it (under life), so it reads it as it stands:
+        // a redraw the render thread posted on its way out finds the dock gone
+        if (destroyed) {
+            return;
+        }
+        XrRenderer r = renderer;
+        ExoPlayer p = player;
+        if (r == null || p == null || !r.isImmersiveDock()) {
+            return;
+        }
+        boolean open = paletteOpenUi;
+        if (open && !dockLastOpen) {
+            dockForce = true;
+        }
+        dockLastOpen = open;
+        if (dockPrimed && !open && !dockScrubbing && !dockForce) {
+            return;
+        }
+        TransportDock d = dock;
+        if (d == null) {
+            d = new TransportDock();
+            dock = d;
+        }
+        long point = dockHover;
+        float hx = TransportDock.pointX(point);
+        float hy = TransportDock.pointY(point);
+        boolean primary = errorSwitchQuality || errorCanRetry;
+        int hot = TransportDock.hotAt(hx, hy, errored, primary);
+        long dur = duration();
+        boolean seekable = !errored && p.isCurrentMediaItemSeekable() && dur > 0;
+        if (dockScrubbing && !Float.isNaN(hx)) {
+            dockScrubFraction = TransportDock.scrubFraction(hx);
+        }
+        float scrub = dockScrubbing ? dockScrubFraction : Float.NaN;
+        float hover = !dockScrubbing && seekable && hot == TransportDock.HOT_TRACK
+                ? TransportDock.scrubFraction(hx) : Float.NaN;
+        boolean on = playing();
+        long pos = position();
+        String t = errored ? null : title();
+        long key = errored ? 1 : 2;
+        key = key * 31 + (on ? 1 : 0);
+        key = key * 31 + pos / 1000;
+        key = key * 31 + (dur > 0 ? pos * 896 / dur : 0);
+        key = key * 31 + dur / 1000;
+        key = key * 31 + (seekable ? 1 : 0);
+        key = key * 31 + hot;
+        key = key * 31 + (Float.isNaN(hover) ? -1 : Math.round(hover * 2000f));
+        key = key * 31 + (Float.isNaN(scrub) ? -1 : Math.round(scrub * 2000f));
+        key = key * 31 + (t != null ? t.hashCode() : 0);
+        key = key * 31 + (errored && errorReason != null ? errorReason.hashCode() : 0);
+        key = key * 31 + (primary ? 1 : 0) + (errorSwitchQuality ? 2 : 0);
+        if (dockPrimed && !dockForce && key == dockDrawKey) {
+            return;
+        }
+        ByteBuffer buf = errored
+                ? d.drawError(errorMessage(), errorPrimaryLabel(),
+                        getString(com.limelight.R.string.player_action_back), primary, hot)
+                : d.draw(on, pos, dur, seekable, hot, hover, scrub, t);
+        if (buf != null && r.postDock(buf, seekable)) {
+            dockPrimed = true;
+            dockForce = false;
+            dockDrawKey = key;
+        }
+    }
+
+    /**
+     * Render thread, each palette frame: a press on the dock (its points the palette's above
+     * the top edge) to the main thread, a track press held as a drag until it lets go, and the
+     * pointer on it for the highlight. A frame with nothing new compares and returns: no
+     * allocation, no post, no volatile write.
+     */
+    private void trackDockOnRenderThread(boolean open, float hoverX, float hoverY, int clickState) {
+        // On a flat screen the strip over the palette is its grab bar, none of the dock's
+        XrRenderer rr = renderer;
+        boolean on = open && rr != null && rr.isImmersiveDock()
+                && TransportDock.isPalettePoint(hoverX, hoverY);
+        float x = on ? hoverX : Float.NaN;
+        float y = on ? TransportDock.dockY(hoverY) : Float.NaN;
+        if (rtDockScrub && clickState != 2) {
+            // Let go (or a pinch, a tap, which is never held): it lands where it was
+            rtDockScrub = false;
+            final float endX = rtDockLastX;
+            main.post(() -> endDockScrub(endX));
+        }
+        if (clickState == 1 && on) {
+            final float px = x;
+            final float py = y;
+            if (TransportDock.onTrackBand(px, py)) {
+                rtDockScrub = true;
+                rtDockLastX = px;
+            }
+            main.post(() -> onDockPress(px, py));
+        } else if (rtDockScrub && on) {
+            rtDockLastX = x;
+        }
+        float step = rtDockScrub ? 2f : 6f;
+        boolean was = !Float.isNaN(rtDockHoverX);
+        if (on != was || (on && (Math.abs(x - rtDockHoverX) >= step
+                || Math.abs(y - rtDockHoverY) >= step))) {
+            rtDockHoverX = x;
+            rtDockHoverY = y;
+            dockHover = TransportDock.packPoint(x, y);
+            if (dockRedrawPending.compareAndSet(false, true)) {
+                main.post(dockRedrawTask);
+            }
+        }
+    }
+
+    // A press on the dock, in its texels (main thread)
+    private void onDockPress(float x, float y) {
+        ExoPlayer p = player;
+        XrRenderer r = renderer;
+        if (p == null || r == null || !r.isImmersiveDock()) {
+            return;
+        }
+        pointerMovedMs = System.currentTimeMillis();
+        if (errored) {
+            boolean primary = errorSwitchQuality || errorCanRetry;
+            if (primary && TransportDock.onErrorRetry(x, y)) {
+                dockFeedback(r, true);
+                onErrorPrimary();
+            } else if (TransportDock.onErrorBack(x, y, primary)) {
+                dockFeedback(r, true);
+                finish();
+                return;
+            }
+            tickBar();
+            return;
+        }
+        int button = TransportDock.buttonAt(x, y);
+        if (button == TransportDock.HOT_PLAY) {
+            dockFeedback(r, true);
+            setPlaying(!playing());
+        } else if (button == TransportDock.HOT_BACK || button == TransportDock.HOT_FWD) {
+            boolean moved = seekBy(button == TransportDock.HOT_BACK ? -SEEK_STEP_MS : SEEK_STEP_MS);
+            dockFeedback(r, moved);
+        } else if (TransportDock.onTrackBand(x, y) && p.isCurrentMediaItemSeekable() && duration() > 0) {
+            // Held, it follows the pointer (drawDock); let go, it lands (endDockScrub)
+            dockScrubbing = true;
+            dockScrubFraction = TransportDock.scrubFraction(x);
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubStart();
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubStart();
+            }
+            r.triggerPaletteHaptic(XrShared.PALETTE_HAPTIC_TICK);
+        }
+        tickBar();
+    }
+
+    // A drag of the dock's track let go at dock x (NaN: where it last was), or called off
+    private void endDockScrub(float x) {
+        if (!dockScrubbing) {
+            return;
+        }
+        float f = Float.isNaN(x) ? dockScrubFraction : TransportDock.scrubFraction(x);
+        dockScrubbing = false;
+        dockScrubFraction = Float.NaN;
+        ExoPlayer p = player;
+        long d = duration();
+        if (p != null && !errored && !Float.isNaN(f) && d > 0 && p.isCurrentMediaItemSeekable()) {
+            long targetMs = (long) (f * d);
+            lastKnownPositionMs = targetMs;
+            p.seekTo(targetMs);
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubEnd(targetMs);
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubEnd(targetMs);
+            }
+        } else {
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubEnd(null);
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubEnd(null);
+            }
+        }
+        if (p != null) {
+            tickBar();
+        }
+    }
+
+    private static void dockFeedback(XrRenderer r, boolean done) {
+        r.triggerPaletteHaptic(done ? XrShared.PALETTE_HAPTIC_TICK : XrShared.PALETTE_HAPTIC_LIMIT);
+        if (done) {
+            r.playClickSound();
+        }
+    }
+
+    /**
+     * Back or on by deltaMs, held a second short of the end, the danmaku and subtitles told;
+     * false where there is nothing to seek.
+     */
+    private boolean seekBy(long deltaMs) {
+        ExoPlayer p = player;
+        if (p == null || errored || !p.isCurrentMediaItemSeekable()) {
+            return false;
+        }
+        long to = position() + deltaMs;
+        long d = duration();
+        if (d > 1000) {
+            to = Math.min(d - 1000, to);
+        }
+        long clamped = Math.max(0, to);
+        lastKnownPositionMs = clamped;
+        p.seekTo(clamped);
+        if (danmakuBridge != null) {
+            danmakuBridge.onUserSeek(clamped);
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onUserSeek(clamped);
+        }
+        pointerMovedMs = System.currentTimeMillis();
+        tickBar();
+        return true;
     }
 
     @Override
@@ -2212,6 +2806,19 @@ public class LocalPlayerXR extends Activity
         main.post(this::finish);
     }
 
+    // A trigger or pinch with a round picture and nothing up over it: the bar comes up for its
+    // linger, as a move of the pointer would bring it over a flat screen, and the ray with it
+    @Override
+    public void onVrLocalSummonControls() {
+        main.post(() -> {
+            if (player == null) {
+                return;
+            }
+            pointerMovedMs = System.currentTimeMillis();
+            tickBar();
+        });
+    }
+
     @Override
     public void onVrLocalPlayPause() {
         main.post(() -> {
@@ -2231,27 +2838,9 @@ public class LocalPlayerXR extends Activity
             return;
         }
         main.post(() -> {
-            ExoPlayer p = player;
-            XrRenderer r = renderer;
-            if (p == null || r == null || errored || !p.isCurrentMediaItemSeekable()) {
-                return;
+            if (renderer != null) {
+                seekBy((long) deltaSec * 1000L);
             }
-            long to = position() + (long) deltaSec * 1000L;
-            long d = duration();
-            if (d > 1000) {
-                to = Math.min(d - 1000, to);
-            }
-            long clamped = Math.max(0, to);
-            lastKnownPositionMs = clamped;
-            p.seekTo(clamped);
-            if (danmakuBridge != null) {
-                danmakuBridge.onUserSeek(clamped);
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onUserSeek(clamped);
-            }
-            pointerMovedMs = System.currentTimeMillis();
-            tickBar();
         });
     }
 
@@ -2271,18 +2860,18 @@ public class LocalPlayerXR extends Activity
     }
 
     @Override
-    public void onVrScreenDimensionsSaved(float fovDeg, float distM) {
-        final XrRenderer r = renderer;
-        postToPaletteWorker(() -> {
-            if (palette != null) {
-                palette.syncExternalScreen(fovDeg, distM);
-                syncDanmakuContextOnWorker();
-                syncSubtitleContextOnWorker();
-                if (r != null) {
-                    redrawPaletteOnWorker(r);
-                }
+    public void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) {
+        // Through the palette mailbox, ahead of this frame's palette input: a press that landed
+        // a glide edits the screen where it came to rest
+        if (paletteWorkerClosed) {
+            return;
+        }
+        if (paletteMailbox.offerSavedScreenDims(fovDeg, distM, nominalWidthM)) {
+            Handler h = paletteHandler;
+            if (h != null && !paletteWorkerClosed) {
+                h.post(paletteDrainTask);
             }
-        });
+        }
     }
 
     @Override
@@ -2513,6 +3102,7 @@ public class LocalPlayerXR extends Activity
             handTrackingModeUi = handTrackingMode;
             main.post(this::tickBar);
         }
+        trackDockOnRenderThread(open, hoverX, hoverY, clickState);
         if (paletteWorkerClosed) {
             return;
         }
@@ -2603,33 +3193,41 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean wasOpen = paletteOpenUi;
-        float inputX = paletteDrained.clickState == 1 ? paletteDrained.clickX : paletteDrained.hoverX;
-        float inputY = paletteDrained.clickState == 1 ? paletteDrained.clickY : paletteDrained.hoverY;
-        PaletteActionResult res = palette.processFrameInput(
-                paletteDrained.open,
-                paletteDrained.pinned,
-                paletteDrained.handTrackingMode,
-                paletteDrained.dimFallback,
-                inputX,
-                inputY,
-                paletteDrained.clickState,
-                paletteDrained.rowStep,
-                paletteDrained.rowReset,
-                paletteDrained.tabStep,
-                paletteDrained.pageStep);
+        // The 显示 panel may have switched the controller model since: the 「手模式」 row reads
+        // what is drawn now, before this drain's input acts on it
+        syncControllerLookOnWorker(r);
+        // The screen adjust's save goes in before the input it came with (see the mailbox)
+        PaletteActionResult res = PaletteMailboxKt.applyDrainedPaletteInput(palette, paletteDrained);
+        if (paletteDrained.screenDimsSaved) {
+            syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
+        }
+        if (res == null) {
+            redrawPaletteOnWorker(r);
+            return;
+        }
 
         paletteOpenUi = palette.isOpen();
         danmakuOnUi = palette.getGlobal().getDanmakuOn();
         activeSourceFormatUi = palette.getEffectiveSourceFormat();
+
+        if (res.getHandModeChanged()) {
+            applyHandModeOnWorker(r);
+        }
 
         redrawPaletteOnWorker(r);
 
         boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
                 || res.getScreenChanged() || res.getEnvironmentChanged()
                 || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
-                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged();
+                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged()
+                || res.getImmersiveComfortChanged() || res.getHandModeChanged();
         if (editedNow) {
             r.markPaletteEdited();
+        }
+        if (res.getImmersiveComfortChanged()) {
+            // Under the slider: the picture moves as it does
+            applyImmersiveComfortOnWorker(r);
         }
 
         if (res.getStereoChanged() || res.getSourceFormatChanged()) {
@@ -2638,10 +3236,17 @@ public class LocalPlayerXR extends Activity
                 updateTransportBarAspect();
             }
         }
-        if (res.getScreenChanged()) {
+        if (res.getScreenGiantChanged()) {
+            // The 巨幕 preset moves the screen as well as sizing it
+            GlobalPaletteSettings g = palette.getGlobal();
+            r.setLocalScreenGiant(g.getScreenGiant(),
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
+                    palette.getScreenNominalWidthM());
+        } else if (res.getScreenChanged()) {
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenDimensions(
-                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f);
+                    g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
+                    palette.getScreenNominalWidthM());
         }
         if (res.getEnvironmentChanged() && globalPaletteStore != null) {
             PaletteEnvironment env = palette.getGlobal().getEnvironment();
@@ -2803,6 +3408,29 @@ public class LocalPlayerXR extends Activity
         }
     }
 
+    /** Takes how the renderer draws the controllers into the palette's 「手模式」 row. */
+    private void syncControllerLookOnWorker(XrRenderer r) {
+        int look = r.getControllerLookState();
+        if (look >= 0 && palette != null) {
+            palette.syncControllerLook((look & XrRenderer.CONTROLLER_LOOK_MODEL_ON) != 0,
+                    (look & XrRenderer.CONTROLLER_LOOK_HANDS) != 0);
+        }
+    }
+
+    /**
+     * 「手模式」 was switched: hands or the controller, the model on either way, drawn at once and
+     * kept for the next session and the settings' 手柄外观.
+     */
+    private void applyHandModeOnWorker(XrRenderer r) {
+        boolean hands = palette.getControllerHands();
+        r.setControllerHandMode(hands);
+        if (globalPaletteStore != null) {
+            com.limelight.local.stream.StreamSettingsMapper.setControllerHandMode(globalPaletteStore, hands);
+        }
+        com.limelight.FileLog.event("hand mode " + (hands ? "on" : "off")
+                + " saved: controller model on, drawn as " + (hands ? "hands" : "the controller"));
+    }
+
     private PaletteStrings buildPaletteStrings() {
         return new PaletteStrings(
                 getString(R.string.vr_palette_tab_3d),
@@ -2955,7 +3583,12 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_toast_quality_unavailable_now),
                 getString(R.string.vr_palette_quality_pending),
                 getString(R.string.vr_palette_audio_unsupported_notice),
-                getString(R.string.vr_palette_audio_unsupported_skipped));
+                getString(R.string.vr_palette_audio_unsupported_skipped),
+                getString(R.string.vr_palette_screen_giant),
+                getString(R.string.vr_palette_screen_more_hand_mode),
+                getString(R.string.vr_palette_row_hand_mode),
+                getString(R.string.vr_palette_hand_mode_hint),
+                getString(R.string.vr_palette_hand_mode_model_off_hint));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {
@@ -2988,8 +3621,20 @@ public class LocalPlayerXR extends Activity
         DepthStrength effStrength = video.getStrength() != null
                 ? video.getStrength() : global.getDefaultStrength();
         savedVideoSourceOverride = video.getSourceFormat();
+        savedVideoImmersiveLayout = video.getImmersiveLayout();
+        // What the launch says of the picture: the wall's hint (a library badge, a plugin item's
+        // stereo tag) and the names. The session's probe, the plugin and the tracks add to it.
+        Uri shapeUri = intent != null ? intent.getData() : null;
+        shapeFileName = shapeUri != null && !ContentResolver.SCHEME_CONTENT.equals(shapeUri.getScheme())
+                ? shapeUri.getLastPathSegment() : null;
+        shapeTitle = intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
+        immersiveNoticePending = true;
+        final SourceShapeDefaults shapeAtLaunch = sourceShape.reset(SourceShapeInputs.EMPTY
+                .withHint(SourceShape.hintFromName(intent != null ? intent.getStringExtra(EXTRA_STEREO_HINT) : null))
+                .withName(SourceShape.fromNames(shapeFileName, shapeTitle)));
+        final ImmersiveStrings immersiveStrings = buildImmersiveStrings();
         StereoSourceFormat effSource = PaletteTrackManager.resolveInitialSourceFormat(
-                savedVideoSourceOverride, StereoSourceFormat.AUTO);
+                savedVideoSourceOverride, shapeAtLaunch.getFormat());
         initialStereoLiveForSession = effStrength != DepthStrength.OFF;
         initialVideoHasExplicitStereoOn = video.getStrength() != null
                 && video.getStrength() != DepthStrength.OFF;
@@ -3018,6 +3663,19 @@ public class LocalPlayerXR extends Activity
             palette = new PaletteController(
                     global, video, strings, cylOk, danmakuSupported, false,
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
+            palette.setImmersiveStrings(immersiveStrings);
+            palette.seedSourceShape(sourceShape.current());
+            // 「手模式」 starts from the saved look, then follows the renderer each drain
+            if (globalPaletteStore != null) {
+                android.content.SharedPreferences sp = globalPaletteStore.asSharedPreferences();
+                palette.syncControllerLook(PreferenceConfiguration.controllerModelOn(sp),
+                        PreferenceConfiguration.controllerHands(sp));
+            }
+            XrRenderer lookFrom = renderer;
+            if (lookFrom != null) {
+                syncControllerLookOnWorker(lookFrom);
+            }
+            activeSourceFormatUi = palette.getEffectiveSourceFormat();
             liveScreenGeometry.applyToPalette(palette);
             paletteHasLastNativeLayout = false;
             paletteCachedNativeLayout = null;
@@ -3435,9 +4093,37 @@ public class LocalPlayerXR extends Activity
             return;
         }
         StereoRenderParams params = palette.computeStereoParams(activeDepthModel);
-        r.setStereoSourceFormat(params.getSourceFormat().getNativeCode());
+        // A round 片源 leaves the screen's stereo pass as for 2D, with the depth off
+        r.setStereoSourceFormat(params.getSourceFormat().getFlatNativeCode());
         r.setStereoStrength(params.getOn(), params.getSeparation(),
                 params.getConvergence(), params.getDepthLocal());
+        ImmersiveMode mode = palette.immersiveMode();
+        // 显示方式: the headset's sphere or ours, before the mode it is for
+        r.setImmersiveOwnPass(palette.getGlobal().getImmersiveOwnPass());
+        applyImmersiveComfortOnWorker(r);
+        r.setImmersiveMode(mode.getProjection(), mode.getLayout().getNativeCode());
+        if (pictureShapeKnown) {
+            // After the mode, so the picture never shows the old way first
+            r.setPictureHold(false);
+        }
+        // No danmaku round the viewer: none fetched, parsed or laid out either
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            dm.setImmersiveSuspended(mode.isImmersive());
+        }
+    }
+
+    /**
+     * The 舒适 tab's values (ImmersiveComfort.kt) to the renderer, taken from its next frame and
+     * kept there for a session that starts later.
+     */
+    private void applyImmersiveComfortOnWorker(XrRenderer r) {
+        if (palette == null) {
+            return;
+        }
+        ImmersiveComfortSettings k = palette.getGlobal().getImmersiveComfort();
+        r.setImmersiveComfort(k.getUiDistM(), k.getParallaxDeg(), k.getVerticalDeg(),
+                k.getPitchDeg(), k.getRollDeg(), k.getDimPct());
     }
 
     private void redrawPaletteOnWorker(XrRenderer r) {
@@ -3800,6 +4486,9 @@ public class LocalPlayerXR extends Activity
             r.prepareForStop();
             r.cleanup();
         }
+        // A dock redraw the render thread posted after the queue was emptied above, before it
+        // stopped (drawDock would find the activity destroyed and do nothing in any case)
+        main.removeCallbacks(dockRedrawTask);
 
         // Close and clear danmaku & subtitle managers and their bridges so nothing holds XrRenderer
         DanmakuSessionManager dm = danmakuManager;
@@ -3853,6 +4542,11 @@ public class LocalPlayerXR extends Activity
         bar = null;
         if (b != null) {
             b.release();
+        }
+        TransportDock dk = dock;
+        dock = null;
+        if (dk != null) {
+            dk.release();
         }
 
         globalPaletteStore = null;

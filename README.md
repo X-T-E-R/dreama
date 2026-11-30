@@ -32,20 +32,22 @@ Dreama 运行在 VR 头显上（目前主要是 PICO 4）。本机视频、NAS�
 **2D → 3D**
 - 头显本地实时推理 [ZipDepth](https://github.com/fabiotosi92/ZipDepth) 深度，逐帧对齐，口型同步；不需要电脑，不上传画面。
 - 深度后处理全部在 GPU 上：黑边裁切、压缩曲线、台标保护、主体锚定的自动会聚、三次插值扭曲。
-- 片源本身是左右 / 上下 3D 时直接按原生立体播放。
+- 片源本身是左右 / 上下 3D 时直接按原生立体播放，放在屏幕上。
+- **VR180 / VR360 全景片**（等距柱状投影，单眼 / 左右 / 上下）不放在屏幕上，而是铺满四周、身临其境；按封装里的全景信息、文件名或插件 / 媒体库标记自动识别，也可以在调色板里手动选。鱼眼 VR180 暂不支持。
 
 **播放源**
 - 本机视频（MediaStore）、**SMB 共享**（Windows / Samba / NAS，SMB2/3）、**WebDAV**、**Jellyfin / Emby**。
 - **DLNA 投屏**：手机上的 B 站、爱奇艺等 App 点「投屏」即可。
 - **AirPlay 屏幕镜像**：iPad / iPhone 控制中心选 Dreama。
-- **电脑串流**：基于 Moonlight，配套 Mac 伴侣应用 *depth3d Host*（内置串流引擎、系统声音、免 PIN 配对）。
-- **Dreama Host**：Dreama 自己的 Mac 串流主机（`host/mac/`）。Mac 截屏编码的同时在神经网络引擎上用 Depth Anything V2 Small 逐帧算深度，随画面一起发给头显，头显不用再自己推理；PIN 配对、全程加密，鼠标键盘回传到 Mac。
+- **电脑串流**：基于 Moonlight，配套 Mac 伴侣应用 *Dreama Host*（`host/`，内置串流引擎、系统声音、免 PIN 配对）。
+- **Dreama Host 串流主机**（`host/mac/`）：Dreama 自己的 Mac 串流主机，不需要 Sunshine / Moonlight。Mac 截屏编码的同时在神经网络引擎上用 Depth Anything V2 Small 逐帧算深度，随画面一起发给头显，头显不用再自己推理；PIN 配对、全程加密，鼠标键盘回传到 Mac。
 - **插件**：QuickJS 沙箱运行的第三方播放源插件（示例和开发工具在 `plugins/`、`tools/plugin-kit/`，文档见 [docs/plugin-dev.md](docs/plugin-dev.md)）。独立仓库的插件：[哔哩哔哩](https://github.com/yexrob/dreama-plugin-bilibili)。
 
 **影院体验**
 - 播放墙首页、媒体库、继续观看、聚合搜索。
+- 播放源可以隐藏，或设为需要隐私密码（4–6 位数字，离开应用、摘下头显或 10 分钟无操作后自动锁定）。
 - 手持调色板：左手柄上的小画板，调 3D 强度、屏幕、弹幕、字幕音轨、清晰度。
-- 屏幕随手拖动，始终正对观众；距离 0.5–12 米，大小可调；透视房间或虚拟影院。
+- 屏幕随手拖动，始终正对观众；距离 0.5–40 米，大小可调，一键「巨幕」放到 30 米外；透视房间或虚拟影院。
 - 立体弹幕：屏幕上方 / 下方 / 环绕 / 跨屏 / 屏内；环绕弹幕在观众看的方向保持水平；弹幕经过字幕时自动淡出。
 - VR 内字幕：内嵌 SRT / ASS / PGS / VobSub 等，外挂 SRT / ASS / VTT。
 
@@ -66,7 +68,7 @@ Dreama 运行在 VR 头显上（目前主要是 PICO 4）。本机视频、NAS�
 | Quest 2 / Pro / 3 / 3S | 未测，代码按平台抽象，欢迎反馈 |
 | 其他 OpenXR Android 头显 | 未测 |
 
-需要 Android 6.0（API 23）以上。伴侣应用 *depth3d Host* 需要 macOS 14 以上；*Dreama Host* 需要 macOS 13 以上，推荐 Apple 芯片（深度模型跑在神经网络引擎上）。
+需要 Android 6.0（API 23）以上。伴侣应用 *Dreama Host*（`host/`）需要 macOS 14 以上；*Dreama Host* 串流主机（`host/mac/`）需要 macOS 13 以上，推荐 Apple 芯片（深度模型跑在神经网络引擎上）。
 
 ## 快速开始
 
@@ -106,7 +108,7 @@ adb install -r -g app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk
 
 ```bash
 host/scripts/build.sh --arch arm64 --config Release
-# 产出：host/build/depth3d Host.app
+# 产出：host/build/Dreama Host.app
 ```
 
 详见 [host/README.md](host/README.md)。
@@ -133,8 +135,8 @@ swift test                    # 单元测试和回环端到端测试
 player/        头显应用（Android / OpenXR，Kotlin + Java + C）
   app/src/main/java/com/limelight/local/   播放墙、播放源、播放器、弹幕、字幕、DLNA、AirPlay、SMB…
   app/src/main/jni/xr-renderer/            OpenXR 渲染器：深度扭曲、屏幕、弹幕、字幕、房间
-host/          Mac 伴侣应用 depth3d Host（Swift / SwiftUI）
-  mac/                                     Dreama Host：Mac 串流主机（截屏、编码、深度模型、加密传输）
+host/          Mac 伴侣应用 Dreama Host（Swift / SwiftUI）
+  mac/                                     Dreama Host 串流主机，不依赖 Sunshine（截屏、编码、深度模型、加密传输）
 plugins/       播放源插件：参考实现、Jellyfin
 tools/         插件开发工具 plugin-kit
 proto/         桌面原型（Python）

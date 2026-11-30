@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -594,7 +596,8 @@ private fun SmbSharePicker(
 fun SmbEditScreen(model: WallModel, nav: WallNav, page: Page.SmbEdit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sources by model.sources.collectAsState()
+    // Hidden shares are edited here too, so the full list, not the shown one
+    val sources by model.configuredSources.collectAsState()
     val cfg = remember(sources, page.sourceId) { model.smbConfig(page.sourceId) }
 
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -615,7 +618,12 @@ fun SmbEditScreen(model: WallModel, nav: WallNav, page: Page.SmbEdit) {
             Box(Modifier.offset(64.dp, 160.dp)) { Notice(stringResource(R.string.library_source_missing)) }
         } else {
             Column(
-                Modifier.offset(64.dp, 136.dp).width(920.dp),
+                Modifier
+                    .offset(64.dp, 136.dp)
+                    .width(920.dp)
+                    .height(584.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 48.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
@@ -639,8 +647,15 @@ fun SmbEditScreen(model: WallModel, nav: WallNav, page: Page.SmbEdit) {
                     icon = WallIcons.Trash,
                     title = stringResource(R.string.sources_delete_btn),
                     sub = stringResource(R.string.sources_delete_confirm_body),
-                    onClick = { showDeleteConfirm = true },
+                    onClick = {
+                        if (model.privacy.value.isProtected(cfg.id)) {
+                            nav.requirePin(PinReason.DELETE) { showDeleteConfirm = true }
+                        } else {
+                            showDeleteConfirm = true
+                        }
+                    },
                 )
+                SourcePrivacyRows(model, nav, cfg.id)
             }
         }
 

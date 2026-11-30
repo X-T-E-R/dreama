@@ -1883,6 +1883,12 @@ class StreamingController(
         if (mediaPort <= 0) return
         val b = binder ?: return
         val key = host.endpointKey
+        // The user forgot the privacy PIN and the protected share was removed: only pairing
+        // again (forceRefresh) or saving a server by hand brings it back
+        if (!forceRefresh && WebDav.isAutoConfigSuppressed(app)) {
+            mediaRetry.markCompleted(key)
+            return
+        }
         val shouldForce = forceRefresh || forceRefreshMediaEndpoints.remove(key)
         if (!shouldForce && WebDav.load(app) != null) {
             mediaRetry.markCompleted(key)

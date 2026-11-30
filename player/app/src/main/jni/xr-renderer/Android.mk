@@ -18,12 +18,16 @@ LOCAL_SRC_FILES := xr_log.c \
                    xr_grade.c \
                    xr_keys.c \
                    xr_controller.c \
+                   xr_hand.c \
+                   xr_pointer_geom.c \
                    xr_headaim.c \
                    xr_gamepad.c \
                    xr_screen_ctrl.c \
                    xr_palette.c \
                    xr_overlay.c \
                    xr_danmaku.c \
+                   xr_immersive_math.c \
+                   xr_immersive.c \
                    xr_shaders.c \
                    xr_session.c \
                    xr_display.c \

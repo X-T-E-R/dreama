@@ -109,10 +109,16 @@ class WallPluginSourceManager(
         return instanceToPluginId[instanceId]
     }
 
+    /**
+     * [privacyExcludedSourceIds]: plugin sources that are hidden, or protected while the privacy
+     * session is locked. They drop out exactly as a disabled instance does (closed, shelves and
+     * search caches dropped, persisted rows kept), so un-hiding or unlocking restores them.
+     */
     suspend fun reconcile(
         packages: List<InstalledPluginEntity>,
         instances: List<PluginInstanceEntity>,
         pendingInstanceIds: Set<String> = emptySet(),
+        privacyExcludedSourceIds: Set<String> = emptySet(),
     ): ReconcileResult = reconcileMutex.withLock {
         val pkgsById = packages.associateBy { it.pluginId }
         val desired = ArrayList<Pair<String, InstanceSignature>>()
@@ -123,6 +129,7 @@ class WallPluginSourceManager(
             if (inst.instanceId in pendingInstanceIds) continue
             val pkg = pkgsById[inst.pluginId] ?: continue
             if (!pkg.enabled || !inst.enabled) continue
+            if (PluginMediaSource.sourceIdFor(inst.instanceId) in privacyExcludedSourceIds) continue
             val isMetadataOnly = runCatching {
                 val manifest = com.limelight.local.plugin.ManifestParser.parseAndValidate(pkg.manifestJson)
                 com.limelight.local.plugin.PluginExportInspector.isMetadataOnly(pkg, manifest)

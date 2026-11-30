@@ -75,6 +75,7 @@ class StreamSettingsMapperTest {
         assertEquals(cfg.vrDoffGrace, snap.doffGrace)
         assertEquals(cfg.vrHandTracking, snap.handTracking)
         assertEquals(cfg.vrShowRay, snap.showRay)
+        assertEquals(cfg.vrControllerHands, snap.controllerLook == ControllerLook.HAND)
         assertEquals(cfg.vrPointerSleep, snap.pointerSleep)
         assertEquals(cfg.vrHeadAim, snap.headAim)
         assertEquals(cfg.vrClickSound, snap.clickSound)
@@ -487,5 +488,71 @@ class StreamSettingsMapperTest {
         upgraded.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
         assertTrue(StreamSettingsMapper.read(upgraded, HeadsetProfile.STANDARD).paletteRaiseToShow)
         assertTrue(PreferenceConfiguration.readPreferences(upgraded, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+    }
+
+    @Test
+    fun controllerLookDefaultsToHandsAndPersists() {
+        val store = MapPrefsStore()
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+        // and drawn from the start: the model's switch starts on
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
+
+        StreamSettingsMapper.setControllerLook(store, ControllerLook.CONTROLLER)
+        assertEquals("controller", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertEquals(ControllerLook.CONTROLLER, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        // The ray and the model's own switch are left where they were
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).showRay)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerModel)
+
+        StreamSettingsMapper.setControllerLook(store, ControllerLook.HAND)
+        assertEquals("hand", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+
+        // A value from another build reads as the default
+        store.putString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, "glove")
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+        assertEquals(ControllerLook.HAND, ControllerLook.fromPref(null))
+        assertEquals(ControllerLook.CONTROLLER, ControllerLook.fromPref("controller"))
+    }
+
+    @Test
+    fun paletteHandModeWritesTheLookAndSwitchesTheModelOnInOneWrite() {
+        val store = MapPrefsStore()
+        // Hands chosen, the model switched off in VR: nothing drawn
+        store.putBoolean(StreamSettingsMapper.KEY_CONTROLLER_MODEL, false)
+        assertEquals(PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING, StreamSettingsMapper.KEY_CONTROLLER_MODEL)
+
+        // 「手模式」 关: the controller, drawn
+        store.resetApplyCount()
+        StreamSettingsMapper.setControllerHandMode(store, hands = false)
+        assertEquals(1, store.applyCount)
+        assertEquals("controller", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertTrue(store.getBoolean(StreamSettingsMapper.KEY_CONTROLLER_MODEL, false))
+        // What the settings' 手柄外观 shows when it reads again, and what the next session starts from
+        assertEquals(ControllerLook.CONTROLLER, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        val cfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
+        assertTrue(cfg.vrControllerModel)
+        assertFalse(cfg.vrControllerHands)
+        assertTrue(PreferenceConfiguration.controllerModelOn(store))
+        assertFalse(PreferenceConfiguration.controllerHands(store))
+        assertExactParityWithPreferenceConfiguration(store, HeadsetProfile.STANDARD)
+
+        // 开: hands, drawn
+        store.putBoolean(StreamSettingsMapper.KEY_CONTROLLER_MODEL, false)
+        StreamSettingsMapper.setControllerHandMode(store, hands = true)
+        assertEquals("hand", store.getString(StreamSettingsMapper.KEY_CONTROLLER_LOOK, null))
+        assertTrue(store.getBoolean(StreamSettingsMapper.KEY_CONTROLLER_MODEL, false))
+        assertEquals(ControllerLook.HAND, StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).controllerLook)
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrControllerHands)
+        // The ray is its own switch
+        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).showRay)
+
+        // The settings' 手柄外观 change is what the palette reads when it is next made
+        StreamSettingsMapper.setControllerLook(store, ControllerLook.CONTROLLER)
+        assertFalse(PreferenceConfiguration.controllerHands(store))
     }
 }

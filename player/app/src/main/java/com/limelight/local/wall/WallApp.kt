@@ -34,9 +34,15 @@ import com.limelight.local.media.ReachabilityProbe
 import com.limelight.local.media.SmbSource
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceUnavailableException
+import com.limelight.local.media.StereoHint
 import com.limelight.local.media.UnsupportedFormatException
+import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.plugin.PluginMediaSource
+import com.limelight.local.privacy.LaunchVerdict
+import com.limelight.local.privacy.PrivacyLaunchGate
+import com.limelight.local.privacy.PrivacySnapshot
+import com.limelight.local.privacy.SourcePrivacy
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.RetryAction
 import com.limelight.local.stream.StreamFlowState
@@ -48,6 +54,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -64,10 +71,15 @@ interface WallActions {
         startMs: Long,
         durationMs: Long?,
         parentId: String? = null,
+        stereoHint: StereoHint = StereoHint.MONO,
     )
     fun requestStorage()
     fun toast(text: String)
     fun consumePendingTab()
+
+    /** Starts a player intent that waited for the 隐私密码, as the app's own. */
+    fun startPendingPlayback(pending: android.os.Bundle)
+    fun consumePendingPlayback()
 }
 
 sealed interface Page {
@@ -95,6 +107,8 @@ sealed interface Page {
         val returnAfterSuccess: Boolean = false,
     ) : Page
     data class SourceEdit(val instanceId: String) : Page
+    /** 本机 or WebDAV in 播放源与插件: its privacy switches and where to go next. */
+    data class SourceManage(val sourceId: String) : Page
     /** Add (no [sourceId]) or edit an SMB share; [prefillHost] comes from LAN discovery. */
     data class SmbForm(
         val sourceId: String? = null,
@@ -133,6 +147,10 @@ class WallNav(
         private set
     private var authReturnSeq = 0
     var lastAuthenticatedSource by mutableStateOf<Pair<String, Int>?>(null)
+        private set
+
+    /** The 隐私密码 sheet over every page, when something waits for the PIN. */
+    var privacyPrompt by mutableStateOf<PrivacyPrompt?>(null)
         private set
 
     val top: Page get() = stack.last()
@@ -180,8 +198,10 @@ class WallNav(
     }
 
     fun openLibrarySelecting(sourceId: String) {
-        pendingLibrarySourceId = sourceId
-        tab(Tab.Library)
+        requireUnlock(listOf(sourceId)) {
+            pendingLibrarySourceId = sourceId
+            tab(Tab.Library)
+        }
     }
 
     fun consumePendingLibrarySourceId(): String? {
@@ -289,6 +309,17 @@ class WallNav(
         onError: ((Throwable) -> Unit)? = null,
         onComplete: (() -> Unit)? = null,
     ) {
+        val privacy = model.privacy.value
+        val verdict = if (privacy.loaded) privacy.launchVerdict(listOf(sourceId)) else LaunchVerdict.NEEDS_PIN
+        if (verdict != LaunchVerdict.PLAY) {
+            onComplete?.invoke()
+            // Hidden, or being deleted: plays from nowhere. Locked (or not read yet): waits
+            if (verdict == LaunchVerdict.BLOCKED) return
+            requireUnlock(listOf(sourceId)) {
+                playLibraryFile(sourceId, itemId, fallbackTitle, startMs, parentId, forceProbe, onError, onComplete)
+            }
+            return
+        }
         val src = model.source(sourceId)
         if (src == null) {
             val err = SourceUnavailableException("Source $sourceId unavailable")
@@ -339,10 +370,266 @@ class WallNav(
 
     fun open(p: Page) {
         if (top == p) return
+        val ids = privacySourceIdsOf(p)
+        if (ids.isNotEmpty()) {
+            val privacy = model.privacy.value
+            // Before the first read nothing is known: every source page counts as locked until then
+            if (!privacy.loaded) {
+                afterPrivacyLoaded { open(p) }
+                return
+            }
+            if (ids.any(privacy::isResetPending)) {
+                actions.toast(actions.hostActivity.getString(R.string.privacy_source_deleting_toast))
+                return
+            }
+            // Content of a hidden source is not opened from anywhere; its config pages still are
+            if (p.isContentPage() && ids.any(privacy::isHidden)) return
+            if (ids.any(privacy::isLockedNow)) {
+                requireUnlock(ids) { if (top != p) stack += p }
+                return
+            }
+        }
         stack += p
     }
 
+    /** Runs [then] once the stored privacy state has been read (straight away when it has). */
+    private fun afterPrivacyLoaded(then: () -> Unit) {
+        if (model.privacy.value.loaded) {
+            then()
+            return
+        }
+        scope.launch {
+            model.privacy.first { it.loaded }
+            then()
+        }
+    }
+
+    /** The configured sources a page shows or edits, for the privacy gate in [open]. */
+    private fun privacySourceIdsOf(p: Page): Set<String> = when (p) {
+        is Page.Grid -> setOf(p.sourceId)
+        is Page.Detail -> setOf(p.sourceId)
+        is Page.SourceEdit -> setOf(PluginMediaSource.sourceIdFor(p.instanceId))
+        is Page.SmbEdit -> setOf(p.sourceId)
+        is Page.SmbForm -> setOfNotNull(p.sourceId)
+        is Page.SourceManage -> setOf(p.sourceId)
+        is Page.PluginForm -> setOfNotNull(p.instanceId?.let(PluginMediaSource::sourceIdFor))
+        else -> emptySet()
+    }
+
+    private fun Page.isContentPage(): Boolean = this is Page.Grid || this is Page.Detail
+
+    /**
+     * Runs [then] once none of [sourceIds] is locked: straight away when the session is open
+     * (or none of them is protected), otherwise after the 隐私密码 opens it.
+     */
+    fun requireUnlock(sourceIds: Collection<String>, reason: PinReason? = null, then: () -> Unit) {
+        val privacy = model.privacy.value
+        if (!privacy.loaded) {
+            afterPrivacyLoaded { requireUnlock(sourceIds, reason, then) }
+            return
+        }
+        if (sourceIds.any(privacy::isResetPending)) {
+            actions.toast(actions.hostActivity.getString(R.string.privacy_source_deleting_toast))
+            return
+        }
+        val locked = sourceIds.filter(privacy::isLockedNow)
+        if (locked.isEmpty() && reason == null) {
+            then()
+            return
+        }
+        if (reason != null && privacy.unlocked) {
+            then()
+            return
+        }
+        privacyPrompt = PrivacyPrompt.Unlock(locked.toSet(), reason, then)
+    }
+
+    /** Runs [then] after the PIN is entered again, for the actions that always ask for it. */
+    fun requirePin(reason: PinReason, then: () -> Unit) {
+        if (!model.privacy.value.pinSet) {
+            then()
+            return
+        }
+        privacyPrompt = PrivacyPrompt.Verify(reason, then)
+    }
+
+    fun createPrivacyPin(then: () -> Unit = {}) {
+        // A new PIN must not come before 忘记密码 has deleted what the old one guarded
+        if (model.privacy.value.resetPending || SourcePrivacy.isResetRunning) {
+            actions.toast(actions.hostActivity.getString(R.string.privacy_reset_running_toast))
+            return
+        }
+        privacyPrompt = PrivacyPrompt.Create(then)
+    }
+
+    fun changePrivacyPin() {
+        privacyPrompt = PrivacyPrompt.Change
+    }
+
+    fun forgotPrivacyPin() {
+        privacyPrompt = PrivacyPrompt.Forgot
+    }
+
+    fun closePrivacyPrompt() {
+        if (forgotResetRunning) return
+        privacyPrompt = null
+    }
+
+    /** 忘记密码 is deleting: its sheet stays up, busy, until it is done. */
+    var forgotResetRunning by mutableStateOf(false)
+        private set
+
+    /**
+     * 忘记密码 runs on [SourcePrivacy]'s process-wide scope; this only waits for it. Leaving the
+     * wall (which cancels the wait) does not stop it, and one cut short carries on at next start.
+     */
+    fun resetForgottenPin() {
+        if (forgotResetRunning) return
+        forgotResetRunning = true
+        val reset = SourcePrivacy.resetForgottenPin()
+        scope.launch {
+            try {
+                val removed = reset.await()
+                onSourcesRemoved(removed)
+                actions.toast(actions.hostActivity.getString(R.string.privacy_forgot_done_toast))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                actions.toast(actions.hostActivity.getString(R.string.privacy_forgot_failed_toast))
+            } finally {
+                forgotResetRunning = false
+                privacyPrompt = null
+            }
+        }
+    }
+
+    /** 隐藏 on a source's page; showing a protected source again asks for the PIN. */
+    fun setSourceHidden(sourceId: String, hidden: Boolean) {
+        val run = {
+            scope.launch {
+                model.setSourceHidden(sourceId, hidden)
+                if (hidden) {
+                    actions.toast(actions.hostActivity.getString(R.string.privacy_hidden_on_toast, model.privacySourceName(sourceId)))
+                }
+            }
+            Unit
+        }
+        if (!hidden && model.privacy.value.isProtected(sourceId)) requirePin(PinReason.UNHIDE, run) else run()
+    }
+
+    /**
+     * 需要密码 on a source's page. Turning it on sets the 隐私密码 up the first time, and asks
+     * for it while the session is closed (so the source does not vanish from the page that
+     * just protected it); turning it off always asks for it.
+     */
+    fun setSourceProtected(sourceId: String, protected: Boolean) {
+        val privacy = model.privacy.value
+        val run = {
+            scope.launch {
+                if (model.setSourceProtected(sourceId, protected) && protected) {
+                    actions.toast(actions.hostActivity.getString(R.string.privacy_protect_on_toast, model.privacySourceName(sourceId)))
+                }
+            }
+            Unit
+        }
+        when {
+            !protected -> requirePin(PinReason.DISABLE_LOCK, run)
+            !privacy.pinSet -> createPrivacyPin(run)
+            else -> requireUnlock(listOf(sourceId), PinReason.PROTECT, run)
+        }
+    }
+
+    /**
+     * The privacy state changed. When sources dropped out of the wall ([dropped]: hidden, or
+     * being deleted) every page that could show something of theirs goes: their folders and
+     * details, merged title pages left with nothing of a source still shown, search. When
+     * sources closed ([closed]: see [PrivacySnapshot.closedSourceIds], hidden ones too) their
+     * config pages and sheets go.
+     */
+    fun onPrivacyChanged(privacy: PrivacySnapshot, dropped: Set<String>, closed: Set<String>) {
+        if (dropped.isEmpty() && closed.isEmpty()) return
+        if (privacy.isLockedNow(WebDavSource.ID) || privacy.isResetPending(WebDavSource.ID)) webDavSheet = null
+        // The logs sheet is per plugin and can name what an instance of it holds
+        if (closed.any { it.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX) }) pluginLogsSheet = null
+        privacyPrompt?.let { prompt ->
+            // A sheet that would act on a source that just went away is dropped with it
+            if (prompt is PrivacyPrompt.Verify) privacyPrompt = null
+        }
+        dropPages { page ->
+            when (page) {
+                is Page.Grid, is Page.Detail -> privacySourceIdsOf(page).any(privacy::isExcluded)
+                Page.Search -> true
+                is Page.SourceEdit, is Page.SmbEdit, is Page.SmbForm, is Page.SourceManage, is Page.PluginForm ->
+                    privacySourceIdsOf(page).any { privacy.isLockedNow(it) || privacy.isResetPending(it) }
+                else -> false
+            }
+        }
+        // Folder listings kept for the 媒体库 › 按播放源 pane
+        var evicted = false
+        val iter = kept.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (dropped.any { entry.key.second.startsWith("listing:$it:") }) {
+                iter.remove()
+                (entry.value as? java.io.Closeable)?.close()
+                evicted = true
+            }
+        }
+        if (evicted) refreshSignal++
+        // Merged title pages: kept only while something of theirs is still shown
+        val titleKeys = stack.filterIsInstance<Page.LibraryTitle>().map { it.titleKey }.distinct()
+        if (titleKeys.isNotEmpty()) {
+            scope.launch {
+                val visible = model.visibleLibraryTitleKeys(titleKeys)
+                dropPages { page -> page is Page.LibraryTitle && page.titleKey !in visible }
+            }
+        }
+    }
+
+    /**
+     * The session locked again while something is protected: every sheet and page goes, and
+     * the wall is back on Home. Plugin logs, merged title pages, search, settings lists could
+     * all name or show what a protected source holds. (忘记密码 locks too, but is not this.)
+     */
+    fun onRelocked() {
+        webDavSheet = null
+        pluginLogsSheet = null
+        fixMatchUndoToast = null
+        privacyPrompt = null
+        model.searchAggregator.resetToIdle()
+        tab(Tab.Home)
+    }
+
+    /** After 忘记密码: the pages of the sources it removed go. */
+    fun onSourcesRemoved(sourceIds: Set<String>) {
+        if (sourceIds.isEmpty()) return
+        if (WebDavSource.ID in sourceIds) webDavSheet = null
+        dropPages { page -> page == Page.Search || privacySourceIdsOf(page).any { it in sourceIds } }
+    }
+
+    private fun dropPages(gone: (Page) -> Boolean) {
+        val removed = stack.filter(gone)
+        if (removed.isEmpty()) return
+        stack.removeAll(removed)
+        for (page in removed.distinct()) {
+            if (page !in stack) {
+                closeAndEvictKept(page)
+                if (page == Page.Search) model.searchAggregator.resetToIdle()
+            }
+        }
+        if (stack.isEmpty()) {
+            closeAndClearKept()
+            stack += Page.Tabs(Tab.Home)
+        }
+    }
+
+    fun openSourceManage(sourceId: String) = open(Page.SourceManage(sourceId))
+
     fun back(): Boolean {
+        if (privacyPrompt != null) {
+            closePrivacyPrompt()
+            return true
+        }
         if (pluginLogsSheet != null) {
             pluginLogsSheet = null
             return true
@@ -395,8 +682,12 @@ class WallNav(
      * is shown there with the source's 重试 / 检查设置; otherwise a toast says it
      * ([playFailureText]).
      */
-    fun play(source: MediaSource, item: Item, startMs: Long, onError: ((Throwable) -> Unit)? = null) =
-        starter(source, item, startMs, onError)
+    fun play(source: MediaSource, item: Item, startMs: Long, onError: ((Throwable) -> Unit)? = null) {
+        val id = source.source.id
+        val privacy = model.privacy.value
+        if (privacy.isHidden(id) || privacy.isResetPending(id)) return
+        requireUnlock(listOf(id)) { starter(source, item, startMs, onError) }
+    }
 
     fun openSearch() = open(Page.Search)
 
@@ -506,7 +797,11 @@ class WallNav(
     }
 
     fun editWebDav(suggested: String? = null) {
-        webDavSheet = suggested ?: model.savedWebDav()?.base ?: "http://"
+        // The saved server, account and password are the protected source's own
+        val gate = if (model.savedWebDav() != null) listOf(WebDavSource.ID) else emptyList()
+        requireUnlock(gate) {
+            webDavSheet = suggested ?: model.savedWebDav()?.base ?: "http://"
+        }
     }
 
     fun closeWebDav() {
@@ -518,7 +813,12 @@ class WallNav(
 }
 
 @Composable
-fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>) {
+fun WallApp(
+    model: WallModel,
+    actions: WallActions,
+    pendingTab: StateFlow<Tab?>,
+    pendingPlayback: StateFlow<android.os.Bundle?>,
+) {
     val scope = rememberCoroutineScope()
     val nav = remember {
         WallNav(model, actions, scope) { source, item, startMs, onError ->
@@ -533,6 +833,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     startMs = startMs,
                     durationMs = item.durationMs,
                     parentId = item.parentId,
+                    stereoHint = item.stereoHint,
                 )
             } else {
                 // Started as a library file is: the same resolve, the same failures
@@ -545,7 +846,10 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                             startMs = startMs,
                             shouldProbeWebDav = false,
                         )
-                        actions.launchPlayer(info, source.source.id, item.id, item.parentId)
+                        // The item's 3D tag (the detail page's 180° / 360° badge) when the
+                        // source's playback says none of its own
+                        val tagged = if (info.stereoHint == StereoHint.MONO) info.copy(stereoHint = item.stereoHint) else info
+                        actions.launchPlayer(tagged, source.source.id, item.id, item.parentId)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: Exception) {
@@ -567,9 +871,50 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
         }
     }
 
+    // Sources that drop out (hidden, or locked again) take their pages with them
+    LaunchedEffect(model) {
+        var previous: PrivacySnapshot? = null
+        model.privacy.collect { privacy ->
+            if (!privacy.loaded) return@collect
+            val before = previous
+            previous = privacy
+            if (before == null) return@collect
+            // A hidden protected source drops out of nothing when it locks (it was never shown),
+            // so the relock is told by what is protected, not by what dropped out
+            if (privacy.relockedSince(before)) {
+                nav.onRelocked()
+            } else {
+                // 忘记密码 locks too; it drops just the pages of what it deletes
+                nav.onPrivacyChanged(
+                    privacy,
+                    dropped = privacy.excludedSourceIds - before.excludedSourceIds,
+                    closed = privacy.closedSourceIds - before.closedSourceIds,
+                )
+            }
+        }
+    }
+
+    // A player intent from outside that named a locked source waits here for the PIN
+    val heldPlayback by pendingPlayback.collectAsState()
+    LaunchedEffect(heldPlayback) {
+        val pending = heldPlayback ?: return@LaunchedEffect
+        actions.consumePendingPlayback()
+        val privacy = model.privacy.first { it.loaded }
+        val ids = withContext(Dispatchers.IO) {
+            PrivacyLaunchGate.pendingSourceIds(actions.hostActivity.applicationContext, pending)
+        }
+        // A hidden source plays from nowhere, as on the wall; anything else starts once the session is open
+        if (privacy.launchVerdict(ids) == LaunchVerdict.BLOCKED) {
+            val notice = if (ids.any(privacy::isResetPending)) R.string.privacy_source_deleting_toast else R.string.privacy_launch_hidden_toast
+            actions.toast(actions.hostActivity.getString(notice))
+            return@LaunchedEffect
+        }
+        nav.requireUnlock(ids) { actions.startPendingPlayback(pending) }
+    }
+
     val flowState by model.streaming.flow.collectAsState()
     BackHandler(
-        enabled = nav.stack.size > 1 || nav.top != Page.Tabs(Tab.Home) ||
+        enabled = nav.stack.size > 1 || nav.top != Page.Tabs(Tab.Home) || nav.privacyPrompt != null ||
             nav.webDavSheet != null || nav.pluginLogsSheet != null || flowState !is StreamFlowState.Idle,
     ) {
         nav.back()
@@ -597,6 +942,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     Page.AddSource -> AddSourceScreen(model, nav)
                     is Page.PluginForm -> PluginFormScreen(model, nav, page)
                     is Page.SourceEdit -> SourceEditScreen(model, nav, page)
+                    is Page.SourceManage -> SourceManageScreen(model, nav, page)
                     is Page.SmbForm -> SmbFormScreen(model, nav, page)
                     is Page.SmbEdit -> SmbEditScreen(model, nav, page)
                     is Page.PluginDetail -> PluginDetailScreen(model, nav, page)
@@ -615,6 +961,7 @@ fun WallApp(model: WallModel, actions: WallActions, pendingTab: StateFlow<Tab?>)
                     onCleared = { actions.toast(actions.hostActivity.getString(R.string.plugin_logs_cleared)) },
                 )
             }
+            nav.privacyPrompt?.let { PrivacyPromptHost(model, nav, it) }
             nav.fixMatchUndoToast?.let { toast ->
                 FixMatchUndoBanner(
                     toast = toast,

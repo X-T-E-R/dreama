@@ -287,6 +287,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile SessionListener sessionListener;
     private Context prefsContext;
     private PreferenceConfiguration prefConfig;
+    // How the controllers are drawn right now, for the palette's 「手模式」
+    // row: CONTROLLER_LOOK_MODEL_ON and CONTROLLER_LOOK_HANDS bits, or -1
+    // before the session hands them down. Written at the session's start, by
+    // the 显示 panel's 手柄模型 row (frame loop) and by setControllerHandMode
+    // (palette worker); read by the palette worker each drain.
+    private final AtomicInteger controllerLook = new AtomicInteger(-1);
+    public static final int CONTROLLER_LOOK_MODEL_ON = 1;
+    public static final int CONTROLLER_LOOK_HANDS = 2;
 
     // The baked rooms that ship with the app, a mesh and its atlases each,
     // named by the picker cell that shows them in roomMeshFile and
@@ -488,6 +496,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrLocalBack(int action) { }
         default void onVrLocalToggleDanmaku() { }
         default void onVrLocalTogglePalette() { }
+        // A VR180/360 picture is round the viewer with nothing up over it, so the ray was not
+        // drawn, and a trigger or pinch asked for the controls instead of landing on the picture
+        default void onVrLocalSummonControls() { }
         default void onVrScreenAdjustChanged(boolean active) { }
         // Local-playback VR Quick Palette frame state & events (G2)
         default void onVrPaletteFrame(boolean open, boolean pinned, boolean handTrackingMode,
@@ -500,7 +511,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrScreenCenterElevChanged(float elevDeg) { }
         default void onVrScreenGeometryChanged(float elevDeg, float pitchDeg,
                                                float belowSubtitleReserveDeg) { }
-        default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
+        default void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
@@ -715,8 +726,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The controller model's .room file, whole
     private native void nativeUploadControllerModel(long ctx, ByteBuffer mesh, int length);
     // Whether the controller model is drawn, which the Display tab's row
-    // then writes back
+    // then writes back; also sent mid-session by the palette's 「手模式」
     private native void nativeSetControllerModel(long ctx, boolean on);
+    // Whether that model is drawn as a hand at each grip rather than the
+    // controller, from the settings, or mid-session from 「手模式」
+    private native void nativeSetControllerLook(long ctx, boolean hands);
     private native void nativeUploadPicker(long ctx, ByteBuffer grid, ByteBuffer button, int cells);
     private native void nativeUploadCogSheet(long ctx, int art, ByteBuffer sheet);
     private native void nativeUploadCogButton(long ctx, ByteBuffer button);
@@ -795,6 +809,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetLocalMedia(long ctx, boolean on);
     // depth3d G2: VR Quick Palette & passthrough dimmer native controls
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
+    // Round the viewer the bar's controls drawn over the palette's top edge
+    // (DOCK_TEX_W x DOCK_TEX_H, rows top down), and whether its track seeks
+    private native void nativeUploadDock(long ctx, ByteBuffer sheet, boolean scrub);
+    // Round the viewer the first trigger press: the palette up in front, never shut
+    private native void nativeSummonPalette(long ctx);
     private native void nativeSetPaletteHand(long ctx, boolean rightHand);
     private native void nativeSetPaletteRowMask(long ctx, int mask);
     private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke,
@@ -808,8 +827,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetStereoStrength(long ctx, boolean on, float separation,
                                                 float convergence, float depthLocal);
     private native void nativeSetStereoSourceFormat(long ctx, int format);
+    private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
+    private native void nativeSetPictureHold(long ctx, boolean on);
+    private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
+    // What the viewer set round the viewer for their own eyes (the palette's 舒适 tab)
+    private native void nativeSetImmersiveComfort(long ctx, float uiDistM, float parallaxDeg,
+                                                  float verticalDeg, float pitchDeg,
+                                                  float rollDeg, int dimPct);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
-                                                       float curvature);
+                                                       float curvature, float nominalW);
+    private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
+                                                  float curvature, float nominalW);
+    private native void nativeSetLocalScreenNominalWidth(long ctx, float nominalW);
     private native void nativeTriggerPaletteHaptic(long ctx, int kind);
     private native boolean nativeEnsureDepthModel(long ctx);
     // depth3d G4: GPU-accelerated instanced danmaku RGBA8 atlas, slot-generation & anchor-clock bridge
@@ -854,6 +883,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final TransportBufferQueue subtitleQueue =
             new TransportBufferQueue(SUBTITLE_TEX_W * SUBTITLE_TEX_H * 4);
     private final int[] polledSubtitleCueId = new int[1];
+    // The dock's art, its tag whether the track seeks
+    private final TransportBufferQueue dockQueue =
+            new TransportBufferQueue(DOCK_TEX_W * DOCK_TEX_H * 4);
+    private final int[] polledDockScrub = new int[1];
+    // IN_IMMERSIVE_DOCK of the last frame, written by the render thread on a change
+    private volatile boolean immersiveDock;
     private final Object localEnvLock = new Object();
     private int pendingLocalEnvCell = -1;
     private boolean pendingLocalEnvDim;
@@ -871,6 +906,23 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile boolean cylinderSupportedCached = true;
     private volatile boolean initialStereoLive = true;
     private volatile int initialSourceFormat = STEREO_SRC_AUTO;
+    // The last immersive request, guarded by nativeLock (setImmersiveMode)
+    private int immersiveProjection = IMMERSIVE_PROJ_FLAT;
+    private int immersiveLayout = IMMERSIVE_LAYOUT_MONO;
+    // The session has the request above
+    private boolean immersiveSent;
+    // A new file's picture held back until its shape is known, and the palette's 兼容 for a
+    // picture round the viewer; guarded by nativeLock, sent again as a session starts
+    private boolean pictureHold;
+    private boolean immersiveOwnPass;
+    // What the viewer set round the viewer for their own eyes, guarded by nativeLock and sent
+    // again as a session starts; a distance of 0 and a dim under 0 are the defaults
+    private float comfortUiDistM;
+    private float comfortParallaxDeg;
+    private float comfortVerticalDeg;
+    private float comfortPitchDeg;
+    private float comfortRollDeg;
+    private int comfortDimPct = -1;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
@@ -1136,6 +1188,25 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return paletteQueue.post(pixels);
     }
 
+    /**
+     * Round the viewer the bar's controls over the palette's top edge: DOCK_TEX_W x DOCK_TEX_H
+     * RGBA, rows top down, and whether its track takes a press to scrub (there is something to
+     * seek and no error). Copied, so the caller can reuse {@code pixels} at once.
+     */
+    public boolean postDock(ByteBuffer pixels, boolean scrub) {
+        return dockQueue.post(pixels, scrub ? 1 : 0);
+    }
+
+    /**
+     * Whether the picture is round the viewer with the bar's controls on the palette's dock, as
+     * of the last frame: the bar is not drawn then, so its presses are none of the bar's. False
+     * on a flat screen, and round the viewer where the dock's chain could not be made or the
+     * picture went back on the screen (the bar is up as before).
+     */
+    public boolean isImmersiveDock() {
+        return immersiveDock;
+    }
+
     /** Posts a rasterized 1440x400 RGBA8 subtitle frame with atomic cueId from the worker thread (S2). */
     public boolean postSubtitle(ByteBuffer pixels, int cueId) {
         return subtitleQueue.post(pixels, cueId);
@@ -1221,6 +1292,47 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    /**
+     * The palette's 「手模式」: hands at each grip when on, the controller when
+     * off, and the model drawn either way, so leaving hand mode shows the
+     * controller rather than nothing. Applied at once; the caller saves it.
+     */
+    public void setControllerHandMode(boolean hands) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetControllerModel(nativeCtx, true);
+                nativeSetControllerLook(nativeCtx, hands);
+            }
+        }
+        PreferenceConfiguration p = prefConfig;
+        if (p != null) {
+            p.vrControllerModel = true;
+            p.vrControllerHands = hands;
+        }
+        controllerLook.set(CONTROLLER_LOOK_MODEL_ON | (hands ? CONTROLLER_LOOK_HANDS : 0));
+    }
+
+    /**
+     * How the controllers are drawn right now as CONTROLLER_LOOK_* bits, or -1
+     * while no session has handed them down.
+     */
+    public int getControllerLookState() {
+        return controllerLook.get();
+    }
+
+    // Only the model's switch, from the 显示 panel's row: the look stays
+    private void noteControllerModel(boolean on) {
+        int cur;
+        int next;
+        do {
+            cur = controllerLook.get();
+            if (cur < 0) {
+                return;
+            }
+            next = on ? (cur | CONTROLLER_LOOK_MODEL_ON) : (cur & ~CONTROLLER_LOOK_MODEL_ON);
+        } while (!controllerLook.compareAndSet(cur, next));
+    }
+
     public void markPaletteEdited() {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
@@ -1233,6 +1345,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
                 nativeOpenPaletteFromBar(nativeCtx);
+            }
+        }
+    }
+
+    /** Round the viewer: the palette up in front of the eyes, with the dock; never shuts it. */
+    public void summonPalette() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSummonPalette(nativeCtx);
             }
         }
     }
@@ -1283,6 +1404,74 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    /**
+     * Puts the picture round the viewer (IMMERSIVE_PROJ_180 / _360, with an IMMERSIVE_LAYOUT_*
+     * packing of the eyes) or back on the screen (IMMERSIVE_PROJ_FLAT). Kept, so a session
+     * that starts later starts with it.
+     */
+    public void setImmersiveMode(int projection, int layout) {
+        synchronized (nativeLock) {
+            if (immersiveSent && projection == immersiveProjection && layout == immersiveLayout) {
+                return;
+            }
+            immersiveProjection = projection;
+            immersiveLayout = layout;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveMode(nativeCtx, projection, layout);
+                immersiveSent = true;
+            }
+        }
+    }
+
+    /**
+     * Holds a new file's picture back (true) until its shape is known, so a picture round the
+     * viewer never shows flat for a moment first; false lets it show. Native shows it anyway
+     * 1.5 s after its first frame. Kept, so a session that starts later starts with it.
+     */
+    public void setPictureHold(boolean on) {
+        synchronized (nativeLock) {
+            pictureHold = on;
+            if (nativeCtx != 0) {
+                nativeSetPictureHold(nativeCtx, on);
+            }
+        }
+    }
+
+    /**
+     * The palette's 兼容 for a picture round the viewer: our own sphere pass rather than the
+     * compositor's equirect layer, for a runtime that takes the layer and shows nothing. Kept.
+     */
+    public void setImmersiveOwnPass(boolean on) {
+        synchronized (nativeLock) {
+            immersiveOwnPass = on;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveOwnPass(nativeCtx, on);
+            }
+        }
+    }
+
+    /**
+     * What the viewer set round the viewer for their own eyes, any thread, taken from the next
+     * frame: the panel's distance (0 for the default), the two eyes' pictures apart and the
+     * right one up, the picture raised and turned, in degrees, and the dim in percent (under 0
+     * for the default).
+     */
+    public void setImmersiveComfort(float uiDistM, float parallaxDeg, float verticalDeg,
+                                    float pitchDeg, float rollDeg, int dimPct) {
+        synchronized (nativeLock) {
+            comfortUiDistM = uiDistM;
+            comfortParallaxDeg = parallaxDeg;
+            comfortVerticalDeg = verticalDeg;
+            comfortPitchDeg = pitchDeg;
+            comfortRollDeg = rollDeg;
+            comfortDimPct = dimPct;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveComfort(nativeCtx, uiDistM, parallaxDeg, verticalDeg, pitchDeg,
+                        rollDeg, dimPct);
+            }
+        }
+    }
+
     /** Resets depth black-bar crop hysteresis when a new video starts in this session. */
     public void notifyNewVideo() {
         synchronized (nativeLock) {
@@ -1293,19 +1482,53 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setLocalScreenDimensions(float fovDeg, float distM, float curvature) {
+        setLocalScreenDimensions(fovDeg, distM, curvature, 0.0f);
+    }
+
+    /**
+     * The palette's size, distance and curve, with the nominal width that goes with them
+     * (ScreenReadout.keptNominalWidth; 0 for none, the width they make): what the stick's distance
+     * keeps from here, so a screen the palette pushed out past 12 deg comes back as it was.
+     */
+    public void setLocalScreenDimensions(float fovDeg, float distM, float curvature,
+                                         float nominalWidthM) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
-                nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
+                nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature, nominalWidthM);
             }
             if (prefConfig != null) {
-                setLocalPrefDimensions(prefConfig, fovDeg, distM);
+                setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalWidthM);
             }
         }
     }
 
-    // What a later start places a local screen at, in decimetres and the centimetres it uses
+    /**
+     * The palette's 巨幕 preset: on places the screen far, wide, a little above the eye and
+     * facing the viewer at these dimensions; off puts back what it replaced, at these (the ones
+     * it had before). The pose it lands on comes back through IN_POSE_DIRTY as any move does.
+     */
+    public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature) {
+        setLocalScreenGiant(on, fovDeg, distM, curvature, 0.0f);
+    }
+
+    public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature,
+                                    float nominalWidthM) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetLocalScreenGiant(nativeCtx, on, fovDeg, distM, curvature, nominalWidthM);
+            }
+            if (prefConfig != null) {
+                setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalWidthM);
+            }
+        }
+    }
+
+    // What a later start places a local screen at, in decimetres and the centimetres it uses,
+    // and the nominal width that goes with it (millimetres; 0 for none)
     private static void setLocalPrefDimensions(PreferenceConfiguration config, float fovDeg,
-                                               float distM) {
+                                               float distM, float nominalWidthM) {
+        float w = ScreenReadout.keptNominalWidth(nominalWidthM, fovDeg, distM);
+        config.vrLocalNominalWidthMm = Math.round(w * 1000.0f);
         float flatW = ScreenReadout.flatWidthMeters(fovDeg, distM);
         config.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
                 Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
@@ -1453,6 +1676,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return transportQueue.post(pixels);
     }
 
+    /**
+     * The bar's visibility. Round the viewer the bar is not drawn whatever this says, its
+     * controls being on the palette's dock (postDock), unless the dock could not be made.
+     */
     public void setTransportVisible(boolean visible) {
         long c = nativeCtx;
         if (c != 0) {
@@ -1591,6 +1818,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     nativeSetDepthLiveGated(nativeCtx, true, liveDepthGateFps);
                     nativeSetDepthGating(nativeCtx, depthGatingOn);
                     nativeSetDepthHoldBoundNs(nativeCtx, depthHoldBoundNs);
+                }
+                synchronized (nativeLock) {
+                    // A request made before the session was up
+                    nativeSetImmersiveComfort(nativeCtx, comfortUiDistM, comfortParallaxDeg,
+                            comfortVerticalDeg, comfortPitchDeg, comfortRollDeg, comfortDimPct);
+                    nativeSetImmersiveOwnPass(nativeCtx, immersiveOwnPass);
+                    nativeSetPictureHold(nativeCtx, pictureHold);
+                    nativeSetImmersiveMode(nativeCtx, immersiveProjection, immersiveLayout);
+                    immersiveSent = true;
                 }
                 prefsContext = appContext;
                 if (!localMedia) {
@@ -2294,6 +2530,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (localMedia) {
             distance = prefs.vrLocalDistanceCm / 100.0f;
             quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
+            // The nominal width kept with the stored placement, for the stick's distance to keep.
+            // Native checks it, once, against the screen as it was put back (the restored pose's
+            // width at the distance it was placed at; with no pose, the size and distance it is
+            // placed from): none, or one that does not fit it, is the width that screen makes.
+            // Not against the size and distance keys, which a pose saved by a corner resize in
+            // an older build does not match.
+            float nominalW = Math.max(0, prefs.vrLocalNominalWidthMm) / 1000.0f;
+            synchronized (nativeLock) {
+                if (nativeCtx != 0) {
+                    nativeSetLocalScreenNominalWidth(nativeCtx, nominalW);
+                }
+            }
         } else {
             int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
                     prefs.vrDistance, prefs.vrScreenSize);
@@ -2540,6 +2788,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (subtitleSheet != null) {
                 nativeUploadSubtitle(nativeCtx, subtitleSheet, polledSubtitleCueId[0]);
             }
+            ByteBuffer dockSheet = dockQueue.pollForUpload(polledDockScrub);
+            if (dockSheet != null) {
+                nativeUploadDock(nativeCtx, dockSheet, polledDockScrub[0] != 0);
+            }
 
             nativeEndFrame(nativeCtx, newFrame, texMatrix, distance, quadWidth, curvature,
                     headLocked, separation, eyeSwap, passthroughOn);
@@ -2762,6 +3014,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         // one way the controllers switch themselves
         nativeSetGamepad(nativeCtx, prefs.vrGamepadToggle, prefs.deadzonePercentage);
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
+        nativeSetControllerLook(nativeCtx, prefs.vrControllerHands);
+        controllerLook.set((prefs.vrControllerModel ? CONTROLLER_LOOK_MODEL_ON : 0)
+                | (prefs.vrControllerHands ? CONTROLLER_LOOK_HANDS : 0));
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
@@ -3354,6 +3609,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    // A screen adjust came to rest (or was landed) this frame and is kept: outside a 3d room,
+    // whose wall placement is not the user's
+    private boolean adjustSavedThisFrame() {
+        return inputState[IN_ADJUST_SAVED] != 0.0f && prefsContext != null
+                && !EnvironmentIds.isRoomCell(environmentChoice);
+    }
+
     // Moves the pointer before any press, so a click lands where the user is
     // pointing rather than where they pointed last frame
     private void dispatchInput() {
@@ -3433,6 +3695,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 if (inputState[IN_LOCAL_MENU] != 0.0f) {
                     inputListener.onVrLocalTogglePalette();
+                }
+                if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
+                    inputListener.onVrLocalSummonControls();
+                }
+                boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
+                if (dockNow != immersiveDock) {
+                    immersiveDock = dockNow;
+                }
+                if (adjustSavedThisFrame()) {
+                    // Ahead of the palette input from the same frame: a palette press that
+                    // landed a stick adjust's glide applies to where the screen came to rest
+                    inputListener.onVrScreenDimensionsSaved(inputState[IN_ADJUST_FOV_TENTHS] / 10.0f,
+                            inputState[IN_ADJUST_DIST_CM] / 100.0f,
+                            inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f);
                 }
                 inputListener.onVrPaletteFrame(
                         inputState[IN_PALETTE_OPEN] != 0.0f,
@@ -3565,16 +3841,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (inputState[IN_POSE_DIRTY] != 0.0f && !EnvironmentIds.isRoomCell(environmentChoice)) {
             saveScreenPose();
         }
-        if (inputState[IN_ADJUST_SAVED] != 0.0f && prefsContext != null
-                && !EnvironmentIds.isRoomCell(environmentChoice)) {
+        if (adjustSavedThisFrame()) {
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
             float distM = inputState[IN_ADJUST_DIST_CM] / 100.0f;
             if (localMedia) {
+                float nominalW = inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f;
                 // R1: Write local adjust dimensions to dedicated local keys so PC streaming stays isolated.
                 PreferenceConfiguration.saveLocalScreenDimensions(
-                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM,
+                        nominalW);
                 if (prefConfig != null) {
-                    setLocalPrefDimensions(prefConfig, fovDeg, distM);
+                    setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalW);
                 }
             } else {
                 PreferenceConfiguration.saveGlobalScreenDimensions(
@@ -3587,9 +3864,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     prefConfig.vrScreenSize = streamDims[1];
                 }
             }
-            if (inputListener != null && localMedia) {
-                inputListener.onVrScreenDimensionsSaved(fovDeg, distM);
-            }
+            // The palette heard of it already, before this frame's palette input
         }
 
         int pick = (int)inputState[IN_PICKER_PICK];
@@ -4328,6 +4603,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (prefConfig != null) {
                 prefConfig.vrControllerModel = on;
             }
+            // The palette's 「手模式」 reads it on its next drain
+            noteControllerModel(on);
             PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
                     .putBoolean(PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING, on)
                     .apply();
@@ -4531,9 +4808,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
                 : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
 
-        PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
-                .putString(key, encoded)
-                .apply();
+        android.content.SharedPreferences.Editor editor =
+                PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
+                        .putString(key, encoded);
+        // The nominal width the screen has goes with it (a corner resize sets a new one); none
+        // yet (0, before the stored one reached native) leaves the stored one
+        float nominalW = inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f;
+        if (localMedia && nominalW > 0.0f) {
+            com.limelight.local.stream.LocalScreenDims.putNominalWidthM(editor, nominalW);
+            if (prefConfig != null) {
+                prefConfig.vrLocalNominalWidthMm = Math.round(
+                        ScreenReadout.keptNominalWidth(nominalW, 50.0f, 3.0f) * 1000.0f);
+            }
+        }
+        editor.apply();
     }
 
     private void restoreScreenPose() {
@@ -4947,6 +5235,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         transportQueue.release();
         paletteQueue.release();
         subtitleQueue.release();
+        dockQueue.release();
+        immersiveDock = false;
 
         synchronized (overlayLock) {
             overlayReleased = true;
@@ -4998,6 +5288,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         clock = null;
         prefConfig = null;
         prefsContext = null;
+        controllerLook.set(-1);
         inputListener = null;
         sessionListener = null;
         screenPresetLabels = null;

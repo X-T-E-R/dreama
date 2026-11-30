@@ -2156,8 +2156,26 @@ internal fun PerVideo3dSheet(
                     subDanger = false,
                     onClick = { onSave(overrides.copy(sourceFormat = StereoSourceFormat.OU)) },
                 )
+                // A round film plays round the viewer, with its eyes' packing told in the
+                // player (3D › 立体); its own 3D needs no conversion
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.imm_lib_detail_180_option),
+                    sub = null,
+                    lead = null,
+                    selected = selectedFormat == StereoSourceFormat.VR180,
+                    subDanger = false,
+                    onClick = { onSave(overrides.copy(sourceFormat = StereoSourceFormat.VR180)) },
+                )
+                LibrarySheetCheckRow(
+                    label = stringResource(R.string.imm_lib_detail_360_option),
+                    sub = null,
+                    lead = null,
+                    selected = selectedFormat == StereoSourceFormat.VR360,
+                    subDanger = false,
+                    onClick = { onSave(overrides.copy(sourceFormat = StereoSourceFormat.VR360)) },
+                )
             }
-            Row(
+            if (!selectedFormat.isImmersive) Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2318,6 +2336,9 @@ private fun format3dSummary(overrides: VideoPaletteOverrides, globalDefaultStren
     val modeLabel = when (overrides.sourceFormat) {
         StereoSourceFormat.SBS -> stringResource(R.string.lib_detail_3d_sbs)
         StereoSourceFormat.OU -> stringResource(R.string.lib_detail_3d_ou)
+        // A round film is played as it is: no depth strength to name
+        StereoSourceFormat.VR180 -> return stringResource(R.string.imm_lib_detail_180)
+        StereoSourceFormat.VR360 -> return stringResource(R.string.imm_lib_detail_360)
         StereoSourceFormat.AUTO, null -> stringResource(R.string.lib_detail_3d_mode_auto_short)
     }
     val effectiveStrength = overrides.strength ?: globalDefaultStrength

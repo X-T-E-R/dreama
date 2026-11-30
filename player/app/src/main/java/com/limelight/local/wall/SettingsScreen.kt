@@ -96,6 +96,7 @@ import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.TmdbUrlValidator
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
+import com.limelight.local.stream.ControllerLook
 import com.limelight.local.stream.CurvatureDisabledReason
 import com.limelight.local.stream.DepthBackendMode
 import com.limelight.local.stream.DepthQualityMode
@@ -162,6 +163,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     val context = LocalContext.current
     val store = remember(context) { AndroidPrefsStore.defaultPrefs(context) }
     val headset = remember { Headsets.profile() }
+    val privacy by model.privacy.collectAsState()
 
     var selectedCategory by rememberSaveable { mutableStateOf(SettingsCategory.SOURCES) }
     var metadataSubpage by rememberSaveable { mutableStateOf<String?>(null) }
@@ -240,6 +242,18 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         mutableStateOf(!needsAllFilesCheck || runCatching { Environment.isExternalStorageManager() }.getOrDefault(true))
     }
     val lifecycleOwner = LocalLifecycleOwner.current
+    // Back from VR, the settings read again what the player wrote meanwhile (the palette's
+    // 「手模式」 switches 手柄外观, its pages save the screen and the danmaku)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                snapshot = StreamSettingsMapper.read(store, headset)
+                paletteGlobal = PaletteStore.readGlobal(store, headset)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     DisposableEffect(lifecycleOwner, needsAllFilesCheck) {
         if (!needsAllFilesCheck) {
             onDispose { }
@@ -2000,6 +2014,21 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             }
                         }
                     }
+                    item("controller-look") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_controller_look_title),
+                            sub = stringResource(R.string.settings_controller_look_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    ControllerLook.HAND to stringResource(R.string.settings_controller_look_hand),
+                                    ControllerLook.CONTROLLER to stringResource(R.string.settings_controller_look_controller),
+                                ),
+                                selected = snapshot.controllerLook,
+                                onSelect = { update { StreamSettingsMapper.setControllerLook(store, it) } },
+                            )
+                        }
+                    }
                     item("pointer-sleep") {
                         SettingRow(
                             title = stringResource(R.string.settings_pointer_sleep_title),
@@ -2033,6 +2062,76 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 }
 
                 SettingsCategory.PRIVACY -> {
+                    item("privacy-pin") {
+                        SettingRow(
+                            title = stringResource(R.string.privacy_settings_pin_title),
+                            sub = stringResource(
+                                when {
+                                    privacy.resetPending -> R.string.privacy_settings_pin_sub_resetting
+                                    privacy.pinSet -> R.string.privacy_settings_pin_sub_set
+                                    else -> R.string.privacy_settings_pin_sub_unset
+                                },
+                            ),
+                        ) {
+                            WallButton(
+                                text = stringResource(
+                                    if (privacy.pinSet) R.string.privacy_settings_pin_change_btn else R.string.privacy_settings_pin_create_btn,
+                                ),
+                                onClick = { if (privacy.pinSet) nav.changePrivacyPin() else nav.createPrivacyPin() },
+                                small = true,
+                                // No new PIN before 忘记密码 has deleted what the old one guarded
+                                enabled = privacy.loaded && !privacy.resetPending,
+                            )
+                        }
+                    }
+                    item("privacy-sources") {
+                        SettingRow(
+                            title = stringResource(R.string.privacy_settings_sources_title),
+                            sub = stringResource(
+                                R.string.privacy_settings_sources_sub,
+                                privacy.hiddenIds.size,
+                                privacy.lockedIds.size,
+                            ),
+                            onClick = { nav.openSources(SourcesTab.SOURCES) },
+                        ) {
+                            SettingRowValueChevron(stringResource(R.string.privacy_settings_sources_btn))
+                        }
+                    }
+                    item("privacy-lock-now") {
+                        val open = privacy.unlocked && privacy.lockedIds.isNotEmpty()
+                        SettingRow(
+                            title = stringResource(R.string.privacy_settings_lock_title),
+                            sub = stringResource(
+                                if (open) R.string.privacy_settings_lock_sub_open else R.string.privacy_settings_lock_sub_closed,
+                            ),
+                        ) {
+                            WallButton(
+                                text = stringResource(R.string.privacy_settings_lock_btn),
+                                onClick = {
+                                    model.lockPrivacyNow()
+                                    nav.toast(context.getString(R.string.privacy_locked_toast))
+                                },
+                                small = true,
+                                enabled = privacy.unlocked,
+                            )
+                        }
+                    }
+                    // Also while a 忘记密码 is left unfinished, so it can be run again
+                    if (privacy.pinSet || privacy.resetPending) {
+                        item("privacy-forgot") {
+                            SettingRow(
+                                title = stringResource(R.string.privacy_settings_forgot_title),
+                                sub = stringResource(R.string.privacy_settings_forgot_sub),
+                            ) {
+                                WallButton(
+                                    text = stringResource(R.string.privacy_settings_forgot_btn),
+                                    onClick = { nav.forgotPrivacyPin() },
+                                    kind = ButtonKind.Ghost,
+                                    small = true,
+                                )
+                            }
+                        }
+                    }
                     item("remember-search-history") {
                         SettingRow(
                             title = stringResource(R.string.settings_remember_search_title),

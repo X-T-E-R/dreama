@@ -3546,6 +3546,53 @@ static void testSafeDisparityClamp(void) {
     CHECK(effNarrowIpd < effFar);
     CHECK_NEAR(pFar, 0.058f * DEPTH_DIVERGENCE_IPD_FRAC, 1e-5);
 
+    // 2b) The 巨幕 preset, 80 deg at 30 m (W = 50.35 m), and pushed on to the 40 m cap at the
+    // same width (64.3 deg): divergence binds, far parallax 0.85 * IPD and nothing more, the
+    // angle well inside 1 deg; the depth this leaves is a third of the 3 m default's
+    {
+        const float rad = (float)M_PI / 180.0f;
+        float wGiant = 2.0f * 30.0f * tanf(40.0f * rad);
+        CHECK_NEAR(wGiant, 50.35f, 0.01f);
+        float distsGiant[2] = { 30.0f, 40.0f };
+        float convsGiant[3] = { 0.5f, 0.95f, 0.05f };
+        for (int di = 0; di < 2; di++) {
+            for (int ci = 0; ci < 3; ci++) {
+                for (int s = 3; s <= 15; s += 3) {
+                    float sepReq = (float)s * 0.001f;
+                    float effG = depthComputeSafeSeparation(sepReq, convsGiant[ci], wGiant,
+                                                            distsGiant[di], ipd,
+                                                            &clamped, &reason, &pFar, &pNear);
+                    CHECK(effG <= sepReq);
+                    CHECK(convsGiant[ci] < 0.1f || clamped == 1);
+                    CHECK(pFar <= ipd * DEPTH_DIVERGENCE_IPD_FRAC + 1e-5f);
+                    CHECK(pFar / distsGiant[di] <= rad + 1e-5f);
+                    CHECK(pNear / distsGiant[di] <= rad + 1e-5f);
+                }
+            }
+        }
+        float effG30 = depthComputeSafeSeparation(sep6, 0.5f, wGiant, 30.0f, ipd,
+                                                  &clamped, &reason, &pFar, &pNear);
+        CHECK(reason == DEPTH_SEP_CLAMP_DIVERGENCE);
+        CHECK_NEAR(effG30, 0.001064f, 2e-6);
+        CHECK_NEAR(pFar, 0.0536f, 1e-4);
+        CHECK_NEAR(pNear, 0.0536f, 1e-4);
+        float angG30 = pFar / 30.0f / rad;
+        CHECK_NEAR(angG30, 0.102f, 0.002f);
+        // The 3 m default at the same slider: 16.8 mm, 0.321 deg each way
+        depthComputeSafeSeparation(sep6, 0.5f, w50, dist, ipd, &clamped, &reason, &pFar, &pNear);
+        float ang3 = pFar / dist / rad;
+        CHECK_NEAR(ang3, 0.321f, 0.002f);
+        CHECK(ang3 / angG30 > 3.0f && ang3 / angG30 < 3.3f);
+        depthComputeSafeSeparation(sep6, 0.5f, wGiant, 40.0f, ipd, &clamped, &reason, &pFar, &pNear);
+        CHECK_NEAR(pFar / 40.0f / rad, 0.077f, 0.002f);
+        // What a lower convergence would win back there (proposed, not done): at c = 0.3 the
+        // far side is still 0.85 * IPD and the near side 7/3 of it, 0.24 deg
+        depthComputeSafeSeparation(sep6, 0.3f, wGiant, 30.0f, ipd, &clamped, &reason, &pFar, &pNear);
+        CHECK(reason == DEPTH_SEP_CLAMP_DIVERGENCE);
+        CHECK_NEAR(pFar, 0.0536f, 1e-4);
+        CHECK_NEAR(pNear / 30.0f / rad, 0.238f, 0.003f);
+    }
+
     // 3) Tiny screen (e.g. 15 deg wide at 3 m, or 0.5 m wide) at sep 6 is unclamped
     float wTiny = 2.0f * dist * tanf(7.5f * (float)M_PI / 180.0f);
     float effTiny = depthComputeSafeSeparation(sep6, 0.95f, wTiny, dist, ipd,

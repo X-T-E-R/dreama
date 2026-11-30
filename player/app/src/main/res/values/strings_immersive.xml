@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Immersive (VR180 / VR360 equirect) playback: the palette's 3D tab, its notices, the
+     library's per-video 3D sheet and the oversize-video error. See ImmersiveFormat.kt. -->
+<resources>
+    <!-- Palette, 3D tab: the 片源 row's two round choices, and the row that takes the float's place -->
+    <string name="imm_palette_source_180">180°</string>
+    <string name="imm_palette_source_360">360°</string>
+    <string name="imm_palette_row_layout">立体</string>
+    <string name="imm_palette_layout_mono">单眼</string>
+    <string name="imm_palette_layout_sbs">左右</string>
+    <string name="imm_palette_layout_ou">上下</string>
+    <!-- The 3D tab's last row while the picture is round the viewer: the headset's own way of
+         showing it, or the player's own, for a headset that shows nothing or a broken picture -->
+    <string name="imm_palette_row_display">显示方式</string>
+    <string name="imm_palette_display_standard">标准</string>
+    <string name="imm_palette_display_compat">兼容</string>
+    <string name="imm_palette_display_hint">画面异常？换一种显示方式试试</string>
+
+    <!-- Palette: why a row cannot be used while the picture is round the viewer -->
+    <string name="imm_palette_strength_reason">全景片按原片播放，不做 3D 转换</string>
+    <string name="imm_palette_screen_reason">全景片铺满四周，没有屏幕可调</string>
+    <string name="imm_palette_environment_reason">全景片铺满四周，环境先收起</string>
+    <string name="imm_palette_danmaku_hidden">全景片不显示弹幕 · 这里的设置对所有片子生效</string>
+    <string name="imm_toast_danmaku_hidden">全景片不显示弹幕</string>
+
+    <!-- Palette, the 舒适 tab in the 屏幕 tab's place while the picture is round the viewer: what
+         each viewer sets for their own eyes (ImmersiveComfort.kt). %s is the amount, with its unit -->
+    <string name="imm_comfort_tab">舒适</string>
+    <string name="imm_comfort_row_ui_dist">字幕距离</string>
+    <string name="imm_comfort_row_parallax">画面远近</string>
+    <string name="imm_comfort_row_vertical">上下对齐</string>
+    <string name="imm_comfort_row_pitch">画面高低</string>
+    <string name="imm_comfort_row_roll">画面倾斜</string>
+    <string name="imm_comfort_row_dim">操作时变暗</string>
+    <string name="imm_comfort_more">更多：高低 · 倾斜 · 变暗</string>
+    <string name="imm_comfort_back">返回</string>
+    <string name="imm_comfort_mono_reason">单眼片源两眼看到同一幅画，无需调整</string>
+    <string name="imm_comfort_none">原样</string>
+    <string name="imm_comfort_parallax_near">拉近 %s</string>
+    <string name="imm_comfort_parallax_far">推远 %s</string>
+    <string name="imm_comfort_vertical_up">右眼上移 %s</string>
+    <string name="imm_comfort_vertical_down">右眼下移 %s</string>
+    <string name="imm_comfort_pitch_up">抬高 %s</string>
+    <string name="imm_comfort_pitch_down">降低 %s</string>
+    <string name="imm_comfort_roll_cw">顺时针 %s</string>
+    <string name="imm_comfort_roll_ccw">逆时针 %s</string>
+    <string name="imm_comfort_dim_off">不变暗</string>
+
+    <!-- Round the viewer the bar's controls are on the palette's dock: a pause with the palette
+         away says so, and how to bring them -->
+    <string name="imm_notice_paused">已暂停</string>
+    <string name="imm_notice_paused_sub">扣扳机或捏合手指，打开播放控制</string>
+
+    <!-- Notice as 自动 puts a video round the viewer; the sub line says how to bring it to the front -->
+    <string name="imm_notice_title_180">按 180° 全景播放</string>
+    <string name="imm_notice_title_360">按 360° 全景播放</string>
+    <string name="imm_notice_sub">长按 PICO 键回到正前方 · 不对就在 3D › 片源 里改</string>
+
+    <!-- Library detail, per-video 3D sheet -->
+    <string name="imm_lib_detail_180_option">原片是 180° 全景</string>
+    <string name="imm_lib_detail_360_option">原片是 360° 全景</string>
+    <string name="imm_lib_detail_180">180° 全景</string>
+    <string name="imm_lib_detail_360">360° 全景</string>
+
+    <!-- A video bigger than the headset's decoder (8K and up) -->
+    <string name="player_error_video_too_large">这个视频的画面是 %1$d×%2$d，超出了这台头显的解码能力。换一个分辨率低一些的版本试试</string>
+</resources>

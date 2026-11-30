@@ -14,7 +14,8 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_layout $(OUT)/test_audio $(OUT)/test_rate $(OUT)/test_gate \
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
-         $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay
+         $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay \
+         $(OUT)/test_immersive $(OUT)/test_hand $(OUT)/test_pointer
 
 # The FFmpeg decoder's channel matrix against a real libswresample, where the
 # machine has one (brew install ffmpeg, apt install libswresample-dev)
@@ -24,7 +25,7 @@ ifneq ($(SWR_FLAGS),)
 TESTS += $(OUT)/test_swr_matrix
 endif
 
-.PHONY: test clean
+.PHONY: test clean hand-preview
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
@@ -35,6 +36,11 @@ endif
 $(OUT)/test_math: test_math.c check.h $(SRC)/xr_math.c $(SRC)/xr_math.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_math.c $(SRC)/xr_math.c -lm
+
+$(OUT)/test_immersive: test_immersive.c check.h $(SRC)/xr_immersive_math.c \
+                       $(SRC)/xr_immersive_math.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_immersive.c $(SRC)/xr_immersive_math.c -lm
 
 $(OUT)/test_depthmap: test_depthmap.c check.h $(SRC)/xr_depthmap.c $(SRC)/xr_depthmap.h \
                       $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h $(SRC)/xr_shared.h
@@ -134,7 +140,7 @@ $(OUT)/test_screen_ctrl: test_screen_ctrl.c check.h $(SRC)/xr_screen_ctrl.c $(SR
 # edge deadzone, hover hysteresis, grip/hand drag, and fade/dimming (§6.3-§6.5)
 $(OUT)/test_palette: test_palette.c check.h $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
                      $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
-                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h
+                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_immersive_math.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c $(SRC)/xr_palette.c $(SRC)/xr_screen_ctrl.c \
 		$(SRC)/xr_math.c -lm
@@ -156,6 +162,42 @@ $(OUT)/test_audio: test_audio.c check.h $(AUDIO)/xr_audio.c $(AUDIO)/xr_audio.h
 $(OUT)/test_swr_matrix: test_swr_matrix.c check.h $(FFMPEG_AUDIO)/channel_matrix.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -I$(FFMPEG_AUDIO) -o $@ test_swr_matrix.c $(SWR_FLAGS) -lm
+
+# The hands drawn for the controllers: the pose each input asks for, the
+# smoothing, the skeleton and its skinning, the mesh, where the hand sits on
+# the grip and how it fits round the bundled controller model, and the hand
+# shader's depth cut
+$(OUT)/test_hand: test_hand.c check.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
+                  $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h \
+                  ../../main/assets/models/controller.room
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c $(SRC)/xr_hand.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
+		$(SRC)/xr_shaders.c -lm
+
+# The ray and its dot drawn in the controller models' layer: how far the ray
+# runs and how its light falls, where it ends round the viewer, its width far
+# off, the ribbon, the dot, the near panels' cards, which layer draws the
+# pointer, and the pass's shader
+$(OUT)/test_pointer: test_pointer.c check.h $(SRC)/xr_pointer_geom.c $(SRC)/xr_pointer_geom.h \
+                     $(SRC)/xr_palette.c $(SRC)/xr_palette.h $(SRC)/xr_screen_ctrl.c \
+                     $(SRC)/xr_screen_ctrl.h $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
+                     $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_pointer.c $(SRC)/xr_pointer_geom.c $(SRC)/xr_palette.c \
+		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c $(SRC)/xr_shaders.c -lm
+
+# Pictures of the hands in each pose, drawn in software the way the headset
+# draws them, with the bundled controller in hand for the fit. Not a test.
+HAND_PREVIEW_DIR := ../../../build/hand-preview
+$(OUT)/hand_preview: hand_preview.c $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
+                     $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -O2 $(INCLUDES) -o $@ hand_preview.c $(SRC)/xr_hand.c $(SRC)/xr_math.c \
+		$(SRC)/xr_roommesh.c -lm
+
+hand-preview: $(OUT)/hand_preview
+	@mkdir -p $(HAND_PREVIEW_DIR)
+	./$(OUT)/hand_preview $(HAND_PREVIEW_DIR) ../../main/assets/models/controller.room
 
 clean:
 	rm -rf $(OUT)

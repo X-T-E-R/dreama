@@ -21,6 +21,7 @@ import com.limelight.local.subtitle.SubtitleDefaultLang
 import com.limelight.local.subtitle.SubtitlePosition
 import com.limelight.local.subtitle.SubtitleSettings
 import com.limelight.preferences.PreferenceConfiguration
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -89,6 +90,14 @@ object PaletteStore {
     const val KEY_SUB_CURVE_MODE = "vr_sub_curve_mode"
     const val KEY_SUB_CUSTOM_CURVE_PCT = "vr_sub_custom_curve_pct"
     const val KEY_SUB_DEFAULT_LANG = "vr_sub_default_lang"
+    // The 巨幕 preset and the size / distance it replaced (GlobalPaletteSettings.screenGiant)
+    const val KEY_SCREEN_GIANT = "vr_palette_screen_giant"
+    const val KEY_GIANT_PREV_FOV_TENTHS = "vr_palette_giant_prev_fov_tenths"
+    const val KEY_GIANT_PREV_DIST_CM = "vr_palette_giant_prev_dist_cm"
+    // ...and the nominal width it replaced, in millimetres (none: the width those make)
+    const val KEY_GIANT_PREV_NOMINAL_MM = "vr_palette_giant_prev_nominal_mm"
+    // The 3D tab's 显示方式 round the viewer (GlobalPaletteSettings.immersiveOwnPass)
+    const val KEY_IMMERSIVE_OWN_PASS = "vr_palette_immersive_own_pass"
 
     @JvmStatic
     fun defaultGlobalStore(context: Context): PrefsStore = AndroidPrefsStore.defaultPrefs(context)
@@ -278,12 +287,15 @@ object PaletteStore {
         val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
         val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
         // R1: Read local playback screen dimensions from dedicated local keys (falling back to
-        // streaming global keys on first run) so local 0.5..12 m / 12..110 deg poses stay isolated.
+        // streaming global keys on first run) so local 0.5..40 m / 12..110 deg poses stay isolated.
         val hasLocalDims = store.contains(PreferenceConfiguration.VR_LOCAL_DISTANCE_PREF_STRING)
             || store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING)
         val localDistM: Float
         val localFovDeg: Float
+        // The nominal width stored with them, where it was (else the width they make)
+        var localNominalMm = 0
         if (hasLocalDims) {
+            localNominalMm = LocalScreenDims.nominalWidthMm(store)
             // Centimetres where they still agree with the decimetre keys, so a screen
             // at 0.54 m comes back at 0.54 m rather than 0.5 m (and 30 deg, not 33.4)
             val localDistCm = LocalScreenDims.distCm(store, snap.actualScreenDistanceDm)
@@ -296,6 +308,12 @@ object PaletteStore {
             localDistM = snap.actualScreenDistanceDm / 10f
             localFovDeg = snap.screenFovDeg
         }
+        val giantPrevFov = ScreenReadout.clampDistFov(
+            store.getInt(KEY_GIANT_PREV_FOV_TENTHS, (ScreenReadout.FOV_DEFAULT_DEG * 10f).roundToInt()) / 10f,
+        )
+        val giantPrevDist = ScreenReadout.clampDist(
+            store.getInt(KEY_GIANT_PREV_DIST_CM, (ScreenReadout.DIST_DEFAULT_M * 100f).roundToInt()) / 100f,
+        )
         return GlobalPaletteSettings(
             defaultStrength = snap.depthStrength,
             floatAuto = store.getBoolean(KEY_FLOAT_AUTO, true),
@@ -307,6 +325,19 @@ object PaletteStore {
             screenFovDeg = localFovDeg,
             screenDistM = localDistM,
             screenCurvaturePct = snap.actualCurvature,
+            // On only while the screen is still at the preset's size and distance (2D Settings or
+            // a reset elsewhere may have moved it since)
+            screenGiant = store.getBoolean(KEY_SCREEN_GIANT, false)
+                && abs(localFovDeg - ScreenReadout.GIANT_FOV_DEG) < 0.6f
+                && abs(localDistM - ScreenReadout.GIANT_DIST_M) < 0.06f,
+            giantPrevFovDeg = giantPrevFov,
+            giantPrevDistM = giantPrevDist,
+            screenNominalWidthM = ScreenReadout.nominalWidthFor(localNominalMm / 1000f, localFovDeg, localDistM),
+            giantPrevNominalWidthM = ScreenReadout.nominalWidthFor(
+                store.getInt(KEY_GIANT_PREV_NOMINAL_MM, 0) / 1000f, giantPrevFov, giantPrevDist,
+            ),
+            immersiveOwnPass = store.getBoolean(KEY_IMMERSIVE_OWN_PASS, false),
+            immersiveComfort = readImmersiveComfort(store),
             environment = env,
             danmakuOn = store.getBoolean(KEY_DANMAKU_ON, true),
             danmakuArea = DanmakuArea.fromOrdinal(store.getInt(KEY_DANMAKU_AREA, DanmakuArea.HALF.ordinal)),
@@ -386,6 +417,19 @@ object PaletteStore {
         return if (ok && near[2] != 0.0f) near[0] >= 0.5f else null
     }
 
+    /**
+     * The 舒适 tab's values, each a whole number of steps held to its slider's range; a viewer
+     * who never moved one gets the player's own default.
+     */
+    @JvmStatic
+    fun readImmersiveComfort(store: PrefsStore): ImmersiveComfortSettings {
+        var s = ImmersiveComfortSettings()
+        for (r in ImmersiveComfortRow.entries) {
+            s = s.with(r, store.getInt(r.prefKey, r.defaultSteps))
+        }
+        return s
+    }
+
     @JvmStatic
     fun saveGlobal(store: PrefsStore, settings: GlobalPaletteSettings) {
         // Resolve current environment/room BEFORE opening batch editor so reads see committed state
@@ -412,10 +456,27 @@ object PaletteStore {
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
-            // local poses (0.5..12 m, 12..110 deg) never contaminate PC streaming's global keys.
+            // local poses (0.5..40 m, 12..110 deg) never contaminate PC streaming's global keys.
             LocalScreenDims.putDistM(b, clampedDist)
             LocalScreenDims.putSizeM(b, flatW)
+            LocalScreenDims.putNominalWidthM(b,
+                ScreenReadout.keptNominalWidth(settings.screenNominalWidthM, clampedFov, clampedDist))
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
+            b.putBoolean(KEY_SCREEN_GIANT, settings.screenGiant)
+            b.putBoolean(KEY_IMMERSIVE_OWN_PASS, settings.immersiveOwnPass)
+            // The 舒适 tab, one whole number of steps a slider (ImmersiveComfortRow.prefKey)
+            for (r in ImmersiveComfortRow.entries) {
+                b.putInt(r.prefKey, settings.immersiveComfort.steps(r))
+            }
+            b.putInt(KEY_GIANT_PREV_FOV_TENTHS,
+                (ScreenReadout.clampDistFov(settings.giantPrevFovDeg) * 10f).roundToInt())
+            b.putInt(KEY_GIANT_PREV_DIST_CM,
+                (ScreenReadout.clampDist(settings.giantPrevDistM) * 100f).roundToInt())
+            b.putInt(KEY_GIANT_PREV_NOMINAL_MM, (ScreenReadout.keptNominalWidth(
+                settings.giantPrevNominalWidthM,
+                ScreenReadout.clampDistFov(settings.giantPrevFovDeg),
+                ScreenReadout.clampDist(settings.giantPrevDistM),
+            ) * 1000f).roundToInt())
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {
                 b.putInt(KEY_LAST_ROOM_ENV_ID, currentEnvId)
@@ -523,6 +584,7 @@ object PaletteStore {
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
         val subOffsetKey = "${prefix}sub_offset_ms"
+        val immersiveLayoutKey = "${prefix}immersive_layout"
 
         val strength = if (videoStore.contains(strengthKey)) {
             val ord = videoStore.getInt(strengthKey, -1)
@@ -537,6 +599,9 @@ object PaletteStore {
         val subOffsetMs = if (videoStore.contains(subOffsetKey)) {
             SubtitleSettings.clampOffsetMs(videoStore.getInt(subOffsetKey, 0).toLong())
         } else 0L
+        val immersiveLayout = if (videoStore.contains(immersiveLayoutKey)) {
+            ImmersiveLayout.fromCode(videoStore.getInt(immersiveLayoutKey, -1))
+        } else null
         return VideoPaletteOverrides(
             strength = strength,
             sourceFormat = sourceFormat,
@@ -544,6 +609,7 @@ object PaletteStore {
             audioId = audioId,
             strengthNoticeShown = noticeShown,
             subtitleOffsetMs = subOffsetMs,
+            immersiveLayout = immersiveLayout,
         )
     }
 
@@ -556,6 +622,7 @@ object PaletteStore {
         val audioKey = "${prefix}audio"
         val noticeKey = "${prefix}strength_notice"
         val subOffsetKey = "${prefix}sub_offset_ms"
+        val immersiveLayoutKey = "${prefix}immersive_layout"
 
         videoStore.batch { b ->
             if (overrides.strength != null) b.putInt(strengthKey, overrides.strength.ordinal)
@@ -576,6 +643,9 @@ object PaletteStore {
             val clampedOffset = SubtitleSettings.clampOffsetMs(overrides.subtitleOffsetMs)
             if (clampedOffset != 0L) b.putInt(subOffsetKey, clampedOffset.toInt())
             else b.remove(subOffsetKey)
+
+            if (overrides.immersiveLayout != null) b.putInt(immersiveLayoutKey, overrides.immersiveLayout.nativeCode)
+            else b.remove(immersiveLayoutKey)
         }
     }
 }

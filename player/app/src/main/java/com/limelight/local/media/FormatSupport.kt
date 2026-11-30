@@ -314,6 +314,34 @@ object PlaybackFormatErrors {
         }
     }
 
+    // C.FORMAT_* (androidx.media3.common.C): a renderer's support for the format it failed on
+    private const val FORMAT_EXCEEDS_CAPABILITIES = 3
+    private const val FORMAT_HANDLED = 4
+    // A 3840 × 2160 frame: a picture with more pixels than this (an 8K, or a VR film's 5.7K) is
+    // past what a phone-class decoder is sure to take
+    private const val UHD_PIXELS = 3840L * 2160L
+
+    /**
+     * Whether a video error is the picture being too big for the decoder, so the message names
+     * its size rather than its codec: the decoder said it is beyond it (4004) for a frame past
+     * 4K, or a decoder the renderer took to be beyond itself, or to handle it, would not start
+     * (or failed part way, beyond itself) on such a frame. A codec nothing decodes is not this,
+     * nor is a 4K that is too fast (the existing "分辨率或帧率" message covers that).
+     *
+     * @param formatSupport the renderer's C.FORMAT_* for the format (ExoPlaybackException.rendererFormatSupport)
+     */
+    @JvmStatic
+    fun isOversizeVideo(kind: Kind, width: Int, height: Int, formatSupport: Int): Boolean {
+        if (width <= 0 || height <= 0 || width.toLong() * height.toLong() <= UHD_PIXELS) return false
+        return when (kind) {
+            Kind.VIDEO_EXCEEDS_CAPABILITIES -> true
+            Kind.VIDEO_UNSUPPORTED ->
+                formatSupport == FORMAT_EXCEEDS_CAPABILITIES || formatSupport == FORMAT_HANDLED
+            Kind.VIDEO_DECODING_FAILED -> formatSupport == FORMAT_EXCEEDS_CAPABILITIES
+            else -> false
+        }
+    }
+
     /**
      * The video codec to name when a file has video but the player can decode none of it
      * (it would otherwise play the sound over a black screen); null when there is no video

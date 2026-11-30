@@ -1473,13 +1473,33 @@ typedef enum {
     OVERLAY_SLOT_DANMAKU_SHADOW = 8,
     OVERLAY_SLOT_DANMAKU = 9,
     OVERLAY_SLOT_SUBTITLE = 10,
-    OVERLAY_SLOT_STICK_BADGE = 11
+    OVERLAY_SLOT_STICK_BADGE = 11,
+    // The dim over a VR180/360 sphere while something is up over it: only a
+    // softening, so it goes right after the toast when the frame is short
+    OVERLAY_SLOT_IMMERSIVE_DIM = 12,
+    // The controller models' layer with the ray and its dot drawn into it
+    // (xr_pointer_geom.h): the pointer would go with it, so a short frame
+    // never gives it up, as it never gave up the ray's own two quads, where
+    // the models alone go early
+    OVERLAY_SLOT_MODELS_POINTER = 13
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
-// Drop priority (R2): toast -> contact glow -> ground grid -> models -> cogHover -> cogButton ->
-// cogClock -> danmakuShadow -> danmaku -> subtitle -> stick badge (last among optional layers).
+// Drop priority (R2): toast -> immersive dim -> contact glow -> ground grid -> models ->
+// cogHover -> cogButton -> cogClock -> danmakuShadow -> danmaku -> subtitle -> stick badge.
+// Never the models carrying the ray (OVERLAY_SLOT_MODELS_POINTER): with them would go the ray
+// and the cursor, which as quads of their own (OVERLAY_SLOT_OTHER) are never dropped either,
+// and the one layer costs less than those two.
 int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int* keepOut);
+
+// The probe of a frame xrEndFrame turned down with the compositor's sphere in
+// goes up with the sphere's own layers alone, [sphereFrom, sphereTo) of the
+// frame's list, so what it says is the sphere's doing: everything else is left
+// out, and the dim over the sphere (OVERLAY_SLOT_IMMERSIVE_DIM) wherever it
+// sits, so the probe never blames the sphere for the dim. keepOut[i] is 1 for
+// each layer kept, 0 else; returns how many are kept.
+int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int sphereTo,
+                           int* keepOut);
 
 // ============================================================================
 // Pure-C G3 static subtitle stereoscopic depth tracker (decoupled from danmaku

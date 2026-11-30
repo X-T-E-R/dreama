@@ -23,14 +23,14 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 - Local storage, **SMB** (Windows, Samba, NAS; SMB2/3), **WebDAV**, **Jellyfin** and **Emby**.
 - **DLNA**: cast from phone video apps.
 - **AirPlay** screen mirroring from iPad and iPhone.
-- **PC streaming** based on Moonlight, with the macOS companion app *depth3d Host* (built-in streaming engine, system audio, PIN-less pairing).
-- **Dreama Host**, Dreama's own Mac streaming server (`host/mac/`). While it captures and encodes the screen, the Mac runs Depth Anything V2 Small on the Neural Engine and sends each frame's depth along with the video, so the headset skips its own inference and, by default, shows each frame together with its own depth (about 40 ms of extra delay; a low-latency setting skips the wait). PIN pairing, encrypted end to end, mouse and keyboard sent back to the Mac.
+- **PC streaming** based on Moonlight, with the macOS companion app *Dreama Host* (`host/`; built-in streaming engine, system audio, PIN-less pairing).
+- **Dreama Host streaming server** (`host/mac/`), Dreama's own Mac streaming server that does not need Sunshine or Moonlight. While it captures and encodes the screen, the Mac runs Depth Anything V2 Small on the Neural Engine and sends each frame's depth along with the video, so the headset skips its own inference and, by default, shows each frame together with its own depth (about 40 ms of extra delay; a low-latency setting skips the wait). PIN pairing, encrypted end to end, mouse and keyboard sent back to the Mac.
 - **Plugins**: third-party sources run in a QuickJS sandbox (`plugins/`, `tools/plugin-kit/`, [docs/plugin-dev.md](docs/plugin-dev.md)). Plugins in their own repositories: [Bilibili](https://github.com/yexrob/dreama-plugin-bilibili).
 
 **Cinema**
 - Poster wall home, library, continue watching and federated search.
 - A hand-held palette on the left controller for 3D strength, screen, danmaku, subtitles, audio tracks and quality.
-- A draggable screen that always faces you, 0.5–12 m away and resizable, in a passthrough room or a virtual cinema.
+- A draggable screen that always faces you, 0.5–40 m away and resizable, with a one-tap giant screen 30 m out, in a passthrough room or a virtual cinema.
 - Stereoscopic danmaku (above, below, surround, across or inside the screen). Surround comments stay level where you look and fade where they cross subtitles.
 - Subtitles in VR: embedded SRT, ASS, PGS, VobSub and more, plus external SRT, ASS and VTT.
 
@@ -49,7 +49,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 | Quest 2 / Pro / 3 / 3S | Untested; the code has a platform layer, and reports are welcome |
 | Other OpenXR Android headsets | Untested |
 
-The app needs Android 6.0 (API 23) or later. *depth3d Host* needs macOS 14 or later; *Dreama Host* needs macOS 13 or later and works best on Apple silicon (the depth model runs on the Neural Engine).
+The app needs Android 6.0 (API 23) or later. The companion app *Dreama Host* (`host/`) needs macOS 14 or later; the *Dreama Host* streaming server (`host/mac/`) needs macOS 13 or later and works best on Apple silicon (the depth model runs on the Neural Engine).
 
 ## Building
 
@@ -96,8 +96,8 @@ On first run, allow Screen Recording, Accessibility (for mouse and keyboard) and
 
 ```
 player/   headset app (Android/OpenXR; Kotlin, Java, C)
-host/     macOS companion app depth3d Host (Swift/SwiftUI)
-  mac/    Dreama Host, the Mac streaming server (capture, encode, depth model, encrypted transport)
+host/     macOS companion app Dreama Host (Swift/SwiftUI)
+  mac/    Dreama Host streaming server, without Sunshine (capture, encode, depth model, encrypted transport)
 plugins/  source plugins (reference, Jellyfin)
 tools/    plugin-kit developer tools
 proto/    desktop prototype (Python)

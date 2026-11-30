@@ -33,13 +33,20 @@ public final class ScreenReadout {
     public static final float FOV_DEFAULT_DEG = 50.0f;
     public static final float[] FOV_DETENTS = { 40.0f, 50.0f, 62.0f, 80.0f };
 
-    // Local playback 0.5..12 m (native SCREEN_DIST_MIN_M / MAX_M); 1.2 m, the former floor, is a
-    // detent (SCREEN_DIST_COMFORT_M): the line below which the distance is felt in the eyes.
+    // Local playback 0.5..40 m (native SCREEN_DIST_MIN_M / MAX_M); 1.2 m, the former floor, is a
+    // detent (SCREEN_DIST_COMFORT_M): the line below which the distance is felt in the eyes. The
+    // far end leaves room for the 巨幕 preset (30 m) and a little past it.
     public static final float DIST_MIN_M = 0.5f;
     public static final float DIST_COMFORT_M = 1.2f;
-    public static final float DIST_MAX_M = 12.0f;
+    public static final float DIST_MAX_M = 40.0f;
     public static final float DIST_DEFAULT_M = 3.0f;
     public static final float[] DIST_DETENTS = { DIST_COMFORT_M, 2.0f, 3.0f, 5.0f };
+
+    // The palette's 巨幕 preset (native SCREEN_GIANT_*): as the headset's own giant screen,
+    // far, wide, its centre a little above the eye and facing the viewer
+    public static final float GIANT_FOV_DEG = 80.0f;
+    public static final float GIANT_DIST_M = 30.0f;
+    public static final float GIANT_ELEV_DEG = 6.5f;
 
     public static final float SURROUND_DIST_MIN_M = 0.8f;
     public static final float SURROUND_DIST_MAX_M = 6.0f;
@@ -49,11 +56,11 @@ public final class ScreenReadout {
     // Local-playback screen width & distance preference bounds in decimetres (C2):
     // min 3 dm (0.3 m): the smallest screen, 30 deg at 0.5 m, is 0.27 m and rounds to 3 dm
     // (native SCREEN_MIN_WIDTH = 0.25 m);
-    // max 360 dm (36.0 m) covers 110 deg flat width at 12.0 m (34.28 m), matching SCREEN_LOCAL_MAX_WIDTH.
+    // max 1200 dm (120 m) covers 110 deg flat width at 40 m (114.25 m), matching SCREEN_LOCAL_MAX_WIDTH.
     public static final int MIN_SCREEN_SIZE_DM = 3;
-    public static final int MAX_SCREEN_SIZE_DM = 360;
+    public static final int MAX_SCREEN_SIZE_DM = 1200;
     public static final int MIN_SCREEN_DIST_DM = 5;
-    public static final int MAX_SCREEN_DIST_DM = 120;
+    public static final int MAX_SCREEN_DIST_DM = 400;
     // The same placement in centimetres, kept beside the decimetre keys: a screen
     // pulled in to 0.54 m would come back at 0.5 m and a 0.27 m width at 0.3 m
     // (33.4 deg for 30) off decimetres alone. The width floor is native's
@@ -147,7 +154,7 @@ public final class ScreenReadout {
 
     /**
      * R9: Physical growth multiplier (>= 1.0) so the transport bar keeps >= 2.2° angular height
-     * on far distance pushes (~6..12 m). Matches native screenTransportScaleForDistance verbatim.
+     * on far distance pushes (~6..40 m). Matches native screenTransportScaleForDistance verbatim.
      */
     public static float transportScaleForDistance(float screenWidthM, float distM) {
         if (screenWidthM <= 1e-4f || distM <= 1e-4f) {
@@ -215,57 +222,103 @@ public final class ScreenReadout {
         return (float)Math.toDegrees(2.0 * Math.atan2(flatWidthM * 0.5, distM));
     }
 
+    // The nominal width's tolerances and range: native SCREEN_NOMINAL_* in xr_screen_ctrl.h
+    public static final float NOMINAL_EDGE_TOL_DEG = 3.0f;
+    public static final float NOMINAL_WIDTH_TOL = 0.01f;
+    public static final float NOMINAL_MIN_W = 0.105104f; // 12 deg at 0.5 m
+    public static final float NOMINAL_MAX_W = 114.2518f; // 110 deg at 40 m
+
     /**
-     * F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2),
-     * matching native screenApplyDistanceKeepingPhysicalWidth in xr_screen_ctrl.c verbatim.
-     * Writes [newFovDeg, newDistM] into outFovAndDist (length >= 2) and returns true if clamped
-     * against either distance [0.5..12.0 m] or angular width [12°..110°] in the movement direction.
+     * The local screen's nominal flat width W, as native screenNominalWidthFor: what the size
+     * controls set and a distance change keeps. A W kept by the caller stands while it accounts for
+     * what is shown (at the 12° edge one no wider than shown, at the 110° edge one no narrower,
+     * in between one within 1% of it); otherwise (none kept, 0; or the size was changed somewhere
+     * that keeps none, such as 2D Settings) it is the width shown, fovDeg at distM.
      */
-    public static boolean applyDistanceKeepingPhysicalWidth(
-            float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
-        float fov0 = clampDistFov(curFovDeg);
+    public static float nominalWidthFor(float keptW, float fovDeg, float distM) {
+        float d = clampDist(distM);
+        float f = clampDistFov(fovDeg);
+        float shown = Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W, flatWidthMeters(f, d)));
+        if (!Float.isFinite(keptW) || keptW <= 0.0f) {
+            return shown;
+        }
+        float w = Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W, keptW));
+        if (f <= DIST_FOV_MIN_DEG + NOMINAL_EDGE_TOL_DEG && w <= shown * (1.0f + NOMINAL_WIDTH_TOL)) {
+            return w;
+        }
+        if (f >= DIST_FOV_MAX_DEG - NOMINAL_EDGE_TOL_DEG && w >= shown * (1.0f - NOMINAL_WIDTH_TOL)) {
+            return w;
+        }
+        if (Math.abs(w - shown) <= shown * NOMINAL_WIDTH_TOL) {
+            return w;
+        }
+        return shown;
+    }
+
+    /**
+     * The W the screen has, as native screenKeptNominalWidth: keptW where there is one (> 0, held
+     * to the range), else the width shown, fovDeg at distM. Not checked against what is shown: a
+     * head a little off the screen reads another angle off the same screen. nominalWidthFor is
+     * the check, made once, for a W read back from a save against the size and distance saved
+     * with it.
+     */
+    public static float keptNominalWidth(float keptW, float fovDeg, float distM) {
+        if (Float.isFinite(keptW) && keptW > 0.0f) {
+            return Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W, keptW));
+        }
+        return Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W,
+                flatWidthMeters(clampDistFov(fovDeg), clampDist(distM))));
+    }
+
+    /** The angle a screen of nominal width W shows at distM, held to 12°..110° (native screenFovForNominalWidth). */
+    public static float fovForNominalWidth(float nominalW, float distM) {
+        return clampDistFov(fovDegFromFlatWidth(nominalW, clampDist(distM)));
+    }
+
+    /**
+     * F4/C2: Applies a distance change to a screen of nominal width W, matching native
+     * screenApplyDistanceNominal in xr_screen_ctrl.c verbatim. The distance stops only at its own
+     * ends [0.5..40.0 m], the same for every screen size; W is kept and shown at
+     * fovForNominalWidth (past 12° / 110° the width shown gives way to hold the angle, W does
+     * not, so bringing the screen back puts back the angle it had). Writes [newFovDeg, newDistM]
+     * into outFovAndDist (length >= 2) and returns true if the move was clamped at 0.5 or 40 m in
+     * its direction.
+     */
+    public static boolean applyDistanceNominal(
+            float nominalW, float curDistM, float targetDistM, float[] outFovAndDist) {
         float d0 = clampDist(curDistM);
-        // C2 + A12: Consistent angular-width boundary check matching native xr_screen_ctrl.c
-        if (targetDistM > d0 + 1e-6f && fov0 <= DIST_FOV_MIN_DEG + 1e-4f) {
-            if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = DIST_FOV_MIN_DEG;
-                outFovAndDist[1] = d0;
-            }
-            return true;
-        }
-        if (targetDistM < d0 - 1e-6f && fov0 >= DIST_FOV_MAX_DEG - 1e-4f) {
-            if (outFovAndDist != null && outFovAndDist.length >= 2) {
-                outFovAndDist[0] = DIST_FOV_MAX_DEG;
-                outFovAndDist[1] = d0;
-            }
-            return true;
-        }
-        float physW = flatWidthMeters(fov0, d0);
-        float minDistForMaxFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MAX_DEG * 0.5))));
-        float maxDistForMinFov = (float)(physW / (2.0 * Math.tan(Math.toRadians(DIST_FOV_MIN_DEG * 0.5))));
-        float lo = Math.max(DIST_MIN_M, minDistForMaxFov);
-        float hi = Math.min(DIST_MAX_M, maxDistForMinFov);
-        if (lo > hi) {
-            lo = d0;
-            hi = d0;
-        }
+        float target = Float.isFinite(targetDistM) ? targetDistM : d0;
+        float w = (Float.isFinite(nominalW) && nominalW > 0.0f)
+                ? Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W, nominalW))
+                : flatWidthMeters(FOV_DEFAULT_DEG, d0);
         boolean hitLimit = false;
-        float dNew = targetDistM;
-        if (targetDistM < d0 - 1e-6f && dNew <= lo + 1e-4f) {
-            dNew = lo;
+        float dNew;
+        if (target > d0 + 1e-6f && target >= DIST_MAX_M - 1e-4f) {
+            dNew = DIST_MAX_M;
             hitLimit = true;
-        } else if (targetDistM > d0 + 1e-6f && dNew >= hi - 1e-4f) {
-            dNew = hi;
+        } else if (target < d0 - 1e-6f && target <= DIST_MIN_M + 1e-4f) {
+            dNew = DIST_MIN_M;
             hitLimit = true;
         } else {
-            dNew = Math.max(lo, Math.min(hi, dNew));
+            dNew = clampDist(target);
         }
-        float fovNew = clampDistFov(fovDegFromFlatWidth(physW, dNew));
+        float fovNew = fovForNominalWidth(w, dNew);
         if (outFovAndDist != null && outFovAndDist.length >= 2) {
             outFovAndDist[0] = fovNew;
             outFovAndDist[1] = dNew;
         }
         return hitLimit;
+    }
+
+    /**
+     * applyDistanceNominal for a screen whose nominal width is the one it shows (curFovDeg at
+     * curDistM): native screenApplyDistanceKeepingPhysicalWidth.
+     */
+    public static boolean applyDistanceKeepingPhysicalWidth(
+            float curFovDeg, float curDistM, float targetDistM, float[] outFovAndDist) {
+        float d0 = clampDist(curDistM);
+        return applyDistanceNominal(flatWidthMeters(clampDistFov(curFovDeg), d0), d0,
+                targetDistM, outFovAndDist);
     }
 
     /**
@@ -425,7 +478,7 @@ public final class ScreenReadout {
         return (clamped - FOV_MIN_DEG) / (FOV_MAX_DEG - FOV_MIN_DEG);
     }
 
-    /** Normalized [0..1] scale bar position for distance (logarithmic 0.5 m..12 m). */
+    /** Normalized [0..1] scale bar position for distance (logarithmic 0.5 m..40 m). */
     public static float distNorm(float distM) {
         float clamped = clampDist(distM);
         return (float)(Math.log(clamped / DIST_MIN_M) / Math.log(DIST_MAX_M / DIST_MIN_M));

@@ -675,6 +675,8 @@ void freeArtSheets(XrCtx* ctx) {
     ctx->readoutFlipBuf = NULL;
     free(ctx->paletteFlipBuf);
     ctx->paletteFlipBuf = NULL;
+    free(ctx->dockFlipBuf);
+    ctx->dockFlipBuf = NULL;
     free(ctx->subtitleFlipBuf);
     ctx->subtitleFlipBuf = NULL;
     free(ctx->stickBadgeFlipBuf);
@@ -1243,6 +1245,52 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadPalette(JNIEnv* env, job
     }
 }
 
+// Round the viewer the bar's controls are on a strip over the palette's top
+// edge (the dock, DOCK_TEX_W x DOCK_TEX_H, rows top down like the palette's).
+// Its chain is made on the first sheet, so a session that never goes round
+// the viewer has none; if it cannot be made that is latched, and the bar is
+// drawn round the viewer as before. scrub says whether this sheet's seek
+// track is one a press takes hold of and drags.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadDock(JNIEnv* env, jobject thiz,
+                                                             jlong handle, jobject sheet,
+                                                             jboolean scrub) {
+    (void)thiz;
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || !ctx->localMedia || sheet == NULL || ctx->dockSwapchainFailed) {
+        return;
+    }
+    const unsigned char* px = (*env)->GetDirectBufferAddress(env, sheet);
+    if (!artBufferFits(env, sheet, px, DOCK_TEX_W, DOCK_TEX_H)) {
+        return;
+    }
+    if (ctx->dockSwapchain == XR_NULL_HANDLE) {
+        if (!createArtSwapchain(ctx, DOCK_TEX_W, DOCK_TEX_H, "create dock swapchain",
+                                &ctx->dockSwapchain, &ctx->dockImages, &ctx->dockImageCount)) {
+            LOGW("depth3d: dock swapchain creation failed; the bar stays up round the viewer");
+            ctx->dockSwapchainFailed = 1;
+            return;
+        }
+        LOGI("depth3d: dock swapchain made, swapchains alive %d", ctx->swapchainsAlive);
+    }
+    size_t stride = (size_t)DOCK_TEX_W * 4;
+    if (ctx->dockFlipBuf == NULL) {
+        ctx->dockFlipBuf = malloc(stride * DOCK_TEX_H);
+        if (ctx->dockFlipBuf == NULL) {
+            LOGE("depth3d: no memory for dock flip buffer");
+            return;
+        }
+    }
+    for (int y = 0; y < DOCK_TEX_H; y++) {
+        memcpy(ctx->dockFlipBuf + stride * y, px + stride * (DOCK_TEX_H - 1 - y), stride);
+    }
+    if (uploadArt(ctx, ctx->dockSwapchain, ctx->dockImages, ctx->dockFlipBuf,
+                  DOCK_TEX_W, DOCK_TEX_H)) {
+        ctx->dockArtReady = 1;
+        ctx->dockScrub = scrub ? 1 : 0;
+    }
+}
+
 // depth3d G3: uploads the 1440x400 single-layer static subtitle sheet on the render thread.
 // Lazily allocates subtitleSwapchain strictly for localMedia on first actual subtitle display
 // (PC streaming and videos without subtitles allocate 0 bytes). Latches failure without retry spam.
@@ -1390,8 +1438,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetPaletteRowMask(JNIEnv* env,
     }
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.hasRowMask = 1;
-    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs release-lock)
-    ctx->localPending.rowMask = mask & 0xFF;
+    // Bits 0..3: adjustable rows; bits 4..7: continuous slider rows (§6.3 near-ray drag vs
+    // release-lock); bits 8..11: which of those have a chip and a short track
+    ctx->localPending.rowMask = mask & 0xFFF;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
@@ -1466,6 +1515,19 @@ Java_com_limelight_binding_video_XrRenderer_nativeOpenPaletteFromBar(JNIEnv* env
 }
 
 JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSummonPalette(JNIEnv* env, jobject thiz,
+                                                                jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.summon = 1;
+    ctx->localPending.close = 0;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeTogglePalettePin(JNIEnv* env, jobject thiz,
                                                                    jlong handle) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
@@ -1487,6 +1549,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeClosePalette(JNIEnv* env, jobj
     pthread_mutex_lock(&ctx->localCmdLock);
     ctx->localPending.close = 1;
     ctx->localPending.barOpen = 0;
+    ctx->localPending.summon = 0;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
@@ -1547,7 +1610,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenDimensions(JNIEn
                                                                            jlong handle,
                                                                            jfloat fovDeg,
                                                                            jfloat distM,
-                                                                           jfloat curvature) {
+                                                                           jfloat curvature,
+                                                                           jfloat nominalW) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     if (ctx == NULL) {
         return;
@@ -1557,6 +1621,52 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenDimensions(JNIEn
     ctx->localPending.screenFovDeg = fovDeg;
     ctx->localPending.screenDistM = distM;
     ctx->localPending.screenCurve = curvature;
+    ctx->localPending.screenNominalW = nominalW;
+    ctx->localPending.screenDimsSeq = ++ctx->localScreenCmdSeq;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+// Enqueues the palette's 巨幕 preset: on with its dimensions, off with the ones it replaced.
+// Applied on the render thread in the order sent relative to plain dimensions queued with it.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenGiant(JNIEnv* env,
+                                                                     jobject thiz,
+                                                                     jlong handle,
+                                                                     jboolean on,
+                                                                     jfloat fovDeg,
+                                                                     jfloat distM,
+                                                                     jfloat curvature,
+                                                                     jfloat nominalW) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasScreenGiant = 1;
+    ctx->localPending.screenGiantOn = on ? 1 : 0;
+    ctx->localPending.giantFovDeg = fovDeg;
+    ctx->localPending.giantDistM = distM;
+    ctx->localPending.giantCurve = curvature;
+    ctx->localPending.giantNominalW = nominalW;
+    ctx->localPending.screenGiantSeq = ++ctx->localScreenCmdSeq;
+    pthread_mutex_unlock(&ctx->localCmdLock);
+}
+
+// The nominal width stored with the local placement (0 for none), sent once at the start so a
+// screen left pushed out past 12 deg keeps the width it had; checked, once, against the screen
+// as it was put back (screenNominalWidthForPlacement, in updateLocalMediaInput)
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenNominalWidth(JNIEnv* env,
+                                                                            jobject thiz,
+                                                                            jlong handle,
+                                                                            jfloat nominalW) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->localCmdLock);
+    ctx->localPending.hasNominalW = 1;
+    ctx->localPending.nominalW = nominalW;
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 

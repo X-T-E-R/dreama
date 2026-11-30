@@ -69,13 +69,17 @@ public class PreferenceConfiguration {
     public static final String VR_HEAD_LOCKED_PREF_STRING = "checkbox_vr_head_locked";
     public static final String VR_DISTANCE_PREF_STRING = "seekbar_vr_distance";
     public static final String VR_SCREEN_SIZE_PREF_STRING = "seekbar_vr_screen_size";
-    // R1: Separate local-playback screen dimension keys (0.5..12 m, 12..110 deg, max 36 m) so
+    // R1: Separate local-playback screen dimension keys (0.5..40 m, 12..110 deg, max 120 m) so
     // wide local distance pushes never contaminate PC streaming's 2..8 m / 30..90 deg / 16 m keys.
     public static final String VR_LOCAL_DISTANCE_PREF_STRING = "vr_local_distance";
     public static final String VR_LOCAL_SCREEN_SIZE_PREF_STRING = "vr_local_screen_size";
     // The same two in centimetres, written beside them (ScreenReadout.localCentimetres)
     public static final String VR_LOCAL_DISTANCE_CM_PREF_STRING = "vr_local_distance_cm";
     public static final String VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING = "vr_local_screen_size_cm";
+    // The local screen's nominal width in millimetres (ScreenReadout.nominalWidthFor): what a
+    // distance change keeps, so a screen pushed out past 12 deg comes back to the angle it had.
+    // Absent in saves from before it was kept: the width stored above stands for it.
+    public static final String VR_LOCAL_NOMINAL_WIDTH_MM_PREF_STRING = "vr_local_nominal_width_mm";
     public static final String VR_CURVATURE_PREF_STRING = "seekbar_vr_curvature";
     public static final String VR_SCREEN_FACE_VIEWER_PREF_STRING = "checkbox_vr_screen_face_viewer";
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
@@ -120,6 +124,11 @@ public class PreferenceConfiguration {
     public static final String VR_DOFF_GRACE_PREF_STRING = "checkbox_vr_doff_grace";
     public static final String VR_SHOW_RAY_PREF_STRING = "checkbox_vr_show_ray";
     public static final String VR_CONTROLLER_MODEL_PREF_STRING = "checkbox_vr_controller_model";
+    // What that model is drawn as: a hand at each grip, posed from the
+    // trigger, grip and thumb, or the bundled controller
+    public static final String VR_CONTROLLER_LOOK_PREF_STRING = "list_vr_controller_look";
+    public static final String VR_CONTROLLER_LOOK_HAND = "hand";
+    public static final String VR_CONTROLLER_LOOK_CONTROLLER = "controller";
     // Head aim, and its pixels a degree and dead zone in degrees a second, in
     // the whole units of the HEAD_AIM_ lanes in XrShared
     public static final String VR_HEAD_AIM_PREF_STRING = "checkbox_vr_head_aim";
@@ -279,9 +288,12 @@ public class PreferenceConfiguration {
     // The beam from a controller to the screen. Off leaves the dot where it
     // lands, for a lightgun game, and the bar turns it over for a session.
     static final boolean DEFAULT_VR_SHOW_RAY = true;
-    // A generic controller drawn in each hand, where the real one is. Off, as
-    // every new drawing starts.
-    static final boolean DEFAULT_VR_CONTROLLER_MODEL = false;
+    // Something drawn in each hand where the real controller is: a hand, or
+    // a generic controller, as the look below says. On, since the hands are
+    // the look a new install starts with; switched off in VR it stays off.
+    static final boolean DEFAULT_VR_CONTROLLER_MODEL = true;
+    // Hands, the way the headset's own home draws its controllers
+    static final String DEFAULT_VR_CONTROLLER_LOOK = VR_CONTROLLER_LOOK_HAND;
     // Turning the head moves the host's mouse while the screen is locked to
     // it. Off, since it takes the mouse over for a game that wants it.
     static final boolean DEFAULT_VR_HEAD_AIM = false;
@@ -387,6 +399,8 @@ public class PreferenceConfiguration {
     // The same in centimetres, what local playback places the screen at
     public int vrLocalDistanceCm;
     public int vrLocalScreenSizeCm;
+    // The nominal width stored with them, in millimetres; 0 for none (the width above stands)
+    public int vrLocalNominalWidthMm;
     // 0 to 100
     public int vrCurvature;
     // G2: Whether the screen tilts in pitch+yaw to face the viewer (default true; false = always vertical)
@@ -435,6 +449,8 @@ public class PreferenceConfiguration {
     public boolean vrShowRay;
     // Whether the bundled controller model is drawn at each hand
     public boolean vrControllerModel;
+    // Whether it is drawn as a hand rather than the controller
+    public boolean vrControllerHands;
     // Whether a session starts with head aim on, how many pixels the mouse
     // moves for a degree the head turns, and how slow a turn in degrees a
     // second sends nothing
@@ -718,8 +734,16 @@ public class PreferenceConfiguration {
         return prefs.getBoolean(VR_SHOW_RAY_PREF_STRING, DEFAULT_VR_SHOW_RAY);
     }
 
-    static boolean controllerModelOn(SharedPreferences prefs) {
+    // Also read by the palette's 「手模式」 row when it is made
+    public static boolean controllerModelOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_CONTROLLER_MODEL_PREF_STRING, DEFAULT_VR_CONTROLLER_MODEL);
+    }
+
+    // Hands unless the controller was chosen: a value this build does not
+    // know reads as the default
+    public static boolean controllerHands(SharedPreferences prefs) {
+        return !VR_CONTROLLER_LOOK_CONTROLLER.equals(
+                prefs.getString(VR_CONTROLLER_LOOK_PREF_STRING, DEFAULT_VR_CONTROLLER_LOOK));
     }
 
     static boolean headAimOn(SharedPreferences prefs) {
@@ -824,10 +848,19 @@ public class PreferenceConfiguration {
 
     /**
      * R1: Persists local-playback screen distance and flat-equivalent width (decimetres, and
-     * centimetres beside them) to dedicated local keys (0.5..12.0 m, 12..110 deg, <= 36.0 m) without touching PC streaming prefs.
+     * centimetres beside them) to dedicated local keys (0.5..40.0 m, 12..110 deg, <= 120 m) without touching PC streaming prefs.
      */
     public static void saveLocalScreenDimensions(SharedPreferences prefs,
                                                  float fovDeg, float distM) {
+        saveLocalScreenDimensions(prefs, fovDeg, distM, 0.0f);
+    }
+
+    /**
+     * The same, with the nominal width that goes with them (metres; 0 for none: the width they
+     * show), written as it is (ScreenReadout.keptNominalWidth; checked once when read back).
+     */
+    public static void saveLocalScreenDimensions(SharedPreferences prefs,
+                                                 float fovDeg, float distM, float nominalWidthM) {
         float clampedDist = com.limelight.binding.video.ScreenReadout.clampDist(distM);
         float clampedFov = com.limelight.binding.video.ScreenReadout.clampDistFov(fovDeg);
         float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
@@ -835,6 +868,9 @@ public class PreferenceConfiguration {
         SharedPreferences.Editor editor = prefs.edit();
         com.limelight.local.stream.LocalScreenDims.putDistM(editor, clampedDist);
         com.limelight.local.stream.LocalScreenDims.putSizeM(editor, flatW);
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(editor,
+                com.limelight.binding.video.ScreenReadout.keptNominalWidth(nominalWidthM,
+                        clampedFov, clampedDist));
         editor.apply();
     }
 
@@ -885,9 +921,11 @@ public class PreferenceConfiguration {
      * line, joined the way that line joins its keys to their values
      */
     public static String inputLabel(boolean pointerSleep, boolean showRay, boolean controllerModel,
-                                    String join) {
+                                    boolean controllerHands, String join) {
         return "pointerSleep" + join + pointerSleep + " showRay" + join + showRay
-                + " controllerModel" + join + controllerModel;
+                + " controllerModel" + join + controllerModel
+                + " controllerLook" + join + (controllerHands ? VR_CONTROLLER_LOOK_HAND
+                        : VR_CONTROLLER_LOOK_CONTROLLER);
     }
 
     /**
@@ -1593,6 +1631,7 @@ public class PreferenceConfiguration {
         config.vrLocalScreenSize = com.limelight.local.stream.LocalScreenDims.sizeDm(prefs, config.vrScreenSize);
         config.vrLocalDistanceCm = com.limelight.local.stream.LocalScreenDims.distCm(prefs, config.vrDistance);
         config.vrLocalScreenSizeCm = com.limelight.local.stream.LocalScreenDims.sizeCm(prefs, config.vrScreenSize);
+        config.vrLocalNominalWidthMm = com.limelight.local.stream.LocalScreenDims.nominalWidthMm(prefs);
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
         config.vrScreenFaceViewer = screenFaceViewerOn(prefs);
@@ -1666,6 +1705,7 @@ public class PreferenceConfiguration {
         config.vrDoffGrace = doffGraceOn(prefs);
         config.vrShowRay = rayShown(prefs);
         config.vrControllerModel = controllerModelOn(prefs);
+        config.vrControllerHands = controllerHands(prefs);
         config.vrHeadAim = headAimOn(prefs);
         config.vrHeadAimSensitivity = headAimSensitivity(prefs);
         config.vrHeadAimDeadZone = headAimDeadZone(prefs);

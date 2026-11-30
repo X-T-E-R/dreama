@@ -57,6 +57,9 @@
 #include "xr_palette.h"
 #include "xr_overlay.h"
 #include "xr_danmaku.h"
+#include "xr_immersive.h"
+#include "xr_hand.h"
+#include "xr_pointer_geom.h"
 
 #define TAG "moonlight-xr"
 
@@ -247,8 +250,8 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 #define TOAST_DISTANCE_M 0.80f
 #define TOAST_DROP_M 0.14f
 
-// How far the ray runs when it is aimed at nothing at all, in metres
-#define FREE_BEAM_M 4.0f
+// How far the ray runs when it is aimed at nothing at all: FREE_BEAM_M and
+// pointerFreeBeamLengthM (xr_pointer_geom.h)
 
 // How long head aim drops frames after the local space is recentred, past the
 // last frame, however soon the runtime says the change lands
@@ -1402,6 +1405,10 @@ typedef struct XrCtx {
     int passthroughBlendSaid;
 
     int cylinderSupported;
+    // XR_KHR_composition_layer_equirect2, the compositor's own sphere for an
+    // immersive picture, and the immersive state itself (xr_immersive.h)
+    int equirect2Supported;
+    XrImmersive imm;
     // The cursor dot's width as last said in the log
     float dotSizeSaid;
     // The screen's cylinder is held under a full turn, as last said in the log
@@ -1429,7 +1436,7 @@ typedef struct XrCtx {
     // stall with nothing on it. When each was ready, in ms from the first
     // frame, -1 while not yet, for the line that says why it went.
     Splash splash;
-    int splashReadyMs[3];
+    int splashReadyMs[SPLASH_WAIT_KINDS];
     XrSwapchain splashSwapchain;
     uint32_t splashImageCount;
     XrSwapchainImageOpenGLESKHR* splashImages;
@@ -1651,6 +1658,18 @@ typedef struct XrCtx {
     XrAction scrollAction;
     XrAction grabAction;
     XrAction toggleAction;
+    // The index on the trigger, the thumb on the stick, on the lower face
+    // button (A or X) and on the upper (B or Y), each apart so the hand puts
+    // the thumb on the one it is on, and the thumb on a thumb rest,
+    // capacitive, for the hands drawn in place of the model only. Offered to
+    // the profiles that have the sensors and dropped first where one will
+    // not take them, so they never cost anything else its binding.
+    XrAction triggerTouchAction;
+    XrAction stickTouchAction;
+    XrAction lowerTouchAction;
+    XrAction upperTouchAction;
+    XrAction thumbrestTouchAction;
+    int touchBound;
     // The hands' own aim, pinch and grasp, read in place of aim, trigger and
     // grab while a hand is on a hand profile
     XrAction handAimAction;
@@ -1859,6 +1878,44 @@ typedef struct XrCtx {
     // The input pass synced the actions this frame, which the grips are read
     // through, so they are not synced twice
     int actionsSynced;
+    // What the model is drawn as: 0 a hand at each grip, posed from the
+    // trigger, grip and thumb (xr_hand.h), the default; 1 the bundled
+    // controller. Handed down from the settings before the first frame.
+    int modelLookController;
+    // The hands' own buffers and program, made the first time one shows. One
+    // failure is enough to stop trying, and the controller is drawn instead.
+    GLuint handVertexBuffer;
+    GLuint handIndexBuffer;
+    int handIndexCount;
+    GLuint handProgram;
+    GLint handViewProjUniform;
+    GLint handMatrixUniform;
+    GLint handBonesUniform;
+    GLint handEyeUniform;
+    GLint handAlphaUniform;
+    GLint handAlphaCutUniform;
+    int handsReady;
+    int handsFailed;
+    // Whether this frame draws hands, and each one's pose: the smoothed
+    // weights, the bones' skinning matrices and how far it has faded in
+    int handsDrawn;
+    // The ray, its dot and the near panels' depth as the frame worked them out
+    // before the models' pass (xr_pointer_geom.h), and what that pass draws
+    // them with, made the first time it does. Its image holds them when
+    // modelImagePointer is set, and the beam and dot quads are then left out;
+    // one failure to make the program and they are quads from then on.
+    PointerScene pointerScene;
+    GLuint pointerProgram;
+    GLint pointerViewProjUniform;
+    GLint pointerShapeUniform;
+    GLint pointerRectUniform;
+    int pointerProgramFailed;
+    int modelImagePointer;
+    HandPoseFilter handFilter[HAND_COUNT];
+    float handSkin[HAND_COUNT][HAND_BONE_COUNT][16];
+    float handAlpha[HAND_COUNT];
+    XrTime handShownSince[HAND_COUNT];
+    XrTime handLastTime;
     XrVector3f beamStart;
     XrVector3f beamEnd;
     XrVector3f headPos;
@@ -1885,6 +1942,20 @@ typedef struct XrCtx {
     // Local playback outside a room, world locked, holds the head's distance here instead, once a
     // frame from screenViewDist (screenViewDistStep): it does not follow the head's sway.
     float screenPlacedDistM;
+    // The local screen's nominal width (screenNominalWidthFor; 0 for none, the width it shows):
+    // what the palette's size, the 巨幕 preset and the stick's size axis last set, kept through
+    // distance changes so a round trip comes back to the angle it left. Set by the screen
+    // adjust's results, the palette's commands and a corner resize (the width it drags to).
+    float screenNominalW;
+    // The one Java sent from the save, still to be checked against the screen as it was put
+    // back (screenNominalWidthForPlacement), once it is placed and out of a room
+    int screenNominalCheckPending;
+    // A local corner resize that has not been saved yet: its last angle and distance, saved as
+    // a screen adjust is (IN_ADJUST_SAVED) once the grab lets go
+    int resizeSavePending;
+    float resizeFovDeg;
+    float resizeDistM;
+    float resizeNominalW;
     ScreenViewDist screenViewDist;
     // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
     // while the screen sits where it left it, else the origin's), once a frame; what the
@@ -1952,6 +2023,9 @@ typedef struct XrCtx {
     int screenAdjustActive;
     Vec3 adjustRefHeadPos;
     Vec3 adjustDirVec;
+    // What the palette's 巨幕 preset replaced, put back when it is switched off while the
+    // screen still sits where the preset put it (screenGiantToggle)
+    ScreenGiantSnap giantSnap;
     Vec3 grabHeadPos;
     int poseNeedsCurveMigration;
     unsigned char* readoutFlipBuf;
@@ -1986,6 +2060,9 @@ typedef struct XrCtx {
     int palettePageStepOut;
     int palettePendingHaptic;
     int paletteBarOpenRequested;
+    // Round the viewer the summon press brings the palette, which has the bar's
+    // controls there (paletteSummon), and Java asks for it on an error
+    int paletteSummonRequested;
     int palettePinToggleRequested;
     int paletteCloseRequested;
     int paletteDragHand;
@@ -2012,6 +2089,19 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* paletteImages;
     int paletteArtReady;
     unsigned char* paletteFlipBuf;
+    // The transport's dock over the palette's top edge round the viewer
+    // (DOCK_TEX_W x DOCK_TEX_H), drawn by Java's TransportDock
+    XrSwapchain dockSwapchain;
+    uint32_t dockImageCount;
+    XrSwapchainImageOpenGLESKHR* dockImages;
+    int dockArtReady;
+    unsigned char* dockFlipBuf;
+    // Made on the first sheet Java sends, so only a session that goes round
+    // the viewer has it; latched when it cannot be, and the bar is then drawn
+    // round the viewer as before (immersiveTransportShown)
+    int dockSwapchainFailed;
+    // Whether the sheet up now has a seek track a press drags (paletteSetDock)
+    int dockScrub;
 
     // depth3d G2: depth-model GL readiness (pre-warmed behind splash without loading weights)
     int depthModelGlReady;
@@ -2023,6 +2113,20 @@ typedef struct XrCtx {
     int swapchainStereo;
     int swapchainUpgradeFailed;
     int swapchainHasFrame;
+    // One eye's picture in ctx->swapchain: the session's video size on the
+    // screen, the decoded frame's own (within what GL and the runtime take)
+    // while the compositor's sphere reads it, so a sharper next episode is
+    // not squeezed into the first one's chain
+    int chainEyeW;
+    int chainEyeH;
+    // The largest swapchain image the runtime takes, 0 where it will not say
+    int maxChainW;
+    int maxChainH;
+    // A shape the chain could not be made in, not asked for again until
+    // another is
+    int chainFailW;
+    int chainFailH;
+    int chainFailStereo;
 
     // depth3d G2: mutex-guarded pending commands from non-render threads, applied
     // exclusively on the render thread at the start of nativeUpdateInput / nativeEndFrame.
@@ -2043,6 +2147,8 @@ typedef struct XrCtx {
         int debugHandPoke;
         PalettePlaybackMailbox paletteMailbox;
         int barOpen;
+        // Round the viewer: brought in front, never shut (paletteSummon)
+        int summon;
         int pinToggle;
         int close;
         int hasPassthroughDim;
@@ -2058,6 +2164,22 @@ typedef struct XrCtx {
         float screenFovDeg;
         float screenDistM;
         float screenCurve;
+        float screenNominalW; // the palette's nominal width with them (0: the width they make)
+        // The palette's 巨幕 preset: on places the screen far, wide, raised and facing the
+        // viewer at these dimensions; off puts back what it replaced, at these (the previous)
+        int hasScreenGiant;
+        int screenGiantOn;
+        float giantFovDeg;
+        float giantDistM;
+        float giantCurve;
+        float giantNominalW;
+        // The nominal width stored with the local placement, sent once at the start
+        int hasNominalW;
+        float nominalW;
+        // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
+        // holding both runs them in that order and the later one's numbers stand
+        uint32_t screenDimsSeq;
+        uint32_t screenGiantSeq;
         int pendingHaptic;
         int hasSubtitleState;
         int subtitleVisible;
@@ -2075,6 +2197,8 @@ typedef struct XrCtx {
         float subtitleReserveFrac;
         int subtitleAuthoredTop;
     } localPending;
+    // Numbers the screen commands as they are queued (under localCmdLock, never reset)
+    uint32_t localScreenCmdSeq;
 
     // depth3d G2: passthrough dimmer layer ("调暗" environment, 1 quad layer)
     XrSwapchain dimmerSwapchain;
@@ -2442,6 +2566,13 @@ typedef void (*PFNDELETEQUERIESEXT)(GLsizei, const GLuint*);
 int checkXr(XrResult res, const char* what);
 const char* xrResultName(XrResult res);
 int ensureVideoSwapchainStereo(XrCtx* ctx);
+// Render thread, outside acquire and release: the video chain made eyeW x eyeH
+// per eye, double wide with stereo, the new one made before the old goes so a
+// failure keeps the picture. 1 when the chain has that shape.
+int reshapeVideoSwapchain(XrCtx* ctx, int eyeW, int eyeH, int stereo, const char* why);
+// Once a frame before the video is drawn: the chain the frame wants, round the
+// viewer or on the screen
+void syncVideoSwapchainShape(XrCtx* ctx, int imm, int wantStereoChain);
 
 // xr_gl.c: GL setup, the warp passes and the GPU timer
 extern const float VERTEX_DATA[16];

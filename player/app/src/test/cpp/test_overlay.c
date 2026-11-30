@@ -2510,6 +2510,184 @@ static void testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush(void) 
     CHECK_NEAR(vt3, vt6, 1e-4f);
 }
 
+// Round the viewer the dim over the sphere has a slot of its own: short of
+// layers it goes right after the toast, before anything else optional, and
+// never takes the sphere, the panel's furniture or the controls with it
+static void testImmersiveDimDropsAfterToast(void) {
+    enum {
+        I_SPHERE_L = 0, I_SPHERE_R, I_DIM, I_SUBTITLE, I_BAR, I_PALETTE, I_MODEL,
+        I_BADGE, I_RAY, I_CURSOR, I_TOAST, I_COUNT
+    };
+    int frame[I_COUNT];
+    frame[I_SPHERE_L] = OVERLAY_SLOT_OTHER;
+    frame[I_SPHERE_R] = OVERLAY_SLOT_OTHER;
+    frame[I_DIM] = OVERLAY_SLOT_IMMERSIVE_DIM;
+    frame[I_SUBTITLE] = OVERLAY_SLOT_SUBTITLE;
+    frame[I_BAR] = OVERLAY_SLOT_OTHER;
+    frame[I_PALETTE] = OVERLAY_SLOT_OTHER;
+    frame[I_MODEL] = OVERLAY_SLOT_MODELS;
+    frame[I_BADGE] = OVERLAY_SLOT_STICK_BADGE;
+    frame[I_RAY] = OVERLAY_SLOT_OTHER;
+    frame[I_CURSOR] = OVERLAY_SLOT_OTHER;
+    frame[I_TOAST] = OVERLAY_SLOT_TOAST;
+    int keep[I_COUNT];
+    // All fit: all kept
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT, keep) == I_COUNT);
+    for (int i = 0; i < I_COUNT; i++) {
+        CHECK(keep[i] == 1);
+    }
+    // One short: the toast
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 1);
+    // Two short: the dim next, the models and the rest still up
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 2, keep) == I_COUNT - 2);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0);
+    CHECK(keep[I_MODEL] == 1 && keep[I_SUBTITLE] == 1 && keep[I_BADGE] == 1);
+    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_BAR] == 1
+          && keep[I_PALETTE] == 1 && keep[I_RAY] == 1 && keep[I_CURSOR] == 1);
+    // Three short: then the ladder as before (the models)
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 3, keep) == I_COUNT - 3);
+    CHECK(keep[I_MODEL] == 0 && keep[I_SUBTITLE] == 1);
+    // Without a toast in the frame the dim is the first to go
+    frame[I_TOAST] = OVERLAY_SLOT_OTHER;
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_DIM] == 0 && keep[I_TOAST] == 1 && keep[I_MODEL] == 1);
+    // And before the contact glow of the flat screen's furniture
+    int flat[3] = { OVERLAY_SLOT_GROUND_GLOW, OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_OTHER };
+    int keep3[3];
+    CHECK(overlayApplyLayerBudget(flat, 3, 2, keep3) == 2);
+    CHECK(keep3[0] == 1 && keep3[1] == 0 && keep3[2] == 1);
+}
+
+// The probe of a frame turned down with the sphere in: the sphere's own
+// layers alone, the dim left out wherever it is in the list
+static void testKeepSphereAlone(void) {
+    // [dimmer][sphere L][sphere R][dim][bar][ray]: the sphere at 1..3
+    int frame[6] = { OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER,
+                     OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER };
+    int keep[6];
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 3, keep) == 2);
+    CHECK(keep[0] == 0 && keep[1] == 1 && keep[2] == 1);
+    CHECK(keep[3] == 0 && keep[4] == 0 && keep[5] == 0);
+    // A span that reaches over the dim still leaves it out
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 4, keep) == 2);
+    CHECK(keep[1] == 1 && keep[2] == 1 && keep[3] == 0);
+    // A one-layer sphere (mono) at the front of the list
+    int mono[3] = { OVERLAY_SLOT_OTHER, OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_TOAST };
+    int keep3[3];
+    CHECK(overlayKeepSphereAlone(mono, 3, 0, 1, keep3) == 1);
+    CHECK(keep3[0] == 1 && keep3[1] == 0 && keep3[2] == 0);
+    // An empty span keeps nothing
+    CHECK(overlayKeepSphereAlone(frame, 6, 2, 2, keep) == 0);
+    for (int i = 0; i < 6; i++) {
+        CHECK(keep[i] == 0);
+    }
+    // A span past the list keeps only what is in it
+    CHECK(overlayKeepSphereAlone(frame, 6, 4, 9, keep) == 2);
+    CHECK(keep[3] == 0 && keep[4] == 1 && keep[5] == 1);
+    // Nothing to go on
+    CHECK(overlayKeepSphereAlone(NULL, 6, 1, 3, keep) == 0);
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 3, NULL) == 0);
+    CHECK(overlayKeepSphereAlone(frame, 0, 0, 1, keep) == 0);
+}
+
+// The models' layer with the ray drawn into it has a slot of its own: the ray
+// and the cursor would go with it, which as quads of their own are never
+// dropped, so a short frame never gives it up either, down to the last drop
+// level; the pass that drew the ray into it left the quads out, so dropping
+// it would leave no ray at all. The models alone still go where they always
+// did. The probe of the sphere alone leaves it out like everything else
+// outside the sphere.
+static void testRayKeptAtEveryDropLevel(void) {
+    enum {
+        I_SPHERE_L = 0, I_SPHERE_R, I_DIM, I_SUBTITLE, I_PALETTE, I_DOCK, I_TOAST, I_MODELS,
+        I_BADGE, I_COUNT
+    };
+    int frame[I_COUNT];
+    frame[I_SPHERE_L] = OVERLAY_SLOT_OTHER;
+    frame[I_SPHERE_R] = OVERLAY_SLOT_OTHER;
+    frame[I_DIM] = OVERLAY_SLOT_IMMERSIVE_DIM;
+    frame[I_SUBTITLE] = OVERLAY_SLOT_SUBTITLE;
+    frame[I_PALETTE] = OVERLAY_SLOT_OTHER;
+    frame[I_DOCK] = OVERLAY_SLOT_OTHER;
+    frame[I_TOAST] = OVERLAY_SLOT_TOAST;
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS_POINTER;
+    frame[I_BADGE] = OVERLAY_SLOT_STICK_BADGE;
+    int keep[I_COUNT];
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT, keep) == I_COUNT);
+    // Toast, dim, subtitle, badge: four short and the models are still up
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 4, keep) == I_COUNT - 4);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_SUBTITLE] == 0
+          && keep[I_BADGE] == 0);
+    CHECK(keep[I_MODELS] == 1);
+    // Every limit down to one, the last drop level and past it: every
+    // optional layer goes, the models with the ray never do, and what is
+    // left over the limit is only what is never dropped (the sphere, the
+    // palette, the dock, the models with the ray)
+    const int neverDropped = 5;
+    for (int limit = I_COUNT; limit >= 1; limit--) {
+        int kept = overlayApplyLayerBudget(frame, I_COUNT, limit, keep);
+        CHECK(keep[I_MODELS] == 1);
+        CHECK(kept == (limit > neverDropped ? limit : neverDropped));
+        CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_PALETTE] == 1
+              && keep[I_DOCK] == 1);
+    }
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_SUBTITLE] == 0
+          && keep[I_BADGE] == 0);
+
+    // Where the models could not carry it the ray is its own two quads, never
+    // dropped either, and the models alone go: at every level there is a ray,
+    // and at the last the quads cost one layer more than the models with it
+    enum { Q_BEAM = I_COUNT, Q_DOT, Q_COUNT };
+    int quads[Q_COUNT];
+    for (int i = 0; i < I_COUNT; i++) {
+        quads[i] = frame[i];
+    }
+    quads[I_MODELS] = OVERLAY_SLOT_MODELS;
+    quads[Q_BEAM] = OVERLAY_SLOT_OTHER;
+    quads[Q_DOT] = OVERLAY_SLOT_OTHER;
+    int keepQ[Q_COUNT];
+    for (int limit = Q_COUNT; limit >= 1; limit--) {
+        int kept = overlayApplyLayerBudget(quads, Q_COUNT, limit, keepQ);
+        CHECK(keepQ[Q_BEAM] == 1 && keepQ[Q_DOT] == 1);
+        CHECK(kept == (limit > neverDropped + 1 ? limit : neverDropped + 1));
+    }
+    CHECK(keepQ[I_MODELS] == 0);
+    // One short: the toast, never the models
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_TOAST] == 0 && keep[I_MODELS] == 1 && keep[I_BADGE] == 1);
+
+    // The models without the ray go where they always did: after the dim,
+    // before the subtitle and the badge
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS;
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 3, keep) == I_COUNT - 3);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_MODELS] == 0);
+    CHECK(keep[I_SUBTITLE] == 1 && keep[I_BADGE] == 1);
+
+    // The sphere alone: the models, ray and all, are left out with the rest
+    frame[I_MODELS] = OVERLAY_SLOT_MODELS_POINTER;
+    CHECK(overlayKeepSphereAlone(frame, I_COUNT, I_SPHERE_L, I_SPHERE_R + 1, keep) == 2);
+    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1);
+    CHECK(keep[I_MODELS] == 0 && keep[I_DIM] == 0 && keep[I_TOAST] == 0 && keep[I_BADGE] == 0);
+
+    // The fullest frame of xr_layers.c's count: the head locked screen tab
+    // with the models carrying the ray and the toast is 19, and sheds the
+    // toast, the hover ring and the cog button to make 16, the models kept
+    int tab[19];
+    for (int i = 0; i < 19; i++) {
+        tab[i] = OVERLAY_SLOT_OTHER;
+    }
+    tab[14] = OVERLAY_SLOT_COG_BUTTON;
+    tab[15] = OVERLAY_SLOT_COG_CLOCK;
+    tab[16] = OVERLAY_SLOT_COG_HOVER;
+    tab[17] = OVERLAY_SLOT_MODELS_POINTER;
+    tab[18] = OVERLAY_SLOT_TOAST;
+    int keep19[19];
+    CHECK(overlayApplyLayerBudget(tab, 19, 16, keep19) == 16);
+    CHECK(keep19[18] == 0 && keep19[16] == 0 && keep19[14] == 0);
+    CHECK(keep19[15] == 1 && keep19[17] == 1);
+}
+
 // Review Round 2 fixes: R2 (exact 16-layer adjusting budget & drop order with stick badge last),
 // R6 (surround radius min 0.8 m), R7 (surround horizontal cos(elev) compensation),
 // and R9 (ABOVE & BELOW strip physical invariance + subtitle bottom-anchored far legibility scaling).
@@ -11833,6 +12011,9 @@ static void testSurroundNearLatchSurvivesARestart(void) {
 }
 
 int main(void) {
+    testImmersiveDimDropsAfterToast();
+    testKeepSphereAlone();
+    testRayKeptAtEveryDropLevel();
     testBandLevelAtGazeAndThroughPole();
     testSurroundBandDroppedInFrontOfNearScreen();
     testSurroundNearFallbackReadsWherePutAndIsLatched();

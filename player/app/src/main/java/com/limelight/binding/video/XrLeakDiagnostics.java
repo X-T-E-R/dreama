@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *       instance fields of a destroyed player Activity or torn-down {@link XrRenderer} and flags
  *       any lingering reference to buffers, bitmaps, renderers, players, or session managers.</li>
  *   <li>Headset session-end diagnostic line (debug builds only): logs one line per
- *       {@code LocalPlayerXR} teardown to {@code depth3d.log} ({@link FileLog#event(String)})
+ *       {@code LocalPlayerXR} teardown to {@code dreama.log} ({@link FileLog#event(String)})
  *       a few seconds after teardown + explicit GC showing created/destroyed counts, Java heap
  *       used/max, count of destroyed player instances still reachable via {@link WeakReference},
  *       and cheap retained-field/byte totals across those surviving instances.</li>
@@ -109,7 +109,7 @@ public final class XrLeakDiagnostics {
     /**
      * Records destruction of a {@code LocalPlayerXR} instance, runs the immediate teardown
      * reflection self-check, and schedules the one-line post-GC diagnostic report to
-     * {@code depth3d.log} (debug builds only).
+     * {@code dreama.log} (debug builds only).
      */
     public static void onLocalPlayerDestroyed(Activity player) {
         if (!BuildConfig.DEBUG || player == null) {
@@ -226,7 +226,7 @@ public final class XrLeakDiagnostics {
     }
 
     /**
-     * Formats the single session-end diagnostic line written to {@code depth3d.log}.
+     * Formats the single session-end diagnostic line written to {@code dreama.log}.
      * Note: {@code survivingAppFlaggedFields} and {@code survivingAppBufferKB} count only
      * {@code com.limelight.*}-declared fields (not Android framework Activity/Window/View trees),
      * while {@code nativeHeapAllocMB} reports process-wide native heap allocations (including

@@ -739,7 +739,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
                                    uint64_t slotConvSnapSeq, uint64_t slotMapSeq,
                                    int nativeStereoSrc, float separation) {
     int depthGaveUp = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
-    int warping = ctx->swapchainStereo && (nativeStereoSrc
+    // Round the viewer the picture goes up as it is, mono, for the
+    // compositor's sphere to read its eyes out of
+    int warping = !immersiveActive(ctx) && ctx->swapchainStereo && (nativeStereoSrc
             ? 1
             : (ctx->stereoMode != DEPTH_MODE_OFF && ctx->stereoLive
                && !ctx->stereoWaiting && haveDepth));
@@ -760,7 +762,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // Before the query opens, since creating the room's swapchain and buffers
     // inside the window wedges every sample after it. Only the CPU and buffer
     // work: the room's own draw is at the end of this function.
-    int roomOn = roomEffective(ctx) > 0;
+    int roomOn = roomEffective(ctx) > 0 && !immersiveActive(ctx);
     if (roomOn) {
         prepareRoom(ctx);
     }
@@ -928,7 +930,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     int depthCubicTimerBucket = depthWarpActive ? depthCubicMode : -1;
     glUniform1f(uDepthCubic, (float)depthCubicMode);
     glUniform1f(uWarpCubic, warpCubicOn ? 1.0f : 0.0f);
-    glUniform1f(uSourceFormat, (float)ctx->stereoSourceFormat);
+    glUniform1f(uSourceFormat, immersiveActive(ctx) ? 0.0f : (float)ctx->stereoSourceFormat);
     glUniform4f(uCrop, slotCrop.x0, slotCrop.y0, slotCrop.w, slotCrop.h);
     glUniform1f(uDepthCropped,
                 (!upsampling && !nativeStereoSrc && ctx->localMedia
@@ -944,12 +946,16 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // The unwarped frame, drawn first so the real eye passes overwrite it and
     // the submitted frame is unaffected. Readback and file writes stall the
     // frame loop for a while, which is fine for a one off debug capture.
+    // One eye's picture in the chain: the session's video size, or round the
+    // viewer the decoded frame's own (syncVideoSwapchainShape)
+    int eyeW = ctx->chainEyeW > 0 ? ctx->chainEyeW : ctx->videoWidth;
+    int eyeH = ctx->chainEyeH > 0 ? ctx->chainEyeH : ctx->videoHeight;
     unsigned char* captureBuf = NULL;
-    size_t captureBytes = (size_t)ctx->videoWidth * ctx->videoHeight * 4;
+    size_t captureBytes = (size_t)eyeW * eyeH * 4;
     if (ctx->captureRequested) {
         captureBuf = malloc(captureBytes);
         if (captureBuf != NULL) {
-            glViewport(0, 0, ctx->videoWidth, ctx->videoHeight);
+            glViewport(0, 0, eyeW, eyeH);
             glUniform1f(uDisparity, 0.0f);
             glUniform1f(uBarTest, 0.0f);
             glUniform3f(uTint, 1.0f, 1.0f, 1.0f);
@@ -959,14 +965,13 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glUniform1f(uGradeOn, ctx->gradeOn ? 1.0f : 0.0f);
             glUniform1f(uWarpCubic, warpCubicOn ? 1.0f : 0.0f);
-            glReadPixels(0, 0, ctx->videoWidth, ctx->videoHeight, GL_RGBA, GL_UNSIGNED_BYTE,
-                         captureBuf);
+            glReadPixels(0, 0, eyeW, eyeH, GL_RGBA, GL_UNSIGNED_BYTE, captureBuf);
             writeCapture(ctx, "source", captureBuf, captureBytes);
         }
     }
 
     for (int eye = 0; eye < eyes; eye++) {
-        glViewport(eye * ctx->videoWidth, 0, ctx->videoWidth, ctx->videoHeight);
+        glViewport(eye * eyeW, 0, eyeW, eyeH);
         float disparity = 0.0f;
         if (eyes == 2 && ctx->stereoMode != DEPTH_MODE_EYETEST) {
             disparity = (eye == 0) ? separation : -separation;
@@ -995,20 +1000,20 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     // shift means content moved right in that eye. Flat, only the left half
     // is drawn, and both eyes are shown it.
     if (ctx->stereoMode == DEPTH_MODE_SHIFTTEST && ctx->barTestFramesLogged < 3) {
-        int rowWidth = ctx->videoWidth * eyes;
+        int rowWidth = eyeW * eyes;
         unsigned char* row = malloc((size_t)rowWidth * 4);
         if (row != NULL) {
-            glReadPixels(0, ctx->videoHeight / 2, rowWidth, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
+            glReadPixels(0, eyeH / 2, rowWidth, 1, GL_RGBA, GL_UNSIGNED_BYTE, row);
             for (int half = 0; half < eyes; half++) {
                 long sum = 0, count = 0;
-                for (int x = 0; x < ctx->videoWidth; x++) {
-                    if (row[(size_t)((half * ctx->videoWidth) + x) * 4] > 128) {
+                for (int x = 0; x < eyeW; x++) {
+                    if (row[(size_t)((half * eyeW) + x) * 4] > 128) {
                         sum += x;
                         count++;
                     }
                 }
                 if (count > 0) {
-                    double center = (double)sum / (double)count / (double)ctx->videoWidth;
+                    double center = (double)sum / (double)count / (double)eyeW;
                     LOGI("bar test: half %d (%s) bar center %.4f, shift %+.4f",
                          half, eyes == 1 ? "flat, both eyes" : (half == 0 ? "left eye" : "right eye"),
                          center, center - 0.5);
@@ -1025,8 +1030,7 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     if (ctx->captureRequested) {
         if (captureBuf != NULL) {
             for (int eye = 0; eye < eyes; eye++) {
-                glReadPixels(eye * ctx->videoWidth, 0, ctx->videoWidth, ctx->videoHeight,
-                             GL_RGBA, GL_UNSIGNED_BYTE, captureBuf);
+                glReadPixels(eye * eyeW, 0, eyeW, eyeH, GL_RGBA, GL_UNSIGNED_BYTE, captureBuf);
                 writeCapture(ctx, eye == 0 ? "left" : "right", captureBuf, captureBytes);
             }
             free(captureBuf);

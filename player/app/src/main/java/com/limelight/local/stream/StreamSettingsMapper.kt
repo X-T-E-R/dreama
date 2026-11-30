@@ -312,6 +312,17 @@ enum class CurvatureDisabledReason {
     UNSUPPORTED_HEADSET,
 }
 
+/** What each controller is drawn as in VR: a posed hand, or the controller itself. */
+enum class ControllerLook(val prefValue: String) {
+    HAND(PreferenceConfiguration.VR_CONTROLLER_LOOK_HAND),
+    CONTROLLER(PreferenceConfiguration.VR_CONTROLLER_LOOK_CONTROLLER);
+
+    companion object {
+        fun fromPref(value: String?): ControllerLook =
+            entries.firstOrNull { it.prefValue == value } ?: HAND
+    }
+}
+
 /** Which controller holds the VR Quick Palette (§3.8 & §6.3). */
 enum class PaletteHand {
     LEFT,
@@ -351,6 +362,7 @@ data class Depth3dSettingsSnapshot(
     val doffGrace: Boolean,
     val handTracking: Boolean,
     val showRay: Boolean,
+    val controllerLook: ControllerLook = ControllerLook.HAND,
     val pointerSleep: Boolean,
     val headAim: Boolean,
     val clickSound: Boolean,
@@ -443,6 +455,8 @@ object StreamSettingsMapper {
 
     const val KEY_HAND_TRACKING = PreferenceConfiguration.VR_HAND_TRACKING_PREF_STRING
     const val KEY_SHOW_RAY = PreferenceConfiguration.VR_SHOW_RAY_PREF_STRING
+    const val KEY_CONTROLLER_LOOK = PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING
+    const val KEY_CONTROLLER_MODEL = PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING
     const val KEY_POINTER_SLEEP = PreferenceConfiguration.VR_POINTER_SLEEP_PREF_STRING
     const val KEY_HEAD_AIM = PreferenceConfiguration.VR_HEAD_AIM_PREF_STRING
     const val KEY_CLICK_SOUND = PreferenceConfiguration.VR_CLICK_SOUND_PREF_STRING
@@ -579,6 +593,7 @@ object StreamSettingsMapper {
             doffGrace = cfg.vrDoffGrace,
             handTracking = cfg.vrHandTracking,
             showRay = cfg.vrShowRay,
+            controllerLook = if (cfg.vrControllerHands) ControllerLook.HAND else ControllerLook.CONTROLLER,
             pointerSleep = cfg.vrPointerSleep,
             headAim = cfg.vrHeadAim,
             clickSound = cfg.vrClickSound,
@@ -734,6 +749,8 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, preset.decimeters)
             LocalScreenDims.putSizeCm(b, preset.decimeters * 10)
+            // A new size set here: the width it makes is the screen's (no nominal width kept)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -741,6 +758,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_DISTANCE, preset.decimeters)
             LocalScreenDims.putDistCm(b, preset.decimeters * 10)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -772,6 +790,7 @@ object StreamSettingsMapper {
         store.batch { b ->
             b.putInt(KEY_SCREEN_SIZE, flatWidthDm)
             LocalScreenDims.putSizeM(b, localSizeM)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -811,6 +830,7 @@ object StreamSettingsMapper {
             b.putInt(KEY_SCREEN_SIZE, newSizeDm)
             LocalScreenDims.putDistCm(b, newDistDm * 10)
             LocalScreenDims.putSizeCm(b, localNewSizeCm)
+            LocalScreenDims.putNominalWidthM(b, 0f)
         }
     }
 
@@ -886,6 +906,24 @@ object StreamSettingsMapper {
 
     fun setShowRay(store: PrefsStore, enabled: Boolean) {
         store.putBoolean(KEY_SHOW_RAY, enabled)
+    }
+
+    /** Setting: "手柄外观 手 / 手柄". */
+    fun setControllerLook(store: PrefsStore, look: ControllerLook) {
+        store.putString(KEY_CONTROLLER_LOOK, look.prefValue)
+    }
+
+    /**
+     * The palette's 「手模式」 开 / 关: the look (hands, or the controller) and the 显示 panel's
+     * 手柄模型 switch turned on, so leaving hand mode shows the controller rather than nothing.
+     * One write, the same keys the settings' 手柄外观 and the panel's row use.
+     */
+    @JvmStatic
+    fun setControllerHandMode(store: PrefsStore, hands: Boolean) {
+        store.batch { b ->
+            b.putString(KEY_CONTROLLER_LOOK, (if (hands) ControllerLook.HAND else ControllerLook.CONTROLLER).prefValue)
+            b.putBoolean(KEY_CONTROLLER_MODEL, true)
+        }
     }
 
     fun setPointerSleep(store: PrefsStore, enabled: Boolean) {

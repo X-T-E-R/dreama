@@ -48,12 +48,12 @@ public class PointerPrefsTest {
 
     @Test
     public void theLogLinesNameThemTheWayTheyJoinTheRest() {
-        assertEquals("pointerSleep=true showRay=true controllerModel=false",
-                PreferenceConfiguration.inputLabel(true, true, false, "="));
-        assertEquals("pointerSleep false showRay false controllerModel false",
-                PreferenceConfiguration.inputLabel(false, false, false, " "));
-        assertEquals("pointerSleep=true showRay=false controllerModel=true",
-                PreferenceConfiguration.inputLabel(true, false, true, "="));
+        assertEquals("pointerSleep=true showRay=true controllerModel=false controllerLook=hand",
+                PreferenceConfiguration.inputLabel(true, true, false, true, "="));
+        assertEquals("pointerSleep false showRay false controllerModel false controllerLook controller",
+                PreferenceConfiguration.inputLabel(false, false, false, false, " "));
+        assertEquals("pointerSleep=true showRay=false controllerModel=true controllerLook=hand",
+                PreferenceConfiguration.inputLabel(true, false, true, true, "="));
     }
 
     private static final class FakePrefs implements SharedPreferences, SharedPreferences.Editor {
