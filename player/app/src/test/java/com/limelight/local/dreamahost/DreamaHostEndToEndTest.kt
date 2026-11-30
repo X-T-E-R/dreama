@@ -1,0 +1,432 @@
+package com.limelight.local.dreamahost
+
+import com.limelight.local.dreamahost.DreamaTestSupport.TestIdentity
+import com.limelight.local.dreamahost.DreamaTestSupport.frameBytes
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.X509TrustManager
+
+/** DreamaHostSession against [FakeDreamaHost] over real TLS and UDP on loopback. */
+class DreamaHostEndToEndTest {
+    companion object {
+        // RSA key generation is slow; share identities across tests.
+        private val hostIdentity by lazy { DreamaTestSupport.identity("Dreama Host Test") }
+        private val headsetIdentity by lazy { DreamaTestSupport.identity("PICO 4 Test", bcKey = true) }
+        private val mitmIdentity by lazy { DreamaTestSupport.identity("Dreama Host Test") }
+    }
+
+    private val closeables = ArrayList<Closeable>()
+    private val sessions = ArrayList<DreamaHostSession>()
+
+    @After
+    fun tearDown() {
+        sessions.forEach { it.stop() }
+        closeables.forEach { it.close() }
+    }
+
+    private class Recorder : DreamaHostListener {
+        val states = CopyOnWriteArrayList<SessionState>()
+        val video = CopyOnWriteArrayList<VideoAccessUnit>()
+        val depth = CopyOnWriteArrayList<DepthFrame>()
+        val audio = CopyOnWriteArrayList<AudioPacket>()
+        val status = CopyOnWriteArrayList<ControlMessage.Status>()
+        val stats = CopyOnWriteArrayList<StreamStats>()
+        override fun onStateChanged(state: SessionState) { states.add(state) }
+        override fun onVideoFrame(unit: VideoAccessUnit) { video.add(unit) }
+        override fun onDepthFrame(frame: DepthFrame) { depth.add(frame) }
+        override fun onAudioPacket(packet: AudioPacket) { audio.add(packet) }
+        override fun onStatus(status: ControlMessage.Status) { this.status.add(status) }
+        override fun onStats(stats: StreamStats) { this.stats.add(stats) }
+    }
+
+    private class CapturingLog : DreamaLog {
+        val lines = CopyOnWriteArrayList<String>()
+        override fun info(msg: String) { lines.add(msg) }
+        override fun warn(msg: String) { lines.add(msg) }
+    }
+
+    private fun host(lossRate: Double = 0.02): FakeDreamaHost =
+        FakeDreamaHost(hostIdentity, lossRate = lossRate).also { closeables.add(it) }
+
+    private fun session(trust: TrustStore, listener: DreamaHostListener, log: DreamaLog = DreamaLog.NONE,
+                        identity: TestIdentity = headsetIdentity) =
+        DreamaHostSession(identity, trust, "PICO 4", 0x07, listener, log = log).also { sessions.add(it) }
+
+    private fun pinFor(h: FakeDreamaHost) = PinProvider { "%06d".format(h.pin) }
+
+    private fun waitFor(what: String, timeoutMs: Long = 10_000, cond: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!cond()) {
+            if (System.currentTimeMillis() > deadline) fail("timed out waiting for $what")
+            Thread.sleep(10)
+        }
+    }
+
+    private fun endReason(s: DreamaHostSession): EndReason = (s.state.value as SessionState.Ended).reason
+
+    @Test
+    fun pairStreamInputStop() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        val rec = Recorder()
+        val log = CapturingLog()
+        val s = session(trust, rec, log)
+        val pinRequests = CopyOnWriteArrayList<PinRequest>()
+
+        val info = runBlocking {
+            s.connect(DreamaHostEndpoint("127.0.0.1", h.port)) { req -> pinRequests.add(req); "%06d".format(h.pin) }
+        }
+        assertTrue(info.pairedNow)
+        assertEquals(h.hostId, info.hostId)
+        assertEquals(h.hostName, info.hostName)
+        assertArrayEquals(h.fingerprint, info.fingerprint)
+        assertEquals(PinRequest(h.hostName, 6, 120, 1), pinRequests.single())
+        val record = trust.get(h.hostId)!!
+        assertArrayEquals(h.fingerprint, record.hostFingerprint)
+        assertEquals(Hex.encode(headsetIdentity.fingerprint), h.pairedClients.single())
+        assertEquals(listOf(DreamaProtocol.ALPN), h.negotiatedAlpn)
+
+        val stream = runBlocking { s.startStream(StartStreamRequest(depthWidth = 64, depthHeight = 36)) }
+        assertEquals(64, stream.depthWidth)
+        assertTrue(s.state.value is SessionState.Streaming)
+
+        waitFor("media") {
+            rec.video.size >= 60 && rec.depth.size >= 20 && rec.audio.size >= 60 && h.retransmits.get() > 0 &&
+                rec.stats.isNotEmpty() && rec.status.isNotEmpty() && h.feedbacks.size >= 5
+        }
+
+        // Video: deterministic bytes, increasing ids, keyframe first, gating respected.
+        var prev = 0L
+        for (u in rec.video) {
+            assertTrue(u.frameId > prev)
+            if (!u.keyframe) assertEquals(prev + 1, u.frameId)
+            assertArrayEquals(frameBytes(u.frameId, h.sentFrames[u.frameId]!!), u.data)
+            assertEquals(u.frameId % 2 == 0L, u.hasDepth)
+            prev = u.frameId
+        }
+        assertTrue(rec.video.first().keyframe)
+        assertTrue(rec.video.first().hasParameterSets)
+        // Depth matches the frame with the same id.
+        val videoIds = rec.video.map { it.frameId }.toSet()
+        for (d in rec.depth) {
+            assertArrayEquals(DreamaTestSupport.depthSamples(d.frameId, 64, 36), d.q)
+            assertEquals(0.5f, d.lo); assertEquals(4f, d.hi); assertEquals(120, d.modelMs10)
+        }
+        // Depth is not gated like video (an abandoned video frame skips frames until the next keyframe), so
+        // depth may exist for frames never decoded; but every depth frame is one the host sent.
+        assertTrue(rec.depth.all { it.frameId in h.sentDepth })
+        val matched = rec.depth.count { it.frameId in videoIds }
+        assertTrue("depth matching decoded video: $matched of ${rec.depth.size}", matched >= rec.depth.size / 2)
+        // Audio sequence numbers increase (gaps allowed: lossy).
+        assertTrue(rec.audio.zipWithNext().all { (a, b) -> b.streamSeq > a.streamSeq })
+
+        // Clock: offset ≈ the fake host's, and capture → complete latency is small and positive.
+        assertTrue(s.clockSync.isSynced)
+        assertTrue("offset ${s.clockSync.offsetNs}", kotlin.math.abs(s.clockSync.offsetNs - h.clockOffsetNs) < 5 * NS_PER_MS)
+        val late = rec.video.last()
+        val latencyMs = (late.completeNs - late.captureLocalNs!!) / 1e6
+        assertTrue("latency $latencyMs ms", latencyMs > -5 && latencyMs < 200)
+        assertTrue(h.udpPings.get() >= 5)
+        assertTrue("the headset answered host PINGs", h.pongsFromHeadset.get() >= 1)
+        assertTrue(rec.status.first().depthModelAvailable)
+        assertTrue(rec.stats.last().videoFps > 20)
+        assertTrue(h.udpHellos.get() >= 1)
+
+        // Input: all 7 types arrive in order; pointer moves are coalesced but the final position precedes the click.
+        for (i in 0..100) s.sendInput(InputEvent.PointerAbsolute(i / 100f, 0.25f))
+        s.sendInput(InputEvent.Button(0, true))
+        s.sendInput(InputEvent.Button(0, false))
+        s.sendInput(InputEvent.PointerRelative(3, -4))
+        s.sendInput(InputEvent.Scroll(1.0))
+        s.sendInput(InputEvent.Key(0x41, true, InputEvent.MOD_SHIFT))
+        s.sendInput(InputEvent.Key(0x41, false))
+        s.sendInput(InputEvent.Text("你好"))
+        s.sendInput(InputEvent.Modifiers(InputEvent.MOD_CTRL))
+        // Mixed kinds never merge and keep their order.
+        s.sendInput(InputEvent.PointerRelative(1, 1))
+        s.sendInput(InputEvent.PointerRelative(1, 1))
+        s.sendInput(InputEvent.PointerAbsolute(0.5f, 0.5f))
+        s.sendInput(InputEvent.PointerRelative(2, 2))
+        s.sendInput(InputEvent.Button(1, true))
+        waitFor("inputs") { h.inputs.any { it == ControlMessage.PointerButton(1, true) } }
+        val inputs = h.inputs.toList()
+        val moves = inputs.filterIsInstance<ControlMessage.PointerMove>()
+        assertTrue("coalesced: ${moves.size}", moves.size < 50)
+        val clickAt = inputs.indexOfFirst { it is ControlMessage.PointerButton }
+        assertEquals(ControlMessage.PointerMove(65535, 16384), inputs[clickAt - 1])
+        assertEquals(
+            listOf(ControlMessage.PointerButton(0, true), ControlMessage.PointerButton(0, false),
+                ControlMessage.PointerMoveRel(3, -4), ControlMessage.Scroll(0, 120),
+                ControlMessage.Key(0x41, true, 2), ControlMessage.Key(0x41, false, 0),
+                ControlMessage.Text("你好"), ControlMessage.Modifiers(1),
+                ControlMessage.PointerMoveRel(2, 2), ControlMessage.PointerMove(32768, 32768),
+                ControlMessage.PointerMoveRel(2, 2), ControlMessage.PointerButton(1, true)),
+            sumRelativeRuns(inputs.subList(clickAt, inputs.size)),
+        )
+
+        assertTrue(s.setParams(ControlMessage.SetStreamParams(10_000, 30, 15, ControlMessage.SetStreamParams.FLAG_MUTE_AUDIO,
+            Float.NaN, Float.NaN)))
+        waitFor("set params") { h.received.any { it is ControlMessage.SetStreamParams } }
+
+        // Forced resync: a keyframe request goes out and a new keyframe is decoded.
+        val keyframesBefore = rec.video.count { it.keyframe }
+        s.requestKeyframe()
+        waitFor("resync keyframe") { rec.video.count { it.keyframe } > keyframesBefore }
+
+        s.stop()
+        waitFor("host saw STOP and BYE") { h.received.any { it is ControlMessage.Bye } }
+        val tail = h.received.filter { it is ControlMessage.StopStream || it is ControlMessage.Bye }
+        assertEquals(listOf(ControlMessage.StopStream(StopReason.NORMAL), ControlMessage.Bye(ByeReason.NORMAL,
+            "headset closed the session")), tail)
+        assertEquals(EndReason.Local, endReason(s))
+        waitFor("sender stopped") { h.activeSenders() == 0 }
+
+        val seen = rec.states.map { it.javaClass.simpleName }
+        assertEquals(listOf("Connecting", "Pairing", "AwaitingPin", "Pairing", "Ready", "Starting", "Streaming"),
+            seen.take(7).distinctConsecutive())
+        assertEquals("Ended", seen.last())
+
+        // Secrets never reach the log.
+        val all = log.lines.joinToString("\n")
+        assertFalse(all.contains("%06d".format(h.pin)))
+        assertFalse(all.contains(Hex.encode(h.fingerprint)))
+    }
+
+    /** Coalescing is timing-dependent: consecutive relative moves may arrive merged or split. */
+    private fun sumRelativeRuns(list: List<ControlMessage>): List<ControlMessage> =
+        list.fold(ArrayList()) { acc, m ->
+            val last = acc.lastOrNull()
+            if (m is ControlMessage.PointerMoveRel && last is ControlMessage.PointerMoveRel) {
+                acc[acc.size - 1] = ControlMessage.PointerMoveRel(last.dx + m.dx, last.dy + m.dy)
+            } else acc.add(m)
+            acc
+        }
+
+    private fun List<String>.distinctConsecutive(): List<String> =
+        fold(ArrayList()) { acc, s -> if (acc.lastOrNull() != s) acc.add(s); acc }
+
+    @Test
+    fun pairedHeadsetReconnectsWithoutPin() {
+        val h = host(lossRate = 0.0)
+        val trust = InMemoryTrustStore()
+        runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        sessions.forEach { it.stop() }
+
+        val s2 = session(trust, Recorder())
+        val info = runBlocking {
+            s2.connect(DreamaHostEndpoint("127.0.0.1", h.port, hostId = h.hostId)) { fail("asked for a PIN"); null }
+        }
+        assertFalse(info.pairedNow)
+        assertTrue(s2.state.value is SessionState.Ready)
+        val rec = Recorder()
+        val s3 = session(trust, rec)
+        runBlocking {
+            s3.connect(DreamaHostEndpoint("127.0.0.1", h.port, hostId = h.hostId)) { null }
+            s3.startStream(StartStreamRequest(wantDepth = false))
+        }
+        waitFor("video") { rec.video.size >= 5 }
+        assertTrue(rec.depth.isEmpty())
+        assertTrue(rec.video.none { it.hasDepth })
+    }
+
+    @Test
+    fun wrongPinFailsAndStoresNothing() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        val s = session(trust, Recorder())
+        val e = expectFailure { runBlocking { s.connect(DreamaHostEndpoint("127.0.0.1", h.port)) { "%06d".format(h.pin xor 1) } } }
+        assertEquals(EndReason.PairingFailed(PairingOutcome.WrongPinOrInsecure), e.reason)
+        assertTrue(trust.all().isEmpty())
+        assertTrue(h.pairedClients.isEmpty())
+        assertEquals(1, h.pairingFailures.get())
+    }
+
+    @Test
+    fun cancelledPinSendsByeAndStoresNothing() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        val s = session(trust, Recorder())
+        val e = expectFailure { runBlocking { s.connect(DreamaHostEndpoint("127.0.0.1", h.port)) { null } } }
+        assertEquals(EndReason.PairingFailed(PairingOutcome.Cancelled), e.reason)
+        waitFor("BYE") { h.received.any { it is ControlMessage.Bye } }
+        assertTrue(trust.all().isEmpty())
+    }
+
+    @Test
+    fun invalidPinTextIsAskedAgainUpToThreeTimes() {
+        val h = host()
+        val trust = InMemoryTrustStore()
+        val attempts = CopyOnWriteArrayList<Int>()
+        val info = runBlocking {
+            session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port)) { req ->
+                attempts.add(req.attempt)
+                if (req.attempt < 3) "12a" else "%06d".format(h.pin)
+            }
+        }
+        assertTrue(info.pairedNow)
+        assertEquals(listOf(1, 2, 3), attempts)
+    }
+
+    @Test
+    fun changedHostCertificateIsDetected() {
+        val h = host()
+        // A record for this hostId with another certificate's fingerprint.
+        val trust = InMemoryTrustStore()
+        trust.put(TrustRecord(h.hostId, h.hostName, ByteArray(32) { 7 }, 1))
+        // mDNS gave the hostId: the TLS pin fails during the handshake.
+        val e1 = expectFailure {
+            runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), pinFor(h)) }
+        }
+        assertEquals(EndReason.IdentityChanged, e1.reason)
+        // A typed address: detected after HELLO_ACK names the hostId.
+        val e2 = expectFailure {
+            runBlocking { session(trust, Recorder()).connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h)) }
+        }
+        assertEquals(EndReason.IdentityChanged, e2.reason)
+        assertTrue(h.pairedClients.isEmpty())
+        assertArrayEquals(ByteArray(32) { 7 }, trust.get(h.hostId)!!.hostFingerprint)
+    }
+
+    @Test
+    fun manInTheMiddleRelayCannotPair() {
+        val h = host()
+        val relay = MitmRelay(mitmIdentity, h.port).also { closeables.add(it) }
+        val trust = InMemoryTrustStore()
+        val s = session(trust, Recorder())
+        // The user types the PIN the real Mac shows; the relay forwards every byte unchanged.
+        val e = expectFailure { runBlocking { s.connect(DreamaHostEndpoint("127.0.0.1", relay.port), pinFor(h)) } }
+        assertEquals(EndReason.PairingFailed(PairingOutcome.WrongPinOrInsecure), e.reason)
+        assertTrue(relay.relayedBytes > 0)
+        assertTrue(trust.all().isEmpty())
+        assertTrue(h.pairedClients.isEmpty())
+    }
+
+    @Test
+    fun hostStopAndByeEndTheSession() {
+        val h = host(lossRate = 0.0)
+        val trust = InMemoryTrustStore()
+        val rec = Recorder()
+        val s = session(trust, rec)
+        runBlocking {
+            s.connect(DreamaHostEndpoint("127.0.0.1", h.port), pinFor(h))
+            s.startStream(StartStreamRequest(depthWidth = 32, depthHeight = 18))
+        }
+        waitFor("video") { rec.video.size >= 3 }
+        h.stopStreamFromHost(StopReason.CAPTURE_FAILED)
+        waitFor("ended") { s.state.value is SessionState.Ended }
+        assertEquals(EndReason.HostStopped(StopReason.CAPTURE_FAILED), endReason(s))
+        assertFalse("ended sessions ignore input", s.sendInput(InputEvent.Button(0, true)))
+
+        val s2 = session(trust, Recorder())
+        runBlocking { s2.connect(DreamaHostEndpoint("127.0.0.1", h.port, h.hostId), pinFor(h)) }
+        h.byeFromHost(ByeReason.HOST_EXITING)
+        waitFor("ended") { s2.state.value is SessionState.Ended }
+        assertEquals(EndReason.HostBye(ByeReason.HOST_EXITING, "host exiting"), endReason(s2))
+    }
+
+    @Test
+    fun unreachableHostFailsFast() {
+        val port = java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
+        val e = expectFailure {
+            runBlocking { session(InMemoryTrustStore(), Recorder()).connect(DreamaHostEndpoint("127.0.0.1", port)) { null } }
+        }
+        assertTrue(e.reason is EndReason.ConnectionFailed)
+    }
+
+    private fun expectFailure(block: () -> Unit): DreamaHostException {
+        try {
+            block()
+        } catch (e: DreamaHostException) {
+            return e
+        }
+        fail("expected DreamaHostException")
+        throw AssertionError()
+    }
+
+    /**
+     * Terminates TLS on both sides with its own certificate (server role towards the headset, client role
+     * towards the Mac) and relays the plaintext unchanged.
+     */
+    private class MitmRelay(identity: TestIdentity, private val upstreamPort: Int) : Closeable {
+        private val server: SSLServerSocket
+        @Volatile var relayedBytes = 0L
+        private val sockets = CopyOnWriteArrayList<java.net.Socket>()
+        val port: Int get() = server.localPort
+
+        init {
+            val ks = KeyStore.getInstance("PKCS12").apply { load(null, null) }
+            ks.setKeyEntry("mitm", identity.privateKey, "x".toCharArray(), arrayOf(identity.certificate))
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(ks, "x".toCharArray()) }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(kmf.keyManagers, arrayOf(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }), null)
+            server = ctx.serverSocketFactory.createServerSocket(0, 2, InetAddress.getLoopbackAddress()) as SSLServerSocket
+            server.needClientAuth = true
+            Thread({
+                try {
+                    while (true) {
+                        val down = server.accept() as SSLSocket
+                        down.startHandshake()
+                        val up = ControlTls.connect("127.0.0.1", upstreamPort, identity, pinned = null).socket
+                        sockets.add(down); sockets.add(up)
+                        pump(down.inputStream, up.outputStream)
+                        pump(up.inputStream, down.outputStream)
+                    }
+                } catch (_: IOException) {
+                }
+            }, "mitm-accept").apply { isDaemon = true; start() }
+        }
+
+        private fun pump(input: InputStream, output: OutputStream) {
+            Thread({
+                val buf = ByteArray(8192)
+                try {
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        relayedBytes += n
+                        output.write(buf, 0, n); output.flush()
+                    }
+                } catch (_: IOException) {
+                } finally {
+                    sockets.forEach { runCatching { it.close() } }
+                }
+            }, "mitm-pump").apply { isDaemon = true; start() }
+        }
+
+        override fun close() {
+            runCatching { server.close() }
+            sockets.forEach { runCatching { it.close() } }
+        }
+    }
+
+    @Test
+    fun alpnHelperIsAvailableOnTheTestJvm() {
+        val params = javax.net.ssl.SSLParameters()
+        assertTrue(ControlTls.offerAlpn(params))
+        assertNotNull(params.applicationProtocols)
+        assertEquals(DreamaProtocol.ALPN, params.applicationProtocols.single())
+    }
+}
