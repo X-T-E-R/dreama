@@ -266,6 +266,8 @@ sh player/app/src/main/jni/airplay/mac/build.sh     # 需要 Xcode 命令行工�
 | Media3 FFmpeg 扩展（JNI 和音频解码器 Java 类） | 1.11.1，[androidx/media](https://github.com/androidx/media) 8c6678b6 | Apache-2.0 | `jni/ffmpeg-audio/ffmpeg_jni.cc`、`src/main/java/androidx/media3/decoder/ffmpeg/` |
 | 测试依赖：`mockwebserver` 5.5.0、`kotlinx-coroutines-test` 1.11.0、`sqlite-jdbc` 3.54.1.0、`room-testing` 2.8.5、`robolectric` 4.18.1 | Maven Central | Apache-2.0 / MIT（Robolectric） | `player/app/build.gradle`（`testImplementation`） |
 | Sunshine（Mac Host 内置串流引擎及随附 OpenSSL 3 / miniupnpc / ICU4C / Qt 6 动态库） | v2026.914.233613（`63d35f70`），[SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)（原 `LizardByte/Sunshine` 改名后的官方组织，旧地址 301 跳转至此）官方 macOS DMG | GPL-3.0-only（随附库为 Apache-2.0 / BSD-3-Clause / Unicode-3.0 / LGPL-3.0-only） | 构建时由 `host/scripts/fetch-engine.sh` 按固定 SHA-256 校验后打包进 `depth3d Host.app/Contents/` |
+| Depth Anything V2 **Small** 权重（Dreama Host 的深度模型；Base / Large 为 CC-BY-NC，不使用） | Hugging Face `depth-anything/Depth-Anything-V2-Small-hf`（固定版本与 SHA-256 见脚本），[DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2) | Apache-2.0 | 不进版本库；用户运行 `host/mac/scripts/fetch-model.sh` 下载并转换成 Core ML，许可原文写在模型旁边 |
+| 模型转换工具：PyTorch、coremltools、Transformers、NumPy | 版本固定在 `host/mac/scripts/` 里，只在转换时装进独立的 venv | BSD-3-Clause / BSD-3-Clause / Apache-2.0 / BSD-3-Clause | 不随应用分发 |
 
 都和本项目的 GPLv3 兼容，许可原文在各自目录里（Maven 依赖的随各自的 jar 和 POM 发布）。接入方式参考了 [jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)；`jni/airplay/android/`、`local/airplay/` 和 `host/` 是本项目自己写的。
 
@@ -300,7 +302,61 @@ host/scripts/build.sh --arch arm64 --config Release
 - 通过 `_depth3d-host._tcp` 自动发现并弹窗免 PIN 配对（同时保留 4 位数字配对入口）；
 - 统一只读 WebDAV 共享本机文件夹与已配置的 rclone 网盘，凭据自动下发给已配对头显。
 
-详细架构、端口冲突处理和后续签名公证步骤见 [`host/README.md`](../host/README.md)；Mac 端 Core ML ZipDepth 深度卸载可行性验证见 [`docs/specs/host-depth-offload.md`](specs/host-depth-offload.md)。
+详细架构、端口冲突处理和后续签名公证步骤见 [`host/README.md`](../host/README.md)；Mac 端 Core ML ZipDepth 深度卸载可行性验证见 [`docs/specs/host-depth-offload.md`](specs/host-depth-offload.md)（已被下面的 Dreama Host 取代）。
+
+### Dreama Host（Mac 串流主机）
+
+**Dreama Host**（`host/mac/`，Swift，macOS 13+，菜单栏程序）是 Dreama 自己的 Mac 串流主机，不依赖任何第三方串流服务。它截取 Mac 的一块屏幕和系统声音，实时编码成 HEVC（不支持时用 H.264）；同一帧画面同时送进 [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2)（只用 Small，Apache-2.0；Base / Large 是 CC-BY-NC，不能用），在 Mac 的神经网络引擎上算深度。视频、深度、声音一起发给头显，头显不再跑本机深度模型；头显的手柄 / 手势射线变成 Mac 上的鼠标和键盘。线上约定见 [`docs/specs/dreama-host-protocol.md`](specs/dreama-host-protocol.md)，安装和运行见 [`host/mac/README.md`](../host/mac/README.md)。
+
+头显原有的电脑串流（给 Windows / Linux 电脑用）和上面的 depth3d Host 都保持不变。
+
+```
+Mac：ScreenCaptureKit（屏幕 + 系统声音）
+       ├─ 视频帧（frameId）─→ VideoToolbox HEVC / H.264，无 B 帧，低延迟码率控制，只按需出关键帧
+       │      └─→ 同一像素缓冲缩到 518×294 ─→ Core ML DA-V2-S（CPU_AND_NE）─→ 8 位量化 ─→ 上方预测 + DEFLATE
+       └─ 声音 ─→ Opus（没有时用 AAC）
+       ─→ 分包 ─→ AES-256-GCM ─→ 限速发送 ─→ UDP
+       TLS 控制通道：配对、开始 / 停止、参数、输入、状态
+头显：UDP ─→ 解密 ─→ 组帧 / NACK 重传 ─→ MediaCodec ─→ XR 渲染（2D→3D 形变）
+       深度按 frameId 对上它的那一帧 ─→ 原有的深度处理流水线；声音 ─→ AudioTrack
+```
+
+**传输**：媒体走 UDP，每个包 AES-256-GCM 加密认证，密钥每路串流随机生成、经 TLS 下发。局域网往返只有几毫秒，丢包用 NACK 重传一次就赶得上这一帧，比前向纠错省带宽；一帧实在收不齐就放弃，画面停在上一帧并请求关键帧。控制、配对和输入量小、要求可靠有序，走 TCP + TLS（双方都出示证书）。
+
+**配对**：Mac 菜单栏显示 6 位 PIN，用户在头显上输入。双方把 PIN 拆成 20 个比特，逐比特交换带随机数的承诺（与蓝牙 Passkey Entry 同一思路），同时把双方证书指纹绑进承诺：中间人每猜错一比特就当场失败，成功概率 2⁻²⁰，也没有离线暴力破解的机会。成功后双方保存对方的证书指纹，以后连接只认这张证书，不再需要 PIN；Mac 菜单里可以移除已配对的头显。
+
+**不排队**：发送端匀速发包；积压超过一帧时，下一帧画面直接不送编码器（编码好的帧不能丢，后面的帧依赖它）。码率按头显每 100 ms 的反馈调整：丢包超过 2% 或排队时延超过 15 ms 降 15%，连续 1 s 正常升 5%。深度只保留最新一帧待算、一帧待发。
+
+**深度对齐**：每张深度图带着它所根据的那一帧视频的 `frameId`。默认低延迟：视频编好就发，深度晚 25–35 ms 到，头显给正在显示的帧配不晚于它的最新深度（60 fps 时一般差 1–2 帧），适合操作电脑。对齐模式：Mac 把每帧视频压到它的深度算完再一起发，声音同样推迟，逐帧对得上，延迟多 15–20 ms（中位数），适合看视频；这时模型空闲才接新帧，深度降到约 22 张/秒。
+
+**深度压缩**：在 10 帧 DA-V2-S 深度图（512×288，未压缩 144 KB）上比较：
+
+| 方案 | 平均 | 最大 |
+|---|---|---|
+| 上方预测 + DEFLATE（级别 5–6） | 21–22 KB | 33 KB |
+| 上方预测 + zstd 3 | 24 KB | 35 KB |
+| 不预测 + DEFLATE | 27 KB | 47 KB |
+| 上方预测 + LZ4 | 45 KB | 58 KB |
+
+选「上方预测 + 原始 DEFLATE」：比 zstd 还小，两端都是系统自带（macOS Compression / libz，Android `java.util.zip.Inflater`），解码不到 0.2 ms。Mac 实际用级别 1：压缩 0.9 ms（级别 6 要 8 ms），桌面画面实测每张约 29 KB，38 张/秒约 9 Mbit/s。
+
+**模型**：M1 Max 上 DA-V2-S（fp16，518×294）用 `CPU_AND_NE` 推理中位数 22.5 ms、只占约 1.7 ms CPU；`CPU_AND_GPU` 更快（14.3 ms）但要 7 ms CPU，会和编码、截屏抢资源，所以用神经网络引擎。模型不进版本库，用户运行 `host/mac/scripts/fetch-model.sh` 从 Hugging Face 下载权重并转换。
+
+**实测**（M1 Max，本机回环，Release 构建；真实截取 4K 屏幕，HEVC + Opus，深度 512×288，每组 30 s，由 `dreama-host-bench` 和假客户端 `dreama-fake-client` 测；测试时其他构建同时在跑，负载 20–135，数字偏保守）：
+
+| 配置 | 视频帧率 | 截屏→发出（Mac 内） | 截屏→解码完成 | 深度帧率 | 截屏→深度收齐 | 推理 |
+|---|---|---|---|---|---|---|
+| 1080p60 默认 | 57 | 9.8 / 13.1 ms | 11.8 / 17.7 ms | 38 | 44.8 / 53.3 ms | 23 ms |
+| 1080p60 对齐 | 57 | 24.4 / 44.3 ms | 32.0 / 51.4 ms | 23 | 37.9 / 51.9 ms | 29 ms |
+| 1440p60 默认 | 57 | 14.5 / 31.1 ms | 17.9 / 39.4 ms | 33 | 53.9 / 82.6 ms | 25 ms |
+| 1440p60 对齐 | 57 | 24.7 / 46.8 ms | 31.2 / 52.8 ms | 22 | 38.3 / 54.8 ms | 29 ms |
+| 1080p60，下行丢包 2% | 57 | 10.7 / 18.4 ms | 14.2 / 26.4 ms | 33 | 52.4 / 77.7 ms | 24 ms |
+
+时延是中位数 / p95。桌面基本静止时视频码率 3–5 Mbit/s，深度 7–10 Mbit/s。2% 丢包那组发了 683 个 NACK、重传 218 个分片，没有一帧放弃。头显端的 Kotlin 协议实现也在回环上连过真实的 Mac 主机（合成画面、真实模型）：配对、开流 5 s，视频 59.7 fps、截屏→收齐 9.1 ms，深度 36.8 张/秒、截屏→收齐 46.6 ms。
+
+**回退**：Mac 深度 500 ms 不来（或 Mac 报告模型不可用）就切到本机模型，本机模型第一次需要时才加载，加载期间保持最后一张 Mac 深度；恢复正常 2 s 后切回。每次切换在归一化空间里交叉淡化 400 ms，量程也随之平滑过渡，后面的时间平滑看不到跳变。
+
+**后续阶段**：协议带版本和能力位。第二阶段把深度后处理（鲁棒归一化、时间平滑、台标保护、自动会聚分析、切镜检测）挪到 Mac，Mac 发「已后处理」的深度（`kind=1`），头显只做每只眼的形变，会聚和强度滑杆经控制通道传给 Mac。第三阶段在 Mac 上插帧，或由 Mac 直接渲染左右并排的画面。Mac 端按「截屏 → 编码 / 模型 → 后处理 → 打包 → 发送」分成独立的阶段，后处理阶段现在只算量化范围。
 
 ### 本地播放控制条
 
