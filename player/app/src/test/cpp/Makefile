@@ -166,7 +166,7 @@ $(OUT)/test_palette: test_palette.c check.h hand_bounds.c hand_bounds.h \
                      $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h \
                      $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
                      $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_immersive_math.h \
-                     ../../main/assets/models/controller.room
+                     ../../main/assets/models/controller.room ../../main/assets/models/hand.mesh
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c hand_bounds.c $(SRC)/xr_palette.c $(SRC)/xr_hand.c \
 		$(SRC)/xr_roommesh.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
@@ -196,7 +196,7 @@ $(OUT)/test_swr_matrix: test_swr_matrix.c check.h $(FFMPEG_AUDIO)/channel_matrix
 $(OUT)/test_hand: test_hand.c check.h hand_bounds.c hand_bounds.h $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_math.c $(SRC)/xr_math.h \
                   $(SRC)/xr_palette.c $(SRC)/xr_palette.h $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
                   $(SRC)/xr_roommesh.c $(SRC)/xr_roommesh.h $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h \
-                  ../../main/assets/models/controller.room
+                  ../../main/assets/models/controller.room ../../main/assets/models/hand.mesh
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hand.c hand_bounds.c $(SRC)/xr_hand.c $(SRC)/xr_palette.c \
 		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c $(SRC)/xr_roommesh.c \
@@ -227,11 +227,11 @@ $(OUT)/hand_preview: hand_preview.c $(SRC)/xr_hand.c $(SRC)/xr_hand.h $(SRC)/xr_
 
 hand-preview: $(OUT)/hand_preview
 	@mkdir -p $(HAND_PREVIEW_DIR)
-	./$(OUT)/hand_preview $(HAND_PREVIEW_DIR) ../../main/assets/models/controller.room
+	./$(OUT)/hand_preview $(HAND_PREVIEW_DIR) ../../main/assets/models/controller.room ../../main/assets/models/hand.mesh
 
 palette-hold-preview: $(OUT)/hand_preview
 	@mkdir -p $(PALETTE_HOLD_PREVIEW_DIR)
-	./$(OUT)/hand_preview --palette-hold $(PALETTE_HOLD_PREVIEW_DIR) ../../main/assets/models/controller.room
+	./$(OUT)/hand_preview --palette-hold $(PALETTE_HOLD_PREVIEW_DIR) ../../main/assets/models/controller.room ../../main/assets/models/hand.mesh
 
 clean:
 	rm -rf $(OUT)

@@ -617,6 +617,70 @@ static void renderPair(const char* dir, const char* name, const HandInput* leftI
     free(im.depth);
 }
 
+// Five-frame progression sequence of lower-button (thumbrest) -> pinch
+// (t = 0.00, 0.25, 0.50, 0.75, 1.00) from the wearer's view, with the
+// controller drawn into the hand on row 2 so thumb twist and clearance can
+// be inspected across the entire transition.
+static void renderLowerPinchSequence(const char* dir, int withModel) {
+    const int frames = 5;
+    int rows = withModel ? 2 : 1;
+    Image im = imageMake(frames * VIEW_PX, rows * VIEW_PX, 0.10f, 0.11f, 0.13f);
+    XrPosef grip = gripPose(0);
+    Vec3 aim = { 0.0f, -0.10f, -0.995f };
+    Vec3 centre = { grip.position.x, grip.position.y + 0.02f, grip.position.z - 0.02f };
+    for (int row = 0; row < rows; row++) {
+        for (int f = 0; f < frames; f++) {
+            float t = (float)f / (float)(frames - 1);
+            HandInput in = IN(t, 0.0f, 1, 0, 0, 0);
+            in.thumbrestTouch = 1;
+            HandPose pose = poseFor(&in);
+            Camera cam = cameraLookAt((Vec3){ 0.0f, 1.60f, 0.02f }, centre,
+                                      (Vec3){ 0.0f, 1.0f, 0.0f }, 22.0f,
+                                      f * VIEW_PX, row * VIEW_PX, VIEW_PX, VIEW_PX);
+            clearDepth(&im);
+            if (row == 1) {
+                drawModel(&im, &cam, 0, grip);
+            }
+            drawHand(&im, &cam, &pose, 0, grip, &aim, PASS_HAND_DEPTH);
+            drawHand(&im, &cam, &pose, 0, grip, &aim, PASS_HAND_COLOUR);
+        }
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/hand-lower-pinch-seq.png", dir);
+    if (writePng(path, &im)) {
+        printf("  %s\n", path);
+    }
+    free(im.rgb);
+    free(im.depth);
+}
+
+static int loadHandMesh(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "hand: cannot open %s, using built-in mesh\n", path);
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char* data = size > 0 ? malloc((size_t)size) : NULL;
+    int ok = data != NULL && fread(data, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    const char* reason = NULL;
+    ok = ok && handMeshParse(data, (size_t)size, handVerts, HAND_MESH_VERTS_MAX,
+                             handIdx16, HAND_MESH_INDICES_MAX,
+                             &handVertexCount, &handIndexCount, &reason);
+    free(data);
+    if (!ok) {
+        fprintf(stderr, "hand: model asset rejected (%s), using the built-in mesh\n",
+                reason ? reason : "read error");
+        return 0;
+    }
+    printf("hand: model asset loaded (%d verts, %d tris)\n",
+           handVertexCount, handIndexCount / 3);
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // Perspective-correct quad card renderer for palette, dock, cinema screen & bar
 
@@ -1177,10 +1241,12 @@ int main(int argc, char** argv) {
     }
     const char* dir = argc > argBase ? argv[argBase] : "hand-preview";
     const char* modelPath = argc > argBase + 1 ? argv[argBase + 1] : NULL;
+    const char* handMeshPath = argc > argBase + 2 ? argv[argBase + 2] : NULL;
     crcInit();
     mkdir(dir, 0755);
-    if (!handMeshBuild(handVerts, HAND_MESH_VERTS_MAX, handIdx16, HAND_MESH_INDICES_MAX,
-                       &handVertexCount, &handIndexCount)) {
+    int loaded = handMeshPath != NULL && loadHandMesh(handMeshPath);
+    if (!loaded && !handMeshBuild(handVerts, HAND_MESH_VERTS_MAX, handIdx16, HAND_MESH_INDICES_MAX,
+                                  &handVertexCount, &handIndexCount)) {
         fprintf(stderr, "the hand mesh did not fit\n");
         return 1;
     }
@@ -1210,5 +1276,6 @@ int main(int argc, char** argv) {
     renderPair(dir, "point-pinch", &point, &pinch);
     renderPair(dir, "fist-resting", &fist, &resting);
     renderPair(dir, "resting-click", &resting, &click);
+    renderLowerPinchSequence(dir, withModel);
     return 0;
 }

@@ -13,6 +13,7 @@
 #ifndef XR_HAND_H
 #define XR_HAND_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "xr_math.h"
 
@@ -34,8 +35,38 @@
 // (as floats, for a vertex attribute), the first bone's weight (the second
 // has the rest) and how opaque it is, which fades the wrist out
 #define HAND_VERTEX_FLOATS 10
-#define HAND_MESH_VERTS_MAX 2400
-#define HAND_MESH_INDICES_MAX 15000
+#define HAND_MESH_VERTS_MAX 4096
+#define HAND_MESH_INDICES_MAX 24576
+
+// Binary hand mesh asset format (assets/models/hand.mesh), little-endian,
+// authored in hand space (right hand laid flat in metres, wrist crease at the
+// origin, +y along the fingers, +z out of the back, thumb toward -x; placed
+// into OpenXR controller grip space at runtime by handGripMatrix):
+//
+//   Header (24 bytes):
+//     char[4]   magic         "DRMH"
+//     uint32    version       1
+//     uint32    vertexCount   1 .. HAND_MESH_VERTS_MAX
+//     uint32    indexCount    multiple of 3, 3 .. HAND_MESH_INDICES_MAX
+//     uint32    boneCount     HAND_BONE_COUNT (16)
+//     uint32    skeletonHash  FNV-1a 32-bit hash of the rest skeleton (handSkeletonHash)
+//   Vertices (vertexCount * 40 bytes):
+//     float32[3] position     (x, y, z) in hand space (metres, |pos| <= HAND_MESH_POS_MAX_M)
+//     float32[3] normal       unit outward normal
+//     uint8      bone0        primary bone index (0 .. 15)
+//     uint8      bone1        secondary bone index (0 .. 15)
+//     uint16     reserved     must be 0
+//     float32    weight0      in [0, 1]
+//     float32    weight1      in [0, 1], weight0 + weight1 ≈ 1
+//     float32    alpha        wrist opacity in [0, 1]
+//   Indices (indexCount * 2 bytes):
+//     uint16[indexCount]      CCW triangle indices, each < vertexCount
+#define HAND_MESH_MAGIC "DRMH"
+#define HAND_MESH_VERSION 1u
+#define HAND_MESH_HEADER_BYTES 24
+#define HAND_MESH_VERTEX_BYTES 40
+// Maximum Euclidean distance of any hand-space vertex from the wrist origin
+#define HAND_MESH_POS_MAX_M 0.3f
 
 // What a controller says it knows. Touch is 1 or 0 where the profile has a
 // capacitive sensor for it and it was bound, HAND_TOUCH_UNKNOWN where not.
@@ -185,6 +216,10 @@ void handSteerIndex(HandAngles* angles, float indexCurl, Vec3 aimDir, float weig
 void handRestFrame(int bone, float* out16);
 int handBoneParent(int bone);
 float handBoneLength(int bone);
+// Deterministic FNV-1a 32-bit digest of the rest skeleton definition
+// (FINGERS[].knuckle/fan/length, THUMB_DIR, THUMB_NAIL as IEEE-754 float32),
+// embedded in hand.mesh so runtime and tests detect any skeleton drift.
+uint32_t handSkeletonHash(void);
 
 // Every bone's frame posed by these angles
 void handPoseBones(const HandAngles* angles, float world[HAND_BONE_COUNT][16]);
@@ -201,10 +236,28 @@ Vec3 handFingerTip(const float world[HAND_BONE_COUNT][16], int finger);
 void handSkinVertex(const float* vertex, const float skin[HAND_BONE_COUNT][16], Vec3* outPos,
                     Vec3* outNormal);
 
-// Makes the mesh into the arrays given, in the HAND_VERTEX_FLOATS layout.
-// Returns 0 if they are too small, which with the _MAX sizes they never are.
+// Makes the procedural fallback mesh into the arrays given, in the
+// HAND_VERTEX_FLOATS layout. Returns 0 if they are too small, which with the
+// _MAX sizes they never are.
 int handMeshBuild(float* vertices, int maxVertices, uint16_t* indices, int maxIndices,
                   int* outVertexCount, int* outIndexCount);
+
+// Parses and strictly validates a binary hand.mesh asset into the runtime
+// HAND_VERTEX_FLOATS / uint16_t arrays. Checks magic, version, bone count,
+// exact byte length, vertex/index counts, finite coordinates with
+// |position| <= HAND_MESH_POS_MAX_M, unit normals, bone indices <
+// HAND_BONE_COUNT, normalized weights summing to ~1, alpha in [0, 1], and
+// every triangle index in range. Normalises and orders the two influences so
+// the heavier bone is stored first (matching the shader and fit tests).
+// Validates all vertices and indices before writing to vertices/indices, so
+// on rejection (returns 0, sets *outVertexCount = *outIndexCount = 0 and
+// *outReason to a static short description when non-NULL) the caller's
+// vertices and indices buffers remain untouched.
+int handMeshParse(const unsigned char* data, size_t size,
+                  float* vertices, int maxVertices,
+                  uint16_t* indices, int maxIndices,
+                  int* outVertexCount, int* outIndexCount,
+                  const char** outReason);
 
 // Hand space to grip space for one hand: the right hand placed round the
 // handle, mirrored across the grip's x for the left. Its 3x3 is a turn and at

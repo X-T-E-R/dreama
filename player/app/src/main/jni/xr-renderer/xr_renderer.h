@@ -1910,6 +1910,11 @@ typedef struct XrCtx {
     GLint handAlphaCutUniform;
     int handsReady;
     int handsFailed;
+    // Whether the hand buffers hold the loaded hand.mesh asset (1) rather than
+    // the built-in procedural fallback (0), and whether the asset upload call
+    // from Java has already run and logged its outcome.
+    int handAssetLoaded;
+    int handAssetDone;
     // Whether this frame draws hands, and each one's pose: the smoothed
     // weights, the bones' skinning matrices and how far it has faded in
     int handsDrawn;

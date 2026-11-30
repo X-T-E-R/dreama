@@ -3449,6 +3449,25 @@ static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
     }
     const float* ctrlVerts = (const float*)(raw + info.vertexOffset);
 
+    // Load BOTH the Blender hand.mesh asset and the procedural fallback mesh
+    float* handVerts[2] = { NULL, NULL };
+    int handNv[2] = { 0, 0 };
+    uint16_t* tmpIdx = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
+    handVerts[0] = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+    handVerts[1] = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+    CHECK(tmpIdx != NULL && handVerts[0] != NULL && handVerts[1] != NULL);
+    int tmpNi = 0;
+    if (tmpIdx != NULL && handVerts[0] != NULL && handVerts[1] != NULL) {
+        CHECK(handBoundsLoadAsset("../../main/assets/models/hand.mesh",
+                                  handVerts[0], HAND_MESH_VERTS_MAX,
+                                  tmpIdx, HAND_MESH_INDICES_MAX,
+                                  &handNv[0], &tmpNi) == 1);
+        CHECK(handMeshBuild(handVerts[1], HAND_MESH_VERTS_MAX,
+                            tmpIdx, HAND_MESH_INDICES_MAX,
+                            &handNv[1], &tmpNi) == 1);
+    }
+    free(tmpIdx);
+
     XrPosef idGrip = identityPose(0.0f, 0.0f, 0.0f);
     for (int onRightHand = 0; onRightHand <= 1; onRightHand++) {
         int leftHand = onRightHand ? 0 : 1;
@@ -3469,44 +3488,56 @@ static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
                                                       palPose, PALETTE_W_M, PALETTE_H_M, 1);
         CHECK(minCtrlVert >= PALETTE_HAND_CLEARANCE_M);
 
-        // 2. Hand mode: palette + dock clears swept AABB of all standard poses (incl.
-        //    handSteerIndex extremes) AND exact 3D vertex clearance across ALL pairwise
-        //    intermediate transitions + handPoseFilterStep trajectories + steer extremes
-        //    by >= 1.5 cm
-        HandBounds handStdBounds;
-        CHECK(handSweptBounds(leftHand, HAND_SWEPT_STANDARD, &handStdBounds) == 1);
-        float dHandStd = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
-                                                   handStdBounds.lo, handStdBounds.hi, 48);
-        CHECK(dHandStd > 0.0f);
-        CHECK(dHandStd >= PALETTE_HAND_CLEARANCE_M);
+        // 2-4. Hand mode: check BOTH Blender hand.mesh (m=0) and built-in fallback (m=1)
+        for (int m = 0; m < 2; m++) {
+            if (handVerts[m] == NULL || handNv[m] <= 0) {
+                continue;
+            }
+            // 2. Palette + dock clears swept AABB of all standard poses (incl.
+            //    handSteerIndex extremes) AND exact 3D vertex clearance across ALL pairwise
+            //    intermediate transitions + handPoseFilterStep trajectories + steer extremes
+            //    by >= 1.5 cm
+            HandBounds handStdBounds;
+            CHECK(handSweptBoundsMesh(handVerts[m], handNv[m], leftHand,
+                                      HAND_SWEPT_STANDARD, &handStdBounds) == 1);
+            float dHandStd = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
+                                                       handStdBounds.lo, handStdBounds.hi, 48);
+            CHECK(dHandStd > 0.0f);
+            CHECK(dHandStd >= PALETTE_HAND_CLEARANCE_M);
 
-        float minTransVert = handSweptMinCardDist(leftHand, 1, 1, palPose,
-                                                  PALETTE_W_M, PALETTE_H_M, 1);
-        CHECK(minTransVert > 0.0f);
-        CHECK(minTransVert >= PALETTE_HAND_CLEARANCE_M);
+            float minTransVert = handSweptMinCardDistMesh(handVerts[m], handNv[m], leftHand,
+                                                          1, 1, palPose,
+                                                          PALETTE_W_M, PALETTE_H_M, 1);
+            CHECK(minTransVert > 0.0f);
+            CHECK(minTransVert >= PALETTE_HAND_CLEARANCE_M);
 
-        // 3. Hold pose non-pinching body (palm/wrist/ring/little) also clears by >= 1.5 cm
-        HandBounds holdBodyBounds;
-        CHECK(handSweptBounds(leftHand, HAND_SWEPT_HOLD_BODY, &holdBodyBounds) == 1);
-        float dHoldBody = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
-                                                    holdBodyBounds.lo, holdBodyBounds.hi, 48);
-        CHECK(dHoldBody > 0.0f);
-        CHECK(dHoldBody >= PALETTE_HAND_CLEARANCE_M);
+            // 3. Hold pose non-pinching body (palm/wrist/ring/little) also clears by >= 1.5 cm
+            HandBounds holdBodyBounds;
+            CHECK(handSweptBoundsMesh(handVerts[m], handNv[m], leftHand,
+                                      HAND_SWEPT_HOLD_BODY, &holdBodyBounds) == 1);
+            float dHoldBody = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
+                                                        holdBodyBounds.lo, holdBodyBounds.hi, 48);
+            CHECK(dHoldBody > 0.0f);
+            CHECK(dHoldBody >= PALETTE_HAND_CLEARANCE_M);
 
-        // 4. Dock strip alone clears the FULL hold pose (incl. pinching thumb/index/middle)
-        //    by >= 1.5 cm (in addition to clearing HAND_SWEPT_STANDARD above)
-        HandBounds handHoldBounds;
-        CHECK(handSweptBounds(leftHand, HAND_SWEPT_HOLD, &handHoldBounds) == 1);
-        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
-        Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-        XrPosef dockPose = palPose;
-        dockPose.position.x += palU.x * 0.5f * (PALETTE_H_M + dockH);
-        dockPose.position.y += palU.y * 0.5f * (PALETTE_H_M + dockH);
-        dockPose.position.z += palU.z * 0.5f * (PALETTE_H_M + dockH);
-        float dDockHold = paletteCardDistanceToAabb(dockPose, PALETTE_W_M, dockH, 0,
-                                                    handHoldBounds.lo, handHoldBounds.hi, 32);
-        CHECK(dDockHold >= PALETTE_HAND_CLEARANCE_M);
+            // 4. Dock strip alone clears the FULL hold pose (incl. pinching thumb/index/middle)
+            //    by >= 1.5 cm (in addition to clearing HAND_SWEPT_STANDARD above)
+            HandBounds handHoldBounds;
+            CHECK(handSweptBoundsMesh(handVerts[m], handNv[m], leftHand,
+                                      HAND_SWEPT_HOLD, &handHoldBounds) == 1);
+            float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+            Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+            XrPosef dockPose = palPose;
+            dockPose.position.x += palU.x * 0.5f * (PALETTE_H_M + dockH);
+            dockPose.position.y += palU.y * 0.5f * (PALETTE_H_M + dockH);
+            dockPose.position.z += palU.z * 0.5f * (PALETTE_H_M + dockH);
+            float dDockHold = paletteCardDistanceToAabb(dockPose, PALETTE_W_M, dockH, 0,
+                                                        handHoldBounds.lo, handHoldBounds.hi, 32);
+            CHECK(dDockHold >= PALETTE_HAND_CLEARANCE_M);
+        }
     }
+    free(handVerts[0]);
+    free(handVerts[1]);
     free(raw);
 
     // 5. Ergonomics at natural chest height: faces eyes (< raise enter 35 deg), comfortable

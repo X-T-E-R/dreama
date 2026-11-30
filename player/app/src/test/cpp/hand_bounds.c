@@ -1,10 +1,46 @@
 #include "hand_bounds.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "xr_shared.h"
+
+int handBoundsLoadAsset(const char* path, float* vertices, int maxVertices,
+                        uint16_t* indices, int maxIndices,
+                        int* outVertexCount, int* outIndexCount) {
+    if (path == NULL) {
+        return 0;
+    }
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        return 0;
+    }
+    unsigned char* raw = (unsigned char*)malloc((size_t)sz);
+    if (raw == NULL) {
+        fclose(f);
+        return 0;
+    }
+    size_t nread = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    if (nread != (size_t)sz) {
+        free(raw);
+        return 0;
+    }
+    const char* reason = NULL;
+    int ok = handMeshParse(raw, (size_t)sz, vertices, maxVertices,
+                           indices, maxIndices, outVertexCount, outIndexCount, &reason);
+    free(raw);
+    return ok;
+}
 
 static Vec3 matPt(const float* m, Vec3 p) {
     Vec3 out = { m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
@@ -206,6 +242,18 @@ static void checkSteerMinDist(const float* verts, int nv, const float* gripMat, 
     }
 }
 
+int handPoseBoundsMesh(const float* verts, int nv, int leftHand,
+                       const HandAngles* angles, unsigned int boneMask,
+                       HandBounds* out) {
+    if (verts == NULL || nv <= 0 || angles == NULL || out == NULL) {
+        return 0;
+    }
+    float gripMat[16];
+    handGripMatrix(leftHand, gripMat);
+    boundsInit(out);
+    return accumPoseBounds(verts, nv, gripMat, angles, boneMask, out);
+}
+
 int handPoseBounds(int leftHand, const HandAngles* angles, unsigned int boneMask,
                    HandBounds* out) {
     if (angles == NULL || out == NULL) {
@@ -225,30 +273,14 @@ int handPoseBounds(int leftHand, const HandAngles* angles, unsigned int boneMask
         free(verts);
         return 0;
     }
-    float gripMat[16];
-    handGripMatrix(leftHand, gripMat);
-    boundsInit(out);
-    int any = accumPoseBounds(verts, nv, gripMat, angles, boneMask, out);
+    int any = handPoseBoundsMesh(verts, nv, leftHand, angles, boneMask, out);
     free(verts);
     return any;
 }
 
-int handSweptBounds(int leftHand, int poseSet, HandBounds* out) {
-    if (out == NULL) {
-        return 0;
-    }
-    float* verts = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
-    uint16_t* indices = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
-    if (verts == NULL || indices == NULL) {
-        free(verts);
-        free(indices);
-        return 0;
-    }
-    int nv = 0, ni = 0;
-    int ok = handMeshBuild(verts, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX, &nv, &ni);
-    free(indices);
-    if (!ok || nv <= 0) {
-        free(verts);
+int handSweptBoundsMesh(const float* verts, int nv, int leftHand, int poseSet,
+                        HandBounds* out) {
+    if (verts == NULL || nv <= 0 || out == NULL) {
         return 0;
     }
 
@@ -327,24 +359,37 @@ int handSweptBounds(int leftHand, int poseSet, HandBounds* out) {
         any |= accumPoseBounds(verts, nv, gripMat, &ha, bodyMask, out);
     }
 
-    free(verts);
     return any;
 }
 
-float handSweptMinCardDist(int leftHand, int includeTransitions, int includeSteer,
-                           XrPosef cardPose, float cardW, float cardH, int includeDock) {
+int handSweptBounds(int leftHand, int poseSet, HandBounds* out) {
+    if (out == NULL) {
+        return 0;
+    }
     float* verts = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
     uint16_t* indices = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
     if (verts == NULL || indices == NULL) {
         free(verts);
         free(indices);
-        return -1.0f;
+        return 0;
     }
     int nv = 0, ni = 0;
     int ok = handMeshBuild(verts, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX, &nv, &ni);
     free(indices);
     if (!ok || nv <= 0) {
         free(verts);
+        return 0;
+    }
+    int any = handSweptBoundsMesh(verts, nv, leftHand, poseSet, out);
+    free(verts);
+    return any;
+}
+
+float handSweptMinCardDistMesh(const float* verts, int nv, int leftHand,
+                               int includeTransitions, int includeSteer,
+                               XrPosef cardPose, float cardW, float cardH,
+                               int includeDock) {
+    if (verts == NULL || nv <= 0) {
         return -1.0f;
     }
 
@@ -410,6 +455,27 @@ float handSweptMinCardDist(int leftHand, int includeTransitions, int includeStee
         }
     }
 
+    return minD;
+}
+
+float handSweptMinCardDist(int leftHand, int includeTransitions, int includeSteer,
+                           XrPosef cardPose, float cardW, float cardH, int includeDock) {
+    float* verts = (float*)malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+    uint16_t* indices = (uint16_t*)malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
+    if (verts == NULL || indices == NULL) {
+        free(verts);
+        free(indices);
+        return -1.0f;
+    }
+    int nv = 0, ni = 0;
+    int ok = handMeshBuild(verts, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX, &nv, &ni);
+    free(indices);
+    if (!ok || nv <= 0) {
+        free(verts);
+        return -1.0f;
+    }
+    float minD = handSweptMinCardDistMesh(verts, nv, leftHand, includeTransitions,
+                                          includeSteer, cardPose, cardW, cardH, includeDock);
     free(verts);
     return minD;
 }

@@ -85,9 +85,30 @@ static int initModelPass(XrCtx* ctx) {
     return 1;
 }
 
-// The hands' mesh, made here (xr_hand.h) and put into buffers of its own,
-// and their program, the first frame a hand shows. One failure is enough to
-// stop asking, and the bundled controller is drawn from then on.
+static void uploadHandBuffers(XrCtx* ctx, const float* vertices, int vertexCount,
+                              const uint16_t* indices, int indexCount) {
+    if (ctx->handVertexBuffer == 0) {
+        glGenBuffers(1, &ctx->handVertexBuffer);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->handVertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vertexCount * HAND_VERTEX_FLOATS * sizeof(float),
+                 vertices, GL_STATIC_DRAW);
+    if (ctx->handIndexBuffer == 0) {
+        glGenBuffers(1, &ctx->handIndexBuffer);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->handIndexBuffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint16_t), indices,
+                 GL_STATIC_DRAW);
+    // The other passes draw from client arrays with nothing bound
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    ctx->handIndexCount = indexCount;
+}
+
+// The hands' program and mesh buffers, made the first time a hand shows (if
+// hand.mesh was already uploaded on startup, those buffers are kept; otherwise
+// the built-in procedural mesh is uploaded as fallback). One failure is enough
+// to stop asking, and the bundled controller is drawn from then on.
 static int initHands(XrCtx* ctx) {
     if (ctx->handsReady) {
         return 1;
@@ -129,34 +150,26 @@ static int initHands(XrCtx* ctx) {
         return 0;
     }
 
-    float* vertices = malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
-    uint16_t* indices = malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
-    int vertexCount = 0;
-    int indexCount = 0;
-    int built = vertices != NULL && indices != NULL
-            && handMeshBuild(vertices, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX,
-                             &vertexCount, &indexCount)
-            && vertexCount > 0 && indexCount > 0;
-    if (!built) {
+    if (!ctx->handAssetLoaded) {
+        float* vertices = malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+        uint16_t* indices = malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
+        int vertexCount = 0;
+        int indexCount = 0;
+        int built = vertices != NULL && indices != NULL
+                && handMeshBuild(vertices, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX,
+                                 &vertexCount, &indexCount)
+                && vertexCount > 0 && indexCount > 0;
+        if (!built) {
+            free(vertices);
+            free(indices);
+            glDeleteProgram(program);
+            LOGE("hands: the mesh could not be made, the controller is drawn instead");
+            return 0;
+        }
+        uploadHandBuffers(ctx, vertices, vertexCount, indices, indexCount);
         free(vertices);
         free(indices);
-        glDeleteProgram(program);
-        LOGE("hands: the mesh could not be made, the controller is drawn instead");
-        return 0;
     }
-    glGenBuffers(1, &ctx->handVertexBuffer);
-    glBindBuffer(GL_ARRAY_BUFFER, ctx->handVertexBuffer);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vertexCount * HAND_VERTEX_FLOATS * sizeof(float),
-                 vertices, GL_STATIC_DRAW);
-    glGenBuffers(1, &ctx->handIndexBuffer);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->handIndexBuffer);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint16_t), indices,
-                 GL_STATIC_DRAW);
-    // The other passes draw from client arrays with nothing bound
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    free(vertices);
-    free(indices);
 
     ctx->handProgram = program;
     ctx->handViewProjUniform = glGetUniformLocation(program, "u_viewproj");
@@ -165,11 +178,12 @@ static int initHands(XrCtx* ctx) {
     ctx->handEyeUniform = glGetUniformLocation(program, "u_eye");
     ctx->handAlphaUniform = glGetUniformLocation(program, "u_alpha");
     ctx->handAlphaCutUniform = glGetUniformLocation(program, "u_alphaCut");
-    ctx->handIndexCount = indexCount;
     ctx->handsReady = 1;
     ctx->handsFailed = 0;
-    LOGEV("hands ready: %d vertices, %d triangles, %d bones a hand", vertexCount,
-          indexCount / 3, HAND_BONE_COUNT);
+    LOGEV("hands ready: %d triangles, %d bones a hand (%s)",
+          ctx->handIndexCount / 3, HAND_BONE_COUNT,
+          ctx->handAssetLoaded ? "asset"
+                               : (ctx->handAssetDone ? "built-in" : "built-in, asset pending"));
     return 1;
 }
 
@@ -905,6 +919,61 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadControllerModel(JNIEnv* 
     ctx->modelReady = 1;
     LOGEV("controller model ready: %u vertices, %u triangles, %d bytes, %s", info.vertexCount,
           info.indexCount / 3, length, ctx->modelOn ? "shown" : "off for now");
+}
+
+// The Blender-modelled hand mesh (models/hand.mesh), read off the assets in
+// Java and handed over on the frame loop where the GL context is. Strictly
+// validated before uploading once; if missing or rejected, the built-in
+// procedural mesh from handMeshBuild() is used instead.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeUploadHandModel(JNIEnv* env, jobject thiz,
+                                                                   jlong handle,
+                                                                   jobject buffer,
+                                                                   jint length) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL || ctx->handAssetDone) {
+        return;
+    }
+    ctx->handAssetDone = 1;
+    if (buffer == NULL || length <= 0) {
+        LOGW("hand: model asset rejected (%s), using the built-in mesh", "missing");
+        return;
+    }
+    const unsigned char* data = (const unsigned char*)(*env)->GetDirectBufferAddress(env, buffer);
+    if (data == NULL || (*env)->GetDirectBufferCapacity(env, buffer) < (jlong)length) {
+        LOGW("hand: model asset rejected (%s), using the built-in mesh", "invalid buffer");
+        return;
+    }
+    float* vertices = malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+    uint16_t* indices = malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
+    if (vertices == NULL || indices == NULL) {
+        free(vertices);
+        free(indices);
+        LOGW("hand: model asset rejected (%s), using the built-in mesh", "out of memory");
+        return;
+    }
+    int vertexCount = 0;
+    int indexCount = 0;
+    const char* reason = NULL;
+    if (!handMeshParse(data, (size_t)length, vertices, HAND_MESH_VERTS_MAX,
+                       indices, HAND_MESH_INDICES_MAX,
+                       &vertexCount, &indexCount, &reason)) {
+        free(vertices);
+        free(indices);
+        LOGW("hand: model asset rejected (%s), using the built-in mesh",
+             reason != NULL ? reason : "invalid");
+        return;
+    }
+    int replacedBuiltIn = ctx->handsReady && !ctx->handAssetLoaded;
+    uploadHandBuffers(ctx, vertices, vertexCount, indices, indexCount);
+    free(vertices);
+    free(indices);
+    ctx->handAssetLoaded = 1;
+    LOGEV("hand: model asset loaded (%d verts, %d tris)", vertexCount, indexCount / 3);
+    if (replacedBuiltIn) {
+        LOGEV("hands ready: %d triangles, %d bones a hand (asset, replaced built-in)",
+              ctx->handIndexCount / 3, HAND_BONE_COUNT);
+    }
 }
 
 // Whether the model is drawn, the setting each session starts from, which the

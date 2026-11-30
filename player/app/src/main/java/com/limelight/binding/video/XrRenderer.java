@@ -303,6 +303,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The controller drawn at each hand when the setting is on, baked the way
     // the rooms are and painted from its vertex colours
     private static final String CONTROLLER_MODEL = "models/controller.room";
+    // The Blender-modelled skinned hand drawn in place of the controller in
+    // hand mode; missing or invalid bytes fall back to the built-in mesh
+    private static final String HAND_MODEL = "models/hand.mesh";
 
     // Panel art on its way to the GPU. XrPanels streams each sheet through one
     // reusable staging buffer so peak Java direct-buffer memory stays ~2 MB
@@ -448,6 +451,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // enough to read whether or not it is shown so the Display tab's row can
     // bring it up at once
     private final AtomicReference<ByteBuffer> pendingControllerModel = new AtomicReference<>();
+    // The hand mesh asset, read once a session off the frame loop; ready flag
+    // also delivers a missing-asset read so the native side logs the fallback
+    private final AtomicReference<ByteBuffer> pendingHandModel = new AtomicReference<>();
+    private volatile boolean pendingHandModelReady;
     // Only the room on screen is resident. Every pick takes a new ticket, so a
     // room still being read for an earlier pick is never parked over the one
     // chosen since, and the cell last parked is not read again while it stands.
@@ -727,6 +734,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeAbandonRoomAtlases(long ctx);
     // The controller model's .room file, whole
     private native void nativeUploadControllerModel(long ctx, ByteBuffer mesh, int length);
+    // The skinned hand's .mesh file, whole (null/0 logs missing and uses fallback)
+    private native void nativeUploadHandModel(long ctx, ByteBuffer mesh, int length);
     // Whether the controller model is drawn, which the Display tab's row
     // then writes back; also sent mid-session by the palette's 「手模式」
     private native void nativeSetControllerModel(long ctx, boolean on);
@@ -2907,6 +2916,17 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             pieces += panelArtStaging.drain(budget);
         }
 
+        // The skinned hand mesh, validated and uploaded once (or fallback logged)
+        if (pendingHandModelReady
+                && budget.tryStart(ArtDrainBudget.CONTROLLER, 1L, false)) {
+            pendingHandModelReady = false;
+            ByteBuffer hand = pendingHandModel.getAndSet(null);
+            long start = budget.now();
+            nativeUploadHandModel(nativeCtx, hand, hand != null ? hand.remaining() : 0);
+            budget.ran(ArtDrainBudget.CONTROLLER, 1L, budget.now() - start);
+            pieces++;
+        }
+
         // A few tens of kilobytes parsed into a buffer
         if (pendingControllerModel.get() != null
                 && budget.tryStart(ArtDrainBudget.CONTROLLER, 1L, false)) {
@@ -2934,6 +2954,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     /** Whether a drain window would find anything to do, read without allocating. */
     private boolean startupArtWaiting() {
         return pendingSplash.get() != null
+                || pendingHandModelReady
                 || pendingControllerModel.get() != null
                 || pendingRoom.get() != null
                 || roomUpload.isActive()
@@ -3137,6 +3158,18 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     }
                     if (click) {
                         startClickSound();
+                    }
+                    if (stopping) {
+                        return;
+                    }
+                    ByteBuffer handModel = readAsset(artContext, HAND_MODEL);
+                    if (!stopping) {
+                        pendingHandModel.set(handModel);
+                        pendingHandModelReady = true;
+                        if (stopping) {
+                            pendingHandModel.set(null);
+                            pendingHandModelReady = false;
+                        }
                     }
                     if (stopping) {
                         return;
@@ -5303,6 +5336,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         pendingReport.set(null);
         pendingRoom.set(null);
         pendingControllerModel.set(null);
+        pendingHandModel.set(null);
+        pendingHandModelReady = false;
     }
 
     /**

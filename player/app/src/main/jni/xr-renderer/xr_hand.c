@@ -55,9 +55,10 @@ static const float INDEX_PINCH[3] = { 1.37f, 0.39f, 0.59f };
 // clearance & penetration tests in test_hand.c / test_palette.c are
 // data-driven): index and middle curl behind the lower inner corner of the
 // side-held card (x=+14.8 cm, y=+1.0 cm, z=+0.1 cm, tilt=42 deg) while ring
-// and little stay relaxed. Index pad sits ~1.1 mm behind the card; middle
-// curls cleanly behind it with zero penetration across all blends.
-static const float INDEX_HOLD[3] = { 1.42f, 0.57f, 0.10f };
+// and little stay relaxed. Index pad sits ~1.4 mm behind the card on
+// hand.mesh (~0.6 mm on built-in); middle curls cleanly behind it with zero
+// penetration across all blends.
+static const float INDEX_HOLD[3] = { 1.43f, 0.57f, 0.10f };
 static const float INDEX_HOLD_SPREAD = 0.00f;
 static const float MIDDLE_HOLD[3] = { 1.35f, 0.52f, 0.38f };
 static const float MIDDLE_HOLD_SPREAD = -0.16f;
@@ -128,10 +129,11 @@ static const ThumbKey THUMB_ON[HAND_SPOTS] = {
 static const ThumbKey THUMB_PINCH = { 0.38f, 0.41f, -0.62f, 0.66f, -0.12f };
 // Palette edge pinch-hold thumb constants (retune together with INDEX_HOLD /
 // MIDDLE_HOLD when swapping hand mesh): thumb pad resting on the front face of
-// the hand-mounted palette near its lower inner corner (~1.2 mm off the card
-// plane), and the upward bow arc lifting it clear of the card edge while moving
-// to or from the stick, buttons or relaxed pose.
-static const ThumbKey THUMB_HOLD = { 0.53f, 0.61f, -0.85f, 0.30f, 0.15f };
+// the hand-mounted palette near its lower inner corner (~1.1 mm off the card
+// plane on hand.mesh, ~0.7 mm on built-in), and the upward bow arc lifting it
+// clear of the card edge while moving to or from the stick, buttons or relaxed
+// pose.
+static const ThumbKey THUMB_HOLD = { 0.538f, 0.61f, -0.85f, 0.30f, 0.15f };
 static const ThumbKey THUMB_HOLD_ARC = { -0.25f, 0.25f, 0.15f, -0.15f, -0.10f };
 // A straight mix of two of those can cut through the controller on the way:
 // from loose to a thumb up through the ring, from a thumb up down onto the
@@ -1021,5 +1023,228 @@ int handMeshBuild(float* vertices, int maxVertices, uint16_t* indices, int maxIn
     }
     *outVertexCount = m.nv;
     *outIndexCount = m.ni;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Binary hand.mesh asset parser (see xr_hand.h for the layout)
+
+static uint16_t readLe16(const unsigned char* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t readLe32(const unsigned char* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+            | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static float readLeF32(const unsigned char* p) {
+    uint32_t u = readLe32(p);
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static uint32_t fnv1aFloat(uint32_t h, float v) {
+    if (v == 0.0f) {
+        v = 0.0f;  // canonicalize -0.0f
+    }
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    for (int i = 0; i < 4; i++) {
+        h ^= (bits >> (i * 8)) & 0xffu;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+uint32_t handSkeletonHash(void) {
+    uint32_t h = 2166136261u;
+    for (int f = 0; f < HAND_FINGERS; f++) {
+        h = fnv1aFloat(h, FINGERS[f].knuckle.x);
+        h = fnv1aFloat(h, FINGERS[f].knuckle.y);
+        h = fnv1aFloat(h, FINGERS[f].knuckle.z);
+        h = fnv1aFloat(h, FINGERS[f].fan);
+        for (int j = 0; j < 3; j++) {
+            h = fnv1aFloat(h, FINGERS[f].length[j]);
+        }
+    }
+    h = fnv1aFloat(h, THUMB_DIR.x);
+    h = fnv1aFloat(h, THUMB_DIR.y);
+    h = fnv1aFloat(h, THUMB_DIR.z);
+    h = fnv1aFloat(h, THUMB_NAIL.x);
+    h = fnv1aFloat(h, THUMB_NAIL.y);
+    h = fnv1aFloat(h, THUMB_NAIL.z);
+    return h;
+}
+
+static int rejectHandMesh(int* outVertexCount, int* outIndexCount,
+                          const char** outReason, const char* reason) {
+    if (outVertexCount != NULL) {
+        *outVertexCount = 0;
+    }
+    if (outIndexCount != NULL) {
+        *outIndexCount = 0;
+    }
+    if (outReason != NULL) {
+        *outReason = reason;
+    }
+    return 0;
+}
+
+int handMeshParse(const unsigned char* data, size_t size,
+                  float* vertices, int maxVertices,
+                  uint16_t* indices, int maxIndices,
+                  int* outVertexCount, int* outIndexCount,
+                  const char** outReason) {
+    if (outReason != NULL) {
+        *outReason = NULL;
+    }
+    if (data == NULL || size == 0) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "missing");
+    }
+    if (vertices == NULL || indices == NULL || maxVertices <= 0 || maxIndices <= 0) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "bad output buffer");
+    }
+    if (size < HAND_MESH_HEADER_BYTES) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "truncated header");
+    }
+    if (memcmp(data, HAND_MESH_MAGIC, 4) != 0) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "bad magic");
+    }
+    uint32_t version = readLe32(data + 4);
+    if (version != HAND_MESH_VERSION) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "unsupported version");
+    }
+    uint32_t vertexCount = readLe32(data + 8);
+    uint32_t indexCount = readLe32(data + 12);
+    uint32_t boneCount = readLe32(data + 16);
+    uint32_t skeletonHash = readLe32(data + 20);
+    if (boneCount != HAND_BONE_COUNT) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "bad bone count");
+    }
+    if (skeletonHash != handSkeletonHash()) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "skeleton mismatch");
+    }
+    if (vertexCount == 0 || vertexCount > HAND_MESH_VERTS_MAX
+            || vertexCount > (uint32_t)maxVertices || vertexCount > 65535u) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "vertex count out of range");
+    }
+    if (indexCount == 0 || indexCount % 3u != 0u || indexCount > HAND_MESH_INDICES_MAX
+            || indexCount > (uint32_t)maxIndices) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "index count out of range");
+    }
+    size_t vertexBytes = (size_t)vertexCount * HAND_MESH_VERTEX_BYTES;
+    size_t indexBytes = (size_t)indexCount * sizeof(uint16_t);
+    if (size - HAND_MESH_HEADER_BYTES != vertexBytes + indexBytes) {
+        return rejectHandMesh(outVertexCount, outIndexCount, outReason, "size mismatch");
+    }
+
+    // Pass 1: validate every vertex and triangle index before mutating the
+    // caller's output buffers, so a rejection leaves vertices/indices intact.
+    const unsigned char* vSrc = data + HAND_MESH_HEADER_BYTES;
+    const float posMaxSq = HAND_MESH_POS_MAX_M * HAND_MESH_POS_MAX_M;
+    for (uint32_t i = 0; i < vertexCount; i++) {
+        const unsigned char* rec = vSrc + (size_t)i * HAND_MESH_VERTEX_BYTES;
+        float px = readLeF32(rec + 0);
+        float py = readLeF32(rec + 4);
+        float pz = readLeF32(rec + 8);
+        float nx = readLeF32(rec + 12);
+        float ny = readLeF32(rec + 16);
+        float nz = readLeF32(rec + 20);
+        uint8_t b0 = rec[24];
+        uint8_t b1 = rec[25];
+        uint16_t reserved = readLe16(rec + 26);
+        float w0 = readLeF32(rec + 28);
+        float w1 = readLeF32(rec + 32);
+        float alpha = readLeF32(rec + 36);
+
+        if (!isfinite(px) || !isfinite(py) || !isfinite(pz)
+                || !isfinite(nx) || !isfinite(ny) || !isfinite(nz)
+                || !isfinite(w0) || !isfinite(w1) || !isfinite(alpha)) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "non-finite vertex");
+        }
+        if (fabsf(px) > HAND_MESH_POS_MAX_M || fabsf(py) > HAND_MESH_POS_MAX_M
+                || fabsf(pz) > HAND_MESH_POS_MAX_M
+                || px * px + py * py + pz * pz > posMaxSq) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "position out of range");
+        }
+        float n2 = nx * nx + ny * ny + nz * nz;
+        if (fabsf(n2 - 1.0f) > 1e-2f) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "bad normal");
+        }
+        if (b0 >= HAND_BONE_COUNT || b1 >= HAND_BONE_COUNT) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "bone index out of range");
+        }
+        if (reserved != 0) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "non-zero reserved field");
+        }
+        if (w0 < -1e-4f || w0 > 1.0f + 1e-4f || w1 < -1e-4f || w1 > 1.0f + 1e-4f) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "weight out of range");
+        }
+        float wSum = w0 + w1;
+        if (fabsf(wSum - 1.0f) > 1e-2f) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "weights do not sum to 1");
+        }
+        if (alpha < 0.0f || alpha > 1.0f) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "alpha out of range");
+        }
+    }
+
+    const unsigned char* iSrc = vSrc + vertexBytes;
+    for (uint32_t i = 0; i < indexCount; i++) {
+        uint16_t idx = readLe16(iSrc + (size_t)i * 2);
+        if (idx >= vertexCount) {
+            return rejectHandMesh(outVertexCount, outIndexCount, outReason, "index out of range");
+        }
+    }
+
+    // Pass 2: unpack validated vertices and indices into caller buffers
+    for (uint32_t i = 0; i < vertexCount; i++) {
+        const unsigned char* rec = vSrc + (size_t)i * HAND_MESH_VERTEX_BYTES;
+        float px = readLeF32(rec + 0);
+        float py = readLeF32(rec + 4);
+        float pz = readLeF32(rec + 8);
+        float nx = readLeF32(rec + 12);
+        float ny = readLeF32(rec + 16);
+        float nz = readLeF32(rec + 20);
+        uint8_t b0 = rec[24];
+        uint8_t b1 = rec[25];
+        float w0 = readLeF32(rec + 28);
+        float w1 = readLeF32(rec + 32);
+        float alpha = readLeF32(rec + 36);
+
+        float invN = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz);
+        float wSum = w0 + w1;
+        w0 = clamp01(w0 / wSum);
+        w1 = 1.0f - w0;
+        if (w1 > w0) {
+            uint8_t tmpB = b0;
+            b0 = b1;
+            b1 = tmpB;
+            w0 = w1;
+        }
+        float* dst = vertices + (size_t)i * HAND_VERTEX_FLOATS;
+        dst[0] = px;
+        dst[1] = py;
+        dst[2] = pz;
+        dst[3] = nx * invN;
+        dst[4] = ny * invN;
+        dst[5] = nz * invN;
+        dst[6] = (float)b0;
+        dst[7] = (float)b1;
+        dst[8] = w0;
+        dst[9] = alpha;
+    }
+    for (uint32_t i = 0; i < indexCount; i++) {
+        indices[i] = readLe16(iSrc + (size_t)i * 2);
+    }
+
+    if (outVertexCount != NULL) {
+        *outVertexCount = (int)vertexCount;
+    }
+    if (outIndexCount != NULL) {
+        *outIndexCount = (int)indexCount;
+    }
     return 1;
 }

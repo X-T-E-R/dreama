@@ -564,6 +564,57 @@ static void testSkinning(void) {
 
 static float meshV[HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS];
 static uint16_t meshI[HAND_MESH_INDICES_MAX];
+static int activeNv;
+static int activeNi;
+
+#define HAND_MESH_ASSET "../../main/assets/models/hand.mesh"
+
+static unsigned char* readAssetBytes(const char* path, size_t* outSize) {
+    *outSize = 0;
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    unsigned char* buf = malloc((size_t)sz);
+    if (buf == NULL || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *outSize = (size_t)sz;
+    return buf;
+}
+
+static int loadHandAsset(const char** outReason) {
+    size_t size = 0;
+    unsigned char* data = readAssetBytes(HAND_MESH_ASSET, &size);
+    if (data == NULL) {
+        if (outReason != NULL) {
+            *outReason = "cannot open file";
+        }
+        activeNv = 0;
+        activeNi = 0;
+        return 0;
+    }
+    int ok = handMeshParse(data, size, meshV, HAND_MESH_VERTS_MAX,
+                           meshI, HAND_MESH_INDICES_MAX,
+                           &activeNv, &activeNi, outReason);
+    free(data);
+    return ok;
+}
+
+static int loadBuiltInMesh(void) {
+    return handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                         &activeNv, &activeNi);
+}
 
 static int compareEdges(const void* a, const void* b) {
     uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
@@ -603,12 +654,9 @@ static int openEdges(int nv, int ni) {
     return open;
 }
 
-static void testMesh(void) {
-    int nv = 0, ni = 0;
-    CHECK(handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni));
-    // Low poly: a few thousand triangles a hand at most
-    CHECK(nv > 500 && nv <= HAND_MESH_VERTS_MAX);
-    CHECK(ni % 3 == 0 && ni / 3 <= 4000);
+static void checkMeshGeometry(int nv, int ni, int maxVerts, int maxTris) {
+    CHECK(nv > 500 && nv <= maxVerts);
+    CHECK(ni % 3 == 0 && ni / 3 <= maxTris);
     int badIndex = 0, badBone = 0, badNormal = 0, badRange = 0;
     float lo[3] = { 1, 1, 1 }, hi[3] = { -1, -1, -1 };
     for (int i = 0; i < ni; i++) {
@@ -631,7 +679,7 @@ static void testMesh(void) {
     CHECK(badRange == 0);
     CHECK(badNormal == 0);
     // A real hand's size: about 19 cm from the wrist's fade to the middle
-    // finger's tip, under 9 cm across with the thumb out, a few deep
+    // finger's tip, under 14 cm across with the thumb out, a few deep
     CHECK(hi[1] > 0.17f && hi[1] < 0.21f);
     CHECK(hi[0] - lo[0] > 0.07f && hi[0] - lo[0] < 0.14f);
     CHECK(hi[2] - lo[2] > 0.03f && hi[2] - lo[2] < 0.07f);
@@ -659,22 +707,232 @@ static void testMesh(void) {
     CHECK(openEdges(nv, ni) == 0);
 
     // The wrist fades out at its far end, and the hand is solid elsewhere
-    int faded = 0, solid = 0;
+    int faded = 0, solid = 0, belowCut = 0;
     for (int i = 0; i < nv; i++) {
         const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
         faded += v[9] < 0.01f;
         solid += v[9] > 0.99f;
+        belowCut += v[9] < HAND_DEPTH_ALPHA_CUT;
         if (v[9] < 0.99f) {
             CHECK(v[1] < 0.0f);
         }
     }
     CHECK(faded > 0);
     CHECK(solid > nv * 3 / 4);
+    CHECK(belowCut > 0 && belowCut < nv / 8);
+}
+
+static void testMesh(void) {
+    int nv = 0, ni = 0;
+    CHECK(handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni));
+    checkMeshGeometry(nv, ni, 2400, 4000);
 
     // Arrays too small are refused, never overrun
     CHECK(!handMeshBuild(meshV, 100, meshI, HAND_MESH_INDICES_MAX, &nv, &ni));
     CHECK(nv == 0 && ni == 0);
     CHECK(!handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, 300, &nv, &ni));
+}
+
+static void putLe16(unsigned char* p, uint16_t v) {
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void putLe32(unsigned char* p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void putLeF32(unsigned char* p, float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    putLe32(p, u);
+}
+
+static void checkAssetSkeletonAlignment(int nv) {
+    // Every hand.mesh vertex must lie tightly around its primary bone's rest
+    // segment both radially and axially (ly/len in [-0.08, 1.08]), catching
+    // both radial and axial skeleton drift independently of skeletonHash.
+    int bad = 0;
+    for (int i = 0; i < nv; i++) {
+        const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
+        int b0 = (int)v[6];
+        if (b0 == HAND_BONE_WRIST) {
+            if (v[0] < -0.050f || v[0] > 0.050f || v[1] < -0.050f || v[1] > 0.105f
+                    || v[2] < -0.030f || v[2] > 0.030f) {
+                bad++;
+            }
+            continue;
+        }
+        float rf[16];
+        handRestFrame(b0, rf);
+        float len = handBoneLength(b0);
+        Vec3 d = { v[0] - rf[12], v[1] - rf[13], v[2] - rf[14] };
+        float lx = d.x * rf[0] + d.y * rf[1] + d.z * rf[2];
+        float ly = d.x * rf[4] + d.y * rf[5] + d.z * rf[6];
+        float lz = d.x * rf[8] + d.y * rf[9] + d.z * rf[10];
+        float u = ly / len;
+        if (u < -0.08f || u > 1.08f) {
+            bad++;
+            continue;
+        }
+        float rad = sqrtf(lx * lx + lz * lz);
+        // Thumb metacarpal carries the broad thenar/purlicue bridge (~17 mm);
+        // all 14 phalanges sit tightly around their rest bone axis (<= 12 mm).
+        float radLimit = (b0 == HAND_BONE(HAND_THUMB, 0)) ? 0.020f : 0.012f;
+        if (rad > radLimit) {
+            bad++;
+        }
+    }
+    CHECK(bad == 0);
+}
+
+static void testHandAsset(void) {
+    const char* reason = NULL;
+    CHECK(loadHandAsset(&reason));
+    if (activeNv > 0) {
+        checkMeshGeometry(activeNv, activeNi, 4000, 8000);
+        checkAssetSkeletonAlignment(activeNv);
+    }
+
+    // Strict validation tests: every malformed input must be rejected cleanly
+    size_t size = 0;
+    unsigned char* raw = readAssetBytes(HAND_MESH_ASSET, &size);
+    CHECK(raw != NULL && size > HAND_MESH_HEADER_BYTES);
+    if (raw == NULL) {
+        return;
+    }
+    int nv = 0, ni = 0;
+    // NULL / empty / truncated
+    CHECK(!handMeshParse(NULL, 0, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                         &nv, &ni, &reason) && reason != NULL);
+    CHECK(!handMeshParse(raw, 10, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                         &nv, &ni, &reason) && reason != NULL);
+    CHECK(!handMeshParse(raw, size - 2, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                         &nv, &ni, &reason) && reason != NULL);
+
+    // Output buffers too small
+    CHECK(!handMeshParse(raw, size, meshV, 100, meshI, HAND_MESH_INDICES_MAX,
+                         &nv, &ni, &reason) && nv == 0 && ni == 0);
+    CHECK(!handMeshParse(raw, size, meshV, HAND_MESH_VERTS_MAX, meshI, 300,
+                         &nv, &ni, &reason) && nv == 0 && ni == 0);
+
+    // Mutate header & vertex fields on copies
+    unsigned char* bad = malloc(size);
+    CHECK(bad != NULL);
+    if (bad != NULL) {
+        // Bad magic
+        memcpy(bad, raw, size);
+        bad[0] = 'X';
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Bad version
+        memcpy(bad, raw, size);
+        putLe32(bad + 4, 99u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Bad bone count
+        memcpy(bad, raw, size);
+        putLe32(bad + 16, 12u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Tampered skeleton hash (rest skeleton drift)
+        memcpy(bad, raw, size);
+        putLe32(bad + 20, handSkeletonHash() ^ 1u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Bone index >= 16
+        memcpy(bad, raw, size);
+        bad[HAND_MESH_HEADER_BYTES + 24] = HAND_BONE_COUNT;
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Non-zero reserved field
+        memcpy(bad, raw, size);
+        putLe16(bad + HAND_MESH_HEADER_BYTES + 26, 1u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Weights do not sum to 1
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 28, 0.3f);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 32, 0.3f);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Bad normal (zero)
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 12, 0.0f);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 16, 0.0f);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 20, 0.0f);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Non-finite position
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 0, NAN);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Position magnitude > 0.3 m (single axis and diagonal)
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 0, 0.35f);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 0, 0.20f);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 4, 0.20f);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 8, 0.20f);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Alpha out of range
+        memcpy(bad, raw, size);
+        putLeF32(bad + HAND_MESH_HEADER_BYTES + 36, 1.5f);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Header count tampering: indexCount % 3 != 0 (matching size and original size)
+        memcpy(bad, raw, size);
+        putLe32(bad + 12, (uint32_t)activeNi - 1u);
+        CHECK(!handMeshParse(bad, size - 2, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Header count tampering: vertexCount = 0xFFFFFFFF / 0, indexCount = 0xFFFFFFFF / 0
+        memcpy(bad, raw, size);
+        putLe32(bad + 8, 0xFFFFFFFFu);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        memcpy(bad, raw, size);
+        putLe32(bad + 8, 0u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        memcpy(bad, raw, size);
+        putLe32(bad + 12, 0xFFFFFFFFu);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        memcpy(bad, raw, size);
+        putLe32(bad + 12, 0u);
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        // Triangle index out of range — also verify caller buffers stay untouched on failure
+        memcpy(bad, raw, size);
+        putLe16(bad + size - 2, (uint16_t)activeNv);
+        meshV[0] = -77.5f;
+        meshI[0] = 43210u;
+        CHECK(!handMeshParse(bad, size, meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX,
+                             &nv, &ni, &reason) && reason != NULL);
+        CHECK(nv == 0 && ni == 0);
+        CHECK(meshV[0] == -77.5f && meshI[0] == 43210u);
+        free(bad);
+    }
+    // Trailing bytes after valid payload must be rejected
+    unsigned char* trailing = malloc(size + 4);
+    CHECK(trailing != NULL);
+    if (trailing != NULL) {
+        memcpy(trailing, raw, size);
+        memset(trailing + size, 0, 4);
+        CHECK(!handMeshParse(trailing, size + 4, meshV, HAND_MESH_VERTS_MAX,
+                             meshI, HAND_MESH_INDICES_MAX, &nv, &ni, &reason) && reason != NULL);
+        free(trailing);
+    }
+    free(raw);
 }
 
 // The fit is made against the bundled controller model as drawn at the grip
@@ -769,26 +1027,29 @@ static void testPlacement(void) {
     CHECK(looseTip.z < upTip.z - 0.015f);
     CHECK(looseTip.y > STICK.y + 0.02f);
 
-    // The palm never sinks into the handle, at rest or in a fist
-    int nv = 0, ni = 0;
-    handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni);
-    float nearest = 1.0f;
+    // The palm never sinks into the handle, at rest or in a fist — checked
+    // for both the procedural fallback and the loaded Blender hand asset
     Vec3 down = vecNorm(HANDLE_DOWN);
-    for (int i = 0; i < nv; i++) {
-        const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
-        if (v[6] != HAND_BONE_WRIST || v[9] < 1.0f) {
-            continue;
+    for (int useAsset = 0; useAsset <= 1; useAsset++) {
+        const char* reason = NULL;
+        CHECK(useAsset ? loadHandAsset(&reason) : loadBuiltInMesh());
+        float nearest = 1.0f;
+        for (int i = 0; i < activeNv; i++) {
+            const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
+            if (v[6] != HAND_BONE_WRIST || v[9] < 1.0f) {
+                continue;
+            }
+            Vec3 p = point(right, (Vec3){ v[0], v[1], v[2] });
+            float s = vecDot(p, down);
+            if (s < 0.0f || s > 0.09f) {
+                continue;
+            }
+            Vec3 off = { p.x - down.x * s, p.y - down.y * s, p.z - down.z * s };
+            nearest = fminf(nearest, sqrtf(vecDot(off, off)));
         }
-        Vec3 p = point(right, (Vec3){ v[0], v[1], v[2] });
-        float s = vecDot(p, down);
-        if (s < 0.0f || s > 0.09f) {
-            continue;
-        }
-        Vec3 off = { p.x - down.x * s, p.y - down.y * s, p.z - down.z * s };
-        nearest = fminf(nearest, sqrtf(vecDot(off, off)));
+        CHECK(nearest > HANDLE_RADIUS);
+        CHECK(nearest < HANDLE_RADIUS + 0.01f);
     }
-    CHECK(nearest > HANDLE_RADIUS);
-    CHECK(nearest < HANDLE_RADIUS + 0.01f);
 
     // Gripped, the middle, ring and little fingers come round the front of
     // the handle and close on it; let go they are out loose in front of it,
@@ -868,6 +1129,89 @@ static void testPinch(void) {
         Vec3 downTip = point(right, handFingerTip(down, HAND_THUMB));
         CHECK(upTip.y > downTip.y + (closed ? 0.03f : 0.015f));
         CHECK(dist(upTip, downTip) > (closed ? 0.04f : 0.025f));
+    }
+
+    // Half-pinch (trigger held halfway with thumb free, pinch = 0.5): a pose
+    // users hold, so the thumb must stay curled over/inside the palm moving
+    // toward the index tip — never splayed out sideways like a finger-gun "L".
+    HandPose halfPinch = target(0.5f, 0.0f, 1, 0, 0);
+    posed(&halfPinch, world);
+    Vec3 hpThumbTip = handFingerTip(world, HAND_THUMB);
+    Vec3 hpIndexTip = handFingerTip(world, HAND_INDEX);
+    Vec3 hpThumbBase = column(world[HAND_BONE(HAND_THUMB, 0)], 3);
+    Vec3 hpThumbDir = vecSub(hpThumbTip, hpThumbBase);
+    float hpSplayRad = atan2f(-hpThumbDir.x,
+                              sqrtf(hpThumbDir.y * hpThumbDir.y + hpThumbDir.z * hpThumbDir.z));
+    CHECK(dist(hpThumbTip, hpIndexTip) < 0.060f);
+    CHECK(hpThumbTip.z < -0.050f);
+    CHECK(hpSplayRad < 35.0f * (float)M_PI / 180.0f);
+    // Closer to the index tip than relaxed
+    HandPose relaxedPose = target(0.0f, 0.0f, 0, 0, 0);
+    float relWorld[HAND_BONE_COUNT][16];
+    posed(&relaxedPose, relWorld);
+    CHECK(dist(hpThumbTip, hpIndexTip)
+          < dist(handFingerTip(relWorld, HAND_THUMB), handFingerTip(relWorld, HAND_INDEX)) - 0.020f);
+}
+
+static void checkArcMetacarpalTwist(const HandPose* a, const HandPose* b) {
+    HandAngles ang0, ang1;
+    handPoseAngles(a, &ang0);
+    handPoseAngles(b, &ang1);
+    float t0 = ang0.twist[HAND_BONE(HAND_THUMB, 0)];
+    float t1 = ang1.twist[HAND_BONE(HAND_THUMB, 0)];
+    for (int i = 0; i <= 32; i++) {
+        float u = i / 32.0f;
+        HandPose p;
+        p.index = a->index + (b->index - a->index) * u;
+        p.middle = a->middle + (b->middle - a->middle) * u;
+        p.ring = a->ring + (b->ring - a->ring) * u;
+        p.pinky = a->pinky + (b->pinky - a->pinky) * u;
+        for (int s = 0; s < HAND_SPOTS; s++) {
+            p.thumbOn[s] = a->thumbOn[s] + (b->thumbOn[s] - a->thumbOn[s]) * u;
+        }
+        p.pinch = a->pinch + (b->pinch - a->pinch) * u;
+        p.squeeze = a->squeeze + (b->squeeze - a->squeeze) * u;
+        HandAngles ang;
+        handPoseAngles(&p, &ang);
+        float tw = ang.twist[HAND_BONE(HAND_THUMB, 0)];
+        float lin = t0 + (t1 - t0) * u;
+        // No corkscrew metacarpal twist along any transition arc
+        CHECK(fabsf(tw) <= 1.05f);
+        CHECK(fabsf(tw - lin) <= 0.75f);
+    }
+}
+
+static void testThumbArcTwist(void) {
+    HandPose relaxed = target(0.0f, 0.0f, 0, 0, 0);
+    HandPose thumbUp = target(0.0f, 1.0f, 1, 0, 0);
+    HandPose spots[HAND_SPOTS];
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        HandInput on = onSpot(0.0f, 0.0f, s);
+        handPoseTarget(&on, &spots[s]);
+    }
+    HandPose pinch = target(1.0f, 0.0f, 1, 0, 0);
+    // Off-face transitions and spot-to-spot transitions
+    checkArcMetacarpalTwist(&relaxed, &thumbUp);
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        checkArcMetacarpalTwist(&relaxed, &spots[s]);
+        checkArcMetacarpalTwist(&thumbUp, &spots[s]);
+        checkArcMetacarpalTwist(&spots[s], &pinch);
+        for (int b = s + 1; b < HAND_SPOTS; b++) {
+            checkArcMetacarpalTwist(&spots[s], &spots[b]);
+        }
+    }
+    checkArcMetacarpalTwist(&relaxed, &pinch);
+    checkArcMetacarpalTwist(&thumbUp, &pinch);
+    // Lower-button (thumbrest) -> pinch directly exercises THUMB_PINCH_ARC_ON[LOWER]
+    for (int g = 0; g <= 2; g++) {
+        HandInput restStart = inputOf(0.0f, g * 0.3f, 1, 0, 0);
+        restStart.thumbrestTouch = 1;
+        HandInput restEnd = inputOf(1.0f, g * 0.3f, 1, 0, 0);
+        restEnd.thumbrestTouch = 1;
+        HandPose p0, p1;
+        handPoseTarget(&restStart, &p0);
+        handPoseTarget(&restEnd, &p1);
+        checkArcMetacarpalTwist(&p0, &p1);
     }
 }
 
@@ -1098,16 +1442,14 @@ typedef struct {
 _Static_assert(FIT_PALM < HAND_THUMB || FIT_PALM > HAND_PINKY, "the palm is told apart from a finger");
 
 // How one finger (or FIT_PALM) sits against the controller, in a set of
-// angles, the right hand on the grip
+// angles, the right hand on the grip (uses the mesh loaded in meshV/activeNv)
 static Fit fitOf(const HandAngles* a, int finger) {
     float world[HAND_BONE_COUNT][16], skin[HAND_BONE_COUNT][16], right[16];
     handPoseBones(a, world);
     handSkinMatrices(world, skin);
     handGripMatrix(0, right);
-    int nv = 0, ni = 0;
-    handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni);
     Fit fit = { 0.0f, 1.0f };
-    for (int i = 0; i < nv; i++) {
+    for (int i = 0; i < activeNv; i++) {
         const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
         int bone = (int)v[6];
         int mine = finger == FIT_PALM ? bone == HAND_BONE_WRIST
@@ -1149,11 +1491,7 @@ static Fit fitWithThumb(const HandInput* in, const float on[HAND_SPOTS], int fin
     return fitOf(&a, finger);
 }
 
-static void testFitOnTheController(void) {
-    if (!loadController()) {
-        CHECK(!"the bundled controller model loads");
-        return;
-    }
+static void checkFitOnLoadedMesh(void) {
     // Let go with nothing pressed, the middle, ring and little fingers are
     // out loose in front of the handle, clear of it
     HandInput loose = inputOf(0.0f, 0.0f, 0, 0, 0);
@@ -1195,10 +1533,25 @@ static void testFitOnTheController(void) {
         }
     }
     // The index hooked on the trigger and curled round its pull, the thumb on
-    // the stick and the palm on the handle stay out of it
-    CHECK(fitFor(&holding, HAND_INDEX).in <= 0.001f);
-    CHECK(fitFor(&holding, HAND_THUMB).in <= 0.001f);
-    CHECK(fitFor(&holding, FIT_PALM).in <= 0.0005f);
+    // each control, and the palm on the handle stay out of the controller while
+    // actually reaching its surfaces (no floating gaps).
+    Fit idxHold = fitFor(&holding, HAND_INDEX);
+    Fit thStick = fitFor(&holding, HAND_THUMB);
+    Fit palmHold = fitFor(&holding, FIT_PALM);
+    CHECK(idxHold.in <= 0.001f);
+    CHECK(idxHold.off <= 0.0035f);
+    CHECK(thStick.in <= 0.001f);
+    CHECK(thStick.off <= 0.003f);
+    CHECK(palmHold.in <= 0.0005f);
+    CHECK(palmHold.off <= 0.005f);
+    HandInput onLower = onSpot(0.0f, 0.0f, HAND_SPOT_LOWER);
+    HandInput onUpper = onSpot(0.0f, 0.0f, HAND_SPOT_UPPER);
+    Fit thLower = fitFor(&onLower, HAND_THUMB);
+    Fit thUpper = fitFor(&onUpper, HAND_THUMB);
+    CHECK(thLower.in <= 0.001f);
+    CHECK(thLower.off <= 0.003f);
+    CHECK(thUpper.in <= 0.001f);
+    CHECK(thUpper.off <= 0.003f);
     HandInput fist = inputOf(1.0f, 1.0f, 1, 1, 0);
     CHECK(fitFor(&fist, HAND_INDEX).in <= 0.0025f);
     CHECK(fitFor(&fist, HAND_THUMB).in <= 0.001f);
@@ -1259,6 +1612,29 @@ static void testFitOnTheController(void) {
     CHECK(fitFor(&pinch, HAND_INDEX).in <= 0.0025f);
 }
 
+static void testFitOnTheController(void) {
+    if (!loadController()) {
+        CHECK(!"the bundled controller model loads");
+        return;
+    }
+    // Every control anchor the poses target must lie within 2 mm of the
+    // loaded controller.room surface so fingers actually meet the controls.
+    CHECK(fabsf(depthIn(TRIGGER_FACE)) <= 0.002f);
+    CHECK(fabsf(depthIn(STICK)) <= 0.002f);
+    CHECK(fabsf(depthIn(LOWER_BUTTON)) <= 0.002f);
+    CHECK(fabsf(depthIn(UPPER_BUTTON)) <= 0.002f);
+    // Check both the Blender hand.mesh asset and the built-in procedural fallback
+    const char* reason = NULL;
+    CHECK(loadHandAsset(&reason));
+    if (activeNv > 0) {
+        checkFitOnLoadedMesh();
+    }
+    CHECK(loadBuiltInMesh());
+    if (activeNv > 0) {
+        checkFitOnLoadedMesh();
+    }
+}
+
 static void testShaderDepthCut(void) {
     // The depth pass leaves out what is mostly faded, so the wrist's fade
     // never punches a hole in the other hand or the film behind
@@ -1267,13 +1643,15 @@ static void testShaderDepthCut(void) {
     CHECK(strstr(HAND_FRAGMENT_SRC, "if (v_alpha < u_alphaCut)") != NULL);
     CHECK(strstr(HAND_FRAGMENT_SRC, "discard;") != NULL);
     // Some of the hand is faded below the cut, the most of it is not
-    int nv = 0, ni = 0;
-    handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni);
-    int below = 0;
-    for (int i = 0; i < nv; i++) {
-        below += meshV[(size_t)i * HAND_VERTEX_FLOATS + 9] < HAND_DEPTH_ALPHA_CUT;
+    for (int useAsset = 0; useAsset <= 1; useAsset++) {
+        const char* reason = NULL;
+        CHECK(useAsset ? loadHandAsset(&reason) : loadBuiltInMesh());
+        int below = 0;
+        for (int i = 0; i < activeNv; i++) {
+            below += meshV[(size_t)i * HAND_VERTEX_FLOATS + 9] < HAND_DEPTH_ALPHA_CUT;
+        }
+        CHECK(below > 0 && below < activeNv / 8);
     }
-    CHECK(below > 0 && below < nv / 8);
 }
 
 static Vec3 gripPoint(const float* m, Vec3 p) {
@@ -1382,9 +1760,10 @@ static void testPaletteHoldPoseAndSweptBounds(void) {
     }
     CHECK_NEAR(flt.pose.hold, 0.0f, 0.01f);
 
-    // 2. Fingertip / phalanx sample points AND skinned mesh vs card plane for BOTH hands
-    int nv = 0, ni = 0;
-    CHECK(handMeshBuild(meshV, HAND_MESH_VERTS_MAX, meshI, HAND_MESH_INDICES_MAX, &nv, &ni));
+    // 2-4. Run fingertip/phalanx samples, skinned hold-contact, exhaustive
+    //      zero-penetration transitions, and swept-volume invariants against
+    //      BOTH the Blender hand.mesh asset (useAsset=1) and the built-in
+    //      procedural fallback (useAsset=0), for BOTH hands mirrored.
     float totH = PALETTE_H_M + PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
     XrPosef idGrip;
     memset(&idGrip, 0, sizeof(idGrip));
@@ -1394,189 +1773,198 @@ static void testPaletteHoldPoseAndSweptBounds(void) {
     handPoseAngles(&pHold, &holdAngles);
     float world[HAND_BONE_COUNT][16], skin[HAND_BONE_COUNT][16];
 
-    for (int onRightHand = 0; onRightHand <= 1; onRightHand++) {
-        int leftHand = onRightHand ? 0 : 1;
-        handPoseBones(&holdAngles, world);
-        handSkinMatrices(world, skin);
-        XrPosef palPose = paletteComputeHandBasePose(idGrip, onRightHand, 0);
-        Vec3 palR = quatRotate(palPose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
-        Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
-        Vec3 palN = quatRotate(palPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
-        Vec3 palC = { palPose.position.x, palPose.position.y, palPose.position.z };
-        float gripMat[16];
-        handGripMatrix(leftHand, gripMat);
+    for (int useAsset = 1; useAsset >= 0; useAsset--) {
+        const char* reason = NULL;
+        CHECK(useAsset ? loadHandAsset(&reason) : loadBuiltInMesh());
+        int nv = activeNv, ni = activeNi;
+        if (nv <= 0 || ni <= 0) {
+            continue;
+        }
 
-        // Bone centerline sample points (base, mid, tip of every phalanx) vs card plane:
-        // - Thumb strictly on front (+n) side, >= 2 mm centerline (contact surface <= 2 mm)
-        // - Index, middle, ring, pinky strictly on back (-n) side, <= -2 mm centerline
-        for (int f = 0; f < HAND_FINGERS; f++) {
-            for (int j = 0; j < 3; j++) {
-                int bone = HAND_BONE(f, j);
-                float len = handBoneLength(bone);
-                for (int s = 0; s <= 2; s++) {
-                    float along = len * (float)s * 0.5f;
-                    Vec3 hpLoc = {
-                        world[bone][4] * along + world[bone][12],
-                        world[bone][5] * along + world[bone][13],
-                        world[bone][6] * along + world[bone][14]
-                    };
-                    Vec3 gp = gripPoint(gripMat, hpLoc);
-                    float lz = vecDot(vecSub(gp, palC), palN);
-                    if (f == HAND_THUMB) {
-                        CHECK(lz >= 0.002f);
+        for (int onRightHand = 0; onRightHand <= 1; onRightHand++) {
+            int leftHand = onRightHand ? 0 : 1;
+            handPoseBones(&holdAngles, world);
+            handSkinMatrices(world, skin);
+            XrPosef palPose = paletteComputeHandBasePose(idGrip, onRightHand, 0);
+            Vec3 palR = quatRotate(palPose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+            Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+            Vec3 palN = quatRotate(palPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+            Vec3 palC = { palPose.position.x, palPose.position.y, palPose.position.z };
+            float gripMat[16];
+            handGripMatrix(leftHand, gripMat);
+
+            // Bone centerline sample points (base, mid, tip of every phalanx) vs card plane:
+            // - Thumb strictly on front (+n) side, >= 2 mm centerline (contact surface <= 2 mm)
+            // - Index, middle, ring, pinky strictly on back (-n) side, <= -2 mm centerline
+            for (int f = 0; f < HAND_FINGERS; f++) {
+                for (int j = 0; j < 3; j++) {
+                    int bone = HAND_BONE(f, j);
+                    float len = handBoneLength(bone);
+                    for (int s = 0; s <= 2; s++) {
+                        float along = len * (float)s * 0.5f;
+                        Vec3 hpLoc = {
+                            world[bone][4] * along + world[bone][12],
+                            world[bone][5] * along + world[bone][13],
+                            world[bone][6] * along + world[bone][14]
+                        };
+                        Vec3 gp = gripPoint(gripMat, hpLoc);
+                        float lz = vecDot(vecSub(gp, palC), palN);
+                        if (f == HAND_THUMB) {
+                            CHECK(lz >= 0.002f);
+                        }
+                        else {
+                            CHECK(lz <= -0.002f);
+                        }
                     }
-                    else {
-                        CHECK(lz <= -0.002f);
+                }
+            }
+
+            // Skinned mesh surface vertices:
+            // - Thumb distal pad touches/rests on FRONT face near lower inner corner (0 < padZ <= 2 mm);
+            //   thumb non-pad phalanges (j0, j1) >= +2 mm
+            // - Index distal pad rests BEHIND card (-2 mm <= padZ < 0);
+            //   index non-pad phalanges over card <= -2 mm
+            // - Middle strictly behind card (<= -2 mm)
+            // - Ring & pinky strictly clear of card (>= PALETTE_HAND_CLEARANCE_M)
+            float thumbPadMinZ = 1e9f, thumbOtherMinZ = 1e9f;
+            float indexPadMaxZ = -1e9f, indexOtherOverMaxZ = -1e9f;
+            float middleMaxZ = -1e9f;
+            float ringPinkyMinDist = 1e9f;
+            int thumbOver = 0, indexOver = 0, middleOver = 0;
+            for (int i = 0; i < nv; i++) {
+                const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
+                if (v[9] < 0.01f) {
+                    continue;
+                }
+                int b = (int)v[6];
+                Vec3 pos, nrm;
+                handSkinVertex(v, skin, &pos, &nrm);
+                Vec3 g = gripPoint(gripMat, pos);
+                Vec3 rel = vecSub(g, palC);
+                float lx = vecDot(rel, palR);
+                float ly = vecDot(rel, palU);
+                float lz = vecDot(rel, palN);
+                int overCard = (lx >= -0.5f * PALETTE_W_M - 0.002f
+                                && lx <= 0.5f * PALETTE_W_M + 0.002f
+                                && ly >= -0.5f * PALETTE_H_M - 0.002f
+                                && ly <= -0.5f * PALETTE_H_M + totH + 0.002f);
+                if (b == HAND_BONE(HAND_THUMB, 2)) {
+                    if (overCard) thumbOver++;
+                    if (lz < thumbPadMinZ) thumbPadMinZ = lz;
+                }
+                else if (b == HAND_BONE(HAND_THUMB, 0) || b == HAND_BONE(HAND_THUMB, 1)) {
+                    if (lz < thumbOtherMinZ) thumbOtherMinZ = lz;
+                }
+                else if (b == HAND_BONE(HAND_INDEX, 2)) {
+                    if (overCard) indexOver++;
+                    if (lz > indexPadMaxZ) indexPadMaxZ = lz;
+                }
+                else if (b == HAND_BONE(HAND_INDEX, 0) || b == HAND_BONE(HAND_INDEX, 1)) {
+                    if (overCard && lz > indexOtherOverMaxZ) indexOtherOverMaxZ = lz;
+                }
+                else if (b >= HAND_BONE(HAND_MIDDLE, 0) && b <= HAND_BONE(HAND_MIDDLE, 2)) {
+                    if (overCard) middleOver++;
+                    if (lz > middleMaxZ) middleMaxZ = lz;
+                }
+                else if (b >= HAND_BONE(HAND_RING, 0)) {
+                    float cx = lx < -0.5f * PALETTE_W_M ? -0.5f * PALETTE_W_M
+                            : (lx > 0.5f * PALETTE_W_M ? 0.5f * PALETTE_W_M : lx);
+                    float cy = ly < -0.5f * PALETTE_H_M ? -0.5f * PALETTE_H_M
+                            : (ly > -0.5f * PALETTE_H_M + totH ? -0.5f * PALETTE_H_M + totH : ly);
+                    float d = sqrtf((lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) + lz * lz);
+                    if (d < ringPinkyMinDist) ringPinkyMinDist = d;
+                }
+            }
+            CHECK(thumbOver > 0 && thumbPadMinZ > 0.0f && thumbPadMinZ <= 0.002f);
+            CHECK(thumbOtherMinZ >= 0.002f);
+            CHECK(indexOver > 0 && indexPadMaxZ < 0.0f && indexPadMaxZ >= -0.002f);
+            CHECK(indexOtherOverMaxZ <= -0.002f);
+            CHECK(middleOver > 0 && middleMaxZ <= -0.002f);
+            CHECK(ringPinkyMinDist >= PALETTE_HAND_CLEARANCE_M);
+
+            // 3. Exhaustive zero-penetration check across ALL transitions (relaxed/resting/grip/
+            //    point/fist/thumbup/trigger/notouch <-> hold, hold <-> hold+stick/lower/upper/
+            //    menu/trigger/grip)
+            HandInput hStick = holdIdle; hStick.thumbTouch[HAND_SPOT_STICK] = 1; hStick.thumbPress[HAND_SPOT_STICK] = 1;
+            HandInput hLower = holdIdle; hLower.thumbTouch[HAND_SPOT_LOWER] = 1; hLower.thumbPress[HAND_SPOT_LOWER] = 1;
+            HandInput hUpper = holdIdle; hUpper.thumbTouch[HAND_SPOT_UPPER] = 1; hUpper.thumbPress[HAND_SPOT_UPPER] = 1;
+            HandInput hTrig = holdIdle; hTrig.trigger = 1.0f; hTrig.triggerTouch = 1;
+            HandInput hGrip = holdIdle; hGrip.grip = 1.0f;
+            HandInput endpoints[] = {
+                idle,
+                inputOf(0.0f, 0.0f, 1, 1, 0),
+                inputOf(0.0f, 1.0f, 0, 0, 0),
+                inputOf(0.0f, 1.0f, 0, 1, 0),
+                inputOf(1.0f, 1.0f, 1, 1, 0),
+                inputOf(1.0f, 1.0f, 1, 0, 0),
+                inputOf(1.0f, 0.0f, 1, 1, 0),
+                inputOf(0.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0),
+                hStick, hLower, hUpper, hMenu, hTrig, hGrip, hPull
+            };
+            int nEnd = (int)(sizeof(endpoints) / sizeof(endpoints[0]));
+            static Vec3 gVerts[HAND_MESH_VERTS_MAX];
+            for (int e = 0; e < nEnd; e++) {
+                HandPose pOther = targetOf(endpoints[e]);
+                for (int step = 0; step <= 16; step++) {
+                    HandPose pMid = lerpHandPose(&pHold, &pOther, (float)step / 16.0f);
+                    HandAngles aMid;
+                    handPoseAngles(&pMid, &aMid);
+                    handPoseBones(&aMid, world);
+                    handSkinMatrices(world, skin);
+                    for (int i = 0; i < nv; i++) {
+                        Vec3 pos, nrm;
+                        handSkinVertex(meshV + (size_t)i * HAND_VERTEX_FLOATS, skin, &pos, &nrm);
+                        gVerts[i] = gripPoint(gripMat, pos);
                     }
+                    int triHits = 0;
+                    for (int k = 0; k < ni; k += 3) {
+                        int i0 = meshI[k], i1 = meshI[k + 1], i2 = meshI[k + 2];
+                        if (meshV[(size_t)i0 * HAND_VERTEX_FLOATS + 9] < 0.01f
+                                && meshV[(size_t)i1 * HAND_VERTEX_FLOATS + 9] < 0.01f
+                                && meshV[(size_t)i2 * HAND_VERTEX_FLOATS + 9] < 0.01f) {
+                            continue;
+                        }
+                        if (segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i0], gVerts[i1])
+                                || segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i1], gVerts[i2])
+                                || segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i2], gVerts[i0])) {
+                            triHits++;
+                        }
+                    }
+                    CHECK(triHits == 0);
                 }
             }
         }
 
-        // Skinned mesh surface vertices:
-        // - Thumb distal pad touches/rests on FRONT face near lower inner corner (0 < padZ <= 2 mm);
-        //   thumb non-pad phalanges (j0, j1) >= +2 mm
-        // - Index distal pad rests BEHIND card (-2 mm <= padZ < 0);
-        //   index non-pad phalanges over card <= -2 mm
-        // - Middle strictly behind card (<= -2 mm)
-        // - Ring & pinky strictly clear of card (>= PALETTE_HAND_CLEARANCE_M)
-        float thumbPadMinZ = 1e9f, thumbOtherMinZ = 1e9f;
-        float indexPadMaxZ = -1e9f, indexOtherOverMaxZ = -1e9f;
-        float middleMaxZ = -1e9f;
-        float ringPinkyMinDist = 1e9f;
-        int thumbOver = 0, indexOver = 0, middleOver = 0;
-        for (int i = 0; i < nv; i++) {
-            const float* v = meshV + (size_t)i * HAND_VERTEX_FLOATS;
-            if (v[9] < 0.01f) {
-                continue;
-            }
-            int b = (int)v[6];
-            Vec3 pos, nrm;
-            handSkinVertex(v, skin, &pos, &nrm);
-            Vec3 g = gripPoint(gripMat, pos);
-            Vec3 rel = vecSub(g, palC);
-            float lx = vecDot(rel, palR);
-            float ly = vecDot(rel, palU);
-            float lz = vecDot(rel, palN);
-            int overCard = (lx >= -0.5f * PALETTE_W_M - 0.002f
-                            && lx <= 0.5f * PALETTE_W_M + 0.002f
-                            && ly >= -0.5f * PALETTE_H_M - 0.002f
-                            && ly <= -0.5f * PALETTE_H_M + totH + 0.002f);
-            if (b == HAND_BONE(HAND_THUMB, 2)) {
-                if (overCard) thumbOver++;
-                if (lz < thumbPadMinZ) thumbPadMinZ = lz;
-            }
-            else if (b == HAND_BONE(HAND_THUMB, 0) || b == HAND_BONE(HAND_THUMB, 1)) {
-                if (lz < thumbOtherMinZ) thumbOtherMinZ = lz;
-            }
-            else if (b == HAND_BONE(HAND_INDEX, 2)) {
-                if (overCard) indexOver++;
-                if (lz > indexPadMaxZ) indexPadMaxZ = lz;
-            }
-            else if (b == HAND_BONE(HAND_INDEX, 0) || b == HAND_BONE(HAND_INDEX, 1)) {
-                if (overCard && lz > indexOtherOverMaxZ) indexOtherOverMaxZ = lz;
-            }
-            else if (b >= HAND_BONE(HAND_MIDDLE, 0) && b <= HAND_BONE(HAND_MIDDLE, 2)) {
-                if (overCard) middleOver++;
-                if (lz > middleMaxZ) middleMaxZ = lz;
-            }
-            else if (b >= HAND_BONE(HAND_RING, 0)) {
-                float cx = lx < -0.5f * PALETTE_W_M ? -0.5f * PALETTE_W_M
-                        : (lx > 0.5f * PALETTE_W_M ? 0.5f * PALETTE_W_M : lx);
-                float cy = ly < -0.5f * PALETTE_H_M ? -0.5f * PALETTE_H_M
-                        : (ly > -0.5f * PALETTE_H_M + totH ? -0.5f * PALETTE_H_M + totH : ly);
-                float d = sqrtf((lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) + lz * lz);
-                if (d < ringPinkyMinDist) ringPinkyMinDist = d;
-            }
-        }
-        CHECK(thumbOver > 0 && thumbPadMinZ > 0.0f && thumbPadMinZ <= 0.002f);
-        CHECK(thumbOtherMinZ >= 0.002f);
-        CHECK(indexOver > 0 && indexPadMaxZ < 0.0f && indexPadMaxZ >= -0.002f);
-        CHECK(indexOtherOverMaxZ <= -0.002f);
-        CHECK(middleOver > 0 && middleMaxZ <= -0.002f);
-        CHECK(ringPinkyMinDist >= PALETTE_HAND_CLEARANCE_M);
-
-        // 3. Exhaustive zero-penetration check across ALL transitions (relaxed/resting/grip/
-        //    point/fist/thumbup/trigger/notouch <-> hold, hold <-> hold+stick/lower/upper/
-        //    menu/trigger/grip)
-        HandInput hStick = holdIdle; hStick.thumbTouch[HAND_SPOT_STICK] = 1; hStick.thumbPress[HAND_SPOT_STICK] = 1;
-        HandInput hLower = holdIdle; hLower.thumbTouch[HAND_SPOT_LOWER] = 1; hLower.thumbPress[HAND_SPOT_LOWER] = 1;
-        HandInput hUpper = holdIdle; hUpper.thumbTouch[HAND_SPOT_UPPER] = 1; hUpper.thumbPress[HAND_SPOT_UPPER] = 1;
-        HandInput hTrig = holdIdle; hTrig.trigger = 1.0f; hTrig.triggerTouch = 1;
-        HandInput hGrip = holdIdle; hGrip.grip = 1.0f;
-        HandInput endpoints[] = {
-            idle,
-            inputOf(0.0f, 0.0f, 1, 1, 0),
-            inputOf(0.0f, 1.0f, 0, 0, 0),
-            inputOf(0.0f, 1.0f, 0, 1, 0),
-            inputOf(1.0f, 1.0f, 1, 1, 0),
-            inputOf(1.0f, 1.0f, 1, 0, 0),
-            inputOf(1.0f, 0.0f, 1, 1, 0),
-            inputOf(0.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0),
-            hStick, hLower, hUpper, hMenu, hTrig, hGrip, hPull
-        };
-        int nEnd = (int)(sizeof(endpoints) / sizeof(endpoints[0]));
-        static Vec3 gVerts[HAND_MESH_VERTS_MAX];
-        for (int e = 0; e < nEnd; e++) {
-            HandPose pOther = targetOf(endpoints[e]);
-            for (int step = 0; step <= 16; step++) {
-                HandPose pMid = lerpHandPose(&pHold, &pOther, (float)step / 16.0f);
-                HandAngles aMid;
-                handPoseAngles(&pMid, &aMid);
-                handPoseBones(&aMid, world);
-                handSkinMatrices(world, skin);
-                for (int i = 0; i < nv; i++) {
-                    Vec3 pos, nrm;
-                    handSkinVertex(meshV + (size_t)i * HAND_VERTEX_FLOATS, skin, &pos, &nrm);
-                    gVerts[i] = gripPoint(gripMat, pos);
-                }
-                int triHits = 0;
-                for (int k = 0; k < ni; k += 3) {
-                    int i0 = meshI[k], i1 = meshI[k + 1], i2 = meshI[k + 2];
-                    if (meshV[(size_t)i0 * HAND_VERTEX_FLOATS + 9] < 0.01f
-                            && meshV[(size_t)i1 * HAND_VERTEX_FLOATS + 9] < 0.01f
-                            && meshV[(size_t)i2 * HAND_VERTEX_FLOATS + 9] < 0.01f) {
-                        continue;
-                    }
-                    if (segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i0], gVerts[i1])
-                            || segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i1], gVerts[i2])
-                            || segmentIntersectsCardRect(palPose, PALETTE_W_M, totH, gVerts[i2], gVerts[i0])) {
-                        triHits++;
-                    }
-                }
-                CHECK(triHits == 0);
-            }
-        }
+        // 4. Swept-volume functions: exact left/right X-mirror symmetry and nesting invariants
+        HandBounds stdL, stdR, transL, transR, allL, holdL, bodyL;
+        CHECK(handSweptBoundsMesh(meshV, nv, 1, HAND_SWEPT_STANDARD, &stdL) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 0, HAND_SWEPT_STANDARD, &stdR) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 1, HAND_SWEPT_STANDARD_TRANSITIONS, &transL) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 0, HAND_SWEPT_STANDARD_TRANSITIONS, &transR) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 1, HAND_SWEPT_ALL, &allL) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 1, HAND_SWEPT_HOLD, &holdL) == 1);
+        CHECK(handSweptBoundsMesh(meshV, nv, 1, HAND_SWEPT_HOLD_BODY, &bodyL) == 1);
+        CHECK_NEAR(stdL.lo.x, -stdR.hi.x, 1e-5f);
+        CHECK_NEAR(stdL.hi.x, -stdR.lo.x, 1e-5f);
+        CHECK_NEAR(stdL.lo.y, stdR.lo.y, 1e-5f);
+        CHECK_NEAR(stdL.hi.y, stdR.hi.y, 1e-5f);
+        CHECK_NEAR(stdL.lo.z, stdR.lo.z, 1e-5f);
+        CHECK_NEAR(stdL.hi.z, stdR.hi.z, 1e-5f);
+        CHECK_NEAR(transL.lo.x, -transR.hi.x, 1e-5f);
+        CHECK_NEAR(transL.hi.x, -transR.lo.x, 1e-5f);
+        // TRANSITIONS encloses STANDARD (captures curling mid-pose arcs + steer extremes)
+        CHECK(transL.lo.x <= stdL.lo.x + 1e-5f && transL.hi.x >= stdL.hi.x - 1e-5f);
+        // ALL encloses both STANDARD and HOLD
+        CHECK(allL.lo.x <= stdL.lo.x + 1e-5f && allL.hi.x >= stdL.hi.x - 1e-5f);
+        CHECK(allL.lo.x <= holdL.lo.x + 1e-5f && allL.hi.x >= holdL.hi.x - 1e-5f);
+        // HOLD encloses HOLD_BODY
+        CHECK(holdL.lo.x <= bodyL.lo.x + 1e-5f && holdL.hi.x >= bodyL.hi.x - 1e-5f);
+        // Single-pose bounds helper matches HOLD
+        HandBounds singleHold;
+        CHECK(handPoseBoundsMesh(meshV, nv, 1, &holdAngles, 0u, &singleHold) == 1);
+        CHECK_NEAR(singleHold.lo.x, holdL.lo.x, 1e-5f);
+        CHECK_NEAR(singleHold.hi.x, holdL.hi.x, 1e-5f);
     }
-
-    // 4. Swept-volume functions: exact left/right X-mirror symmetry and nesting invariants
-    HandBounds stdL, stdR, transL, transR, allL, holdL, bodyL;
-    CHECK(handSweptBounds(1, HAND_SWEPT_STANDARD, &stdL) == 1);
-    CHECK(handSweptBounds(0, HAND_SWEPT_STANDARD, &stdR) == 1);
-    CHECK(handSweptBounds(1, HAND_SWEPT_STANDARD_TRANSITIONS, &transL) == 1);
-    CHECK(handSweptBounds(0, HAND_SWEPT_STANDARD_TRANSITIONS, &transR) == 1);
-    CHECK(handSweptBounds(1, HAND_SWEPT_ALL, &allL) == 1);
-    CHECK(handSweptBounds(1, HAND_SWEPT_HOLD, &holdL) == 1);
-    CHECK(handSweptBounds(1, HAND_SWEPT_HOLD_BODY, &bodyL) == 1);
-    CHECK_NEAR(stdL.lo.x, -stdR.hi.x, 1e-5f);
-    CHECK_NEAR(stdL.hi.x, -stdR.lo.x, 1e-5f);
-    CHECK_NEAR(stdL.lo.y, stdR.lo.y, 1e-5f);
-    CHECK_NEAR(stdL.hi.y, stdR.hi.y, 1e-5f);
-    CHECK_NEAR(stdL.lo.z, stdR.lo.z, 1e-5f);
-    CHECK_NEAR(stdL.hi.z, stdR.hi.z, 1e-5f);
-    CHECK_NEAR(transL.lo.x, -transR.hi.x, 1e-5f);
-    CHECK_NEAR(transL.hi.x, -transR.lo.x, 1e-5f);
-    // TRANSITIONS encloses STANDARD (captures curling mid-pose arcs + steer extremes)
-    CHECK(transL.lo.x <= stdL.lo.x + 1e-5f && transL.hi.x >= stdL.hi.x - 1e-5f);
-    // ALL encloses both STANDARD and HOLD
-    CHECK(allL.lo.x <= stdL.lo.x + 1e-5f && allL.hi.x >= stdL.hi.x - 1e-5f);
-    CHECK(allL.lo.x <= holdL.lo.x + 1e-5f && allL.hi.x >= holdL.hi.x - 1e-5f);
-    // HOLD encloses HOLD_BODY
-    CHECK(holdL.lo.x <= bodyL.lo.x + 1e-5f && holdL.hi.x >= bodyL.hi.x - 1e-5f);
-    // Single-pose bounds helper matches HOLD
-    HandBounds singleHold;
-    CHECK(handPoseBounds(1, &holdAngles, 0u, &singleHold) == 1);
-    CHECK_NEAR(singleHold.lo.x, holdL.lo.x, 1e-5f);
-    CHECK_NEAR(singleHold.hi.x, holdL.hi.x, 1e-5f);
 }
 
 int main(void) {
@@ -1585,8 +1973,10 @@ int main(void) {
     testSkeleton();
     testSkinning();
     testMesh();
+    testHandAsset();
     testPlacement();
     testPinch();
+    testThumbArcTwist();
     testAimSteering();
     testFadeIn();
     testFitOnTheController();

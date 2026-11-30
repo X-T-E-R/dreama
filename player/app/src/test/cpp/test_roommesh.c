@@ -281,10 +281,10 @@ static void testShipped(void) {
     checkShipped("grand_cinema.room", 43670, 17790, 1, 0, 1);
     // The sofa off the atlas, and the rest painted from its colours
     checkShipped("synthwave.room", 26169, 12958, 2, 1, 1);
-    // The controller model, one part painted from its colours with no atlas,
-    // which is the only kind the renderer draws it as, and under the 2,000
+    // The PICO-4-style controller model, one part painted from its colours with
+    // no atlas (the only kind the renderer draws it as), under the 2,000
     // triangles a pair of them may cost
-    checkShippedIn(MODELS, "controller.room", 890, 1592, 1, 1, 0);
+    checkShippedIn(MODELS, "controller.room", 1461, 1888, 1, 1, 0);
 }
 
 // The room drawn across a switch: the standing one until the next is whole,
