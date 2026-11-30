@@ -6,9 +6,13 @@
 
 #include "check.h"
 #include "xr_palette.h"
+#include "xr_hand.h"
+#include "xr_roommesh.h"
 #include "xr_screen_ctrl.h"
 #include "xr_immersive_math.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -61,19 +65,19 @@ static void testHandMountPoseAndRightHandMirror(void) {
 
     CHECK(validL == 1);
     CHECK(validR == 1);
-    // G3: Centred horizontally over the controller (0 cm lateral offset)
-    CHECK_NEAR(pL.position.x, -0.15f, 1e-4f);
-    CHECK_NEAR(pR.position.x,  0.15f, 1e-4f);
+    // Side-held mount: bottom-edge centre offset laterally by +xCm (+14.8 cm on left, -14.8 cm on right)
+    float xM = PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT * 0.01f;
+    CHECK_NEAR(pL.position.x, -0.15f + xM, 1e-4f);
+    CHECK_NEAR(pR.position.x,  0.15f - xM, 1e-4f);
     // Exact horizontal mirror: X is negated, Y and Z are identical
     CHECK_NEAR(pL.position.x, -pR.position.x, 1e-4f);
     CHECK_NEAR(pL.position.y,  pR.position.y, 1e-4f);
     CHECK_NEAR(pL.position.z,  pR.position.z, 1e-4f);
 
-    // 1. Identity aim pose (thumb-web / 虎口 plane in OpenXR AIM space):
-    // Bottom edge sits at aim (0, +3.0 cm, +2.0 cm), extending forward. Normal tilts 20 deg
-    // from aim +Y toward +Z: n = (0, cos20, sin20); text-up points forward-up:
-    // u = (0, sin20, -cos20); no roll: r = (1, 0, 0).
-    // Centre = bottom + (H/2) * u = (0, +5.565 cm, -5.048 cm).
+    // 1. Identity grip pose (side-held tablet plane in controller GRIP space):
+    // Bottom edge sits at grip (+14.8 cm, +0.2 cm, -0.1 cm) for left hand (nearest edge +4.8 cm).
+    // Normal tilts 42 deg from grip +Y toward +Z: n = (0, cos42, sin42); text-up points
+    // forward-up: u = (0, sin42, -cos42); no roll: r = (1, 0, 0).
     float tiltRad = PALETTE_MOUNT_TILT_DEG_DEFAULT * (float)M_PI / 180.0f;
     float bottomYM = PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT * 0.01f;
     float bottomZM = PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT * 0.01f;
@@ -82,10 +86,11 @@ static void testHandMountPoseAndRightHandMirror(void) {
     float centerZLocal = bottomZM - halfH * cosf(tiltRad);
     CHECK_NEAR(PALETTE_W_M, 0.20f, 1e-5f);
     CHECK_NEAR(PALETTE_H_M, 0.15f, 1e-5f);
-    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT, 0.0f, 1e-4f);
-    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT, 3.0f, 1e-4f);
-    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT, 2.0f, 1e-4f);
-    CHECK_NEAR(PALETTE_MOUNT_TILT_DEG_DEFAULT, 20.0f, 1e-4f);
+    CHECK_NEAR(PALETTE_HAND_CLEARANCE_M, 0.015f, 1e-5f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT, 14.8f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT, 0.2f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT, -0.1f, 1e-4f);
+    CHECK_NEAR(PALETTE_MOUNT_TILT_DEG_DEFAULT, 42.0f, 1e-4f);
     CHECK_NEAR(PALETTE_MOUNT_SCALE_DEFAULT, 1.0f, 1e-4f);
     CHECK_NEAR(pL.position.y, -0.25f + centerYLocal, 1e-4f);
     CHECK_NEAR(pL.position.z, -0.45f + centerZLocal, 1e-4f);
@@ -96,7 +101,7 @@ static void testHandMountPoseAndRightHandMirror(void) {
     Vec3 rId = quatRotate(pL.orientation, xLocal);
     Vec3 uId = quatRotate(pL.orientation, yLocal);
     Vec3 nId = quatRotate(pL.orientation, zLocal);
-    // No roll: right = aim +X for both left and right hands (text reads left-to-right)
+    // No roll: right = grip +X for both left and right hands (text reads left-to-right)
     Vec3 rRight = quatRotate(pR.orientation, xLocal);
     CHECK_NEAR(rId.x, 1.0f, 1e-4f);
     CHECK_NEAR(rId.y, 0.0f, 1e-4f);
@@ -111,23 +116,23 @@ static void testHandMountPoseAndRightHandMirror(void) {
     CHECK_NEAR(nId.y, cosf(tiltRad), 1e-4f);
     CHECK_NEAR(nId.z, sinf(tiltRad), 1e-4f);
 
-    // Verify bottom edge sits exactly at aim-frame (0, +0.030, +0.020) m
+    // Verify bottom edge sits exactly at grip-frame (+0.148, +0.002, -0.001) m
     float botX = pL.position.x - halfH * uId.x;
     float botY = pL.position.y - halfH * uId.y;
     float botZ = pL.position.z - halfH * uId.z;
-    CHECK_NEAR(botX, -0.15f, 1e-4f);
-    CHECK_NEAR(botY, -0.25f + 0.030f, 1e-4f);
-    CHECK_NEAR(botZ, -0.45f + 0.020f, 1e-4f);
+    CHECK_NEAR(botX, -0.15f + xM, 1e-4f);
+    CHECK_NEAR(botY, -0.25f + bottomYM, 1e-4f);
+    CHECK_NEAR(botZ, -0.45f + bottomZM, 1e-4f);
 
     // 2. Yaw +90 deg grip pose (controller pointing along -X):
-    // Local (0, cy, cz) rotates to (+cz, cy, 0); normal (0, cos20, sin20) rotates to (+sin20, cos20, 0).
+    // Local (xM, cy, cz) rotates to (+cz, cy, -xM); normal (0, cos42, sin42) rotates to (+sin42, cos42, 0).
     Vec3 up = { 0.0f, 1.0f, 0.0f };
     XrPosef yaw90Grip = identityPose(-0.10f, -0.20f, -0.50f);
     yaw90Grip.orientation = axisAngleQuat(up, (float)M_PI * 0.5f);
     XrPosef pYaw90 = paletteComputeHandPose(yaw90Grip, head, 0, NULL, NULL, 0.0f);
     CHECK_NEAR(pYaw90.position.x, -0.10f + centerZLocal, 1e-4f);
     CHECK_NEAR(pYaw90.position.y, -0.20f + centerYLocal, 1e-4f);
-    CHECK_NEAR(pYaw90.position.z, -0.50f, 1e-4f);
+    CHECK_NEAR(pYaw90.position.z, -0.50f - xM, 1e-4f);
     Vec3 nYaw90 = quatRotate(pYaw90.orientation, zLocal);
     Vec3 uYaw90 = quatRotate(pYaw90.orientation, yLocal);
     CHECK_NEAR(nYaw90.x, sinf(tiltRad), 1e-4f);
@@ -144,11 +149,11 @@ static void testHandMountPoseAndRightHandMirror(void) {
     XrPosef pitchUp45 = identityPose(0.0f, -0.20f, -0.45f);
     pitchUp45.orientation = axisAngleQuat(localX, deg45);
     XrPosef pUp45 = paletteComputeHandPose(pitchUp45, head, 0, NULL, NULL, 0.0f);
-    CHECK_NEAR(pUp45.position.x, 0.0f, 1e-4f);
+    CHECK_NEAR(pUp45.position.x, xM, 1e-4f);
     CHECK_NEAR(pUp45.position.y, -0.20f + centerYLocal * cosf(deg45) - centerZLocal * sinf(deg45), 1e-4f);
     CHECK_NEAR(pUp45.position.z, -0.45f + centerYLocal * sinf(deg45) + centerZLocal * cosf(deg45), 1e-4f);
     Vec3 nUp45 = quatRotate(pUp45.orientation, zLocal);
-    float tiltUpRad = tiltRad + deg45; // 20 + 45 = 65 deg from +Y toward +Z
+    float tiltUpRad = tiltRad + deg45; // 42 + 45 = 87 deg from +Y toward +Z
     CHECK_NEAR(nUp45.x, 0.0f, 1e-4f);
     CHECK_NEAR(nUp45.y, cosf(tiltUpRad), 1e-4f);
     CHECK_NEAR(nUp45.z, sinf(tiltUpRad), 1e-4f);
@@ -156,7 +161,7 @@ static void testHandMountPoseAndRightHandMirror(void) {
     XrPosef pitchFwd45 = identityPose(0.0f, -0.20f, -0.45f);
     pitchFwd45.orientation = axisAngleQuat(localX, -deg45);
     XrPosef pFwd45 = paletteComputeHandPose(pitchFwd45, head, 0, NULL, NULL, 0.0f);
-    CHECK_NEAR(pFwd45.position.x, 0.0f, 1e-4f);
+    CHECK_NEAR(pFwd45.position.x, xM, 1e-4f);
     CHECK_NEAR(pFwd45.position.y, -0.20f + centerYLocal * cosf(deg45) + centerZLocal * sinf(deg45), 1e-4f);
     CHECK_NEAR(pFwd45.position.z, -0.45f - centerYLocal * sinf(deg45) + centerZLocal * cosf(deg45), 1e-4f);
     Vec3 nFwd45 = quatRotate(pFwd45.orientation, zLocal);
@@ -1917,22 +1922,26 @@ static void testMountParamsGeometryParsingAndClamping(void) {
     Vec3 yLocal = { 0.0f, 1.0f, 0.0f };
     Vec3 zLocal = { 0.0f, 0.0f, 1.0f };
 
-    // 1. Identity aim with default params -> expected centre and normal
+    // 1. Identity grip with default params -> expected side-held centre and normal
     PaletteMountParams def = paletteDefaultMountParams();
     XrPosef pDef = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &def);
+    float defTiltRad = PALETTE_MOUNT_TILT_DEG_DEFAULT * (float)M_PI / 180.0f;
+    float defX = PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT * 0.01f;
+    float defY = PALETTE_MOUNT_BOTTOM_Y_CM_DEFAULT * 0.01f;
+    float defZ = PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT * 0.01f;
     float rad20 = 20.0f * (float)M_PI / 180.0f;
-    CHECK_NEAR(pDef.position.x, 0.0f, 1e-5f);
-    CHECK_NEAR(pDef.position.y, 0.030f + 0.075f * sinf(rad20), 1e-5f);
-    CHECK_NEAR(pDef.position.z, 0.020f - 0.075f * cosf(rad20), 1e-5f);
+    CHECK_NEAR(pDef.position.x, defX, 1e-5f);
+    CHECK_NEAR(pDef.position.y, defY + 0.075f * sinf(defTiltRad), 1e-5f);
+    CHECK_NEAR(pDef.position.z, defZ - 0.075f * cosf(defTiltRad), 1e-5f);
     Vec3 nDef = quatRotate(pDef.orientation, zLocal);
     Vec3 uDef = quatRotate(pDef.orientation, yLocal);
     Vec3 rDef = quatRotate(pDef.orientation, xLocal);
     CHECK_NEAR(nDef.x, 0.0f, 1e-5f);
-    CHECK_NEAR(nDef.y, cosf(rad20), 1e-5f);
-    CHECK_NEAR(nDef.z, sinf(rad20), 1e-5f);
+    CHECK_NEAR(nDef.y, cosf(defTiltRad), 1e-5f);
+    CHECK_NEAR(nDef.z, sinf(defTiltRad), 1e-5f);
     CHECK_NEAR(uDef.x, 0.0f, 1e-5f);
-    CHECK_NEAR(uDef.y, sinf(rad20), 1e-5f);
-    CHECK_NEAR(uDef.z, -cosf(rad20), 1e-5f);
+    CHECK_NEAR(uDef.y, sinf(defTiltRad), 1e-5f);
+    CHECK_NEAR(uDef.z, -cosf(defTiltRad), 1e-5f);
     CHECK_NEAR(rDef.x, 1.0f, 1e-5f);
     CHECK_NEAR(rDef.y, 0.0f, 1e-5f);
     CHECK_NEAR(rDef.z, 0.0f, 1e-5f);
@@ -1951,11 +1960,11 @@ static void testMountParamsGeometryParsingAndClamping(void) {
     CHECK_NEAR(uUp.y, 1.0f, 1e-5f);
     CHECK_NEAR(uUp.z, 0.0f, 1e-5f);
     CHECK_NEAR(rUp.x, 1.0f, 1e-5f);
-    CHECK_NEAR(pUp.position.x, 0.0f, 1e-5f);
-    CHECK_NEAR(pUp.position.y, 0.030f + 0.075f, 1e-5f);
-    CHECK_NEAR(pUp.position.z, 0.020f, 1e-5f);
+    CHECK_NEAR(pUp.position.x, defX, 1e-5f);
+    CHECK_NEAR(pUp.position.y, defY + 0.075f, 1e-5f);
+    CHECK_NEAR(pUp.position.z, defZ, 1e-5f);
 
-    // 3. tilt = 0 deg lies flat on top of fist (+Y normal, -Z up)
+    // 3. tilt = 0 deg lies flat (+Y normal, -Z up)
     PaletteMountParams flat = def;
     flat.tiltDeg = 0.0f;
     XrPosef pFlat = paletteComputeHandBasePoseWithParams(idGrip, 0, 0, &flat);
@@ -1967,8 +1976,8 @@ static void testMountParamsGeometryParsingAndClamping(void) {
     CHECK_NEAR(uFlat.x, 0.0f, 1e-5f);
     CHECK_NEAR(uFlat.y, 0.0f, 1e-5f);
     CHECK_NEAR(uFlat.z, -1.0f, 1e-5f);
-    CHECK_NEAR(pFlat.position.y, 0.030f, 1e-5f);
-    CHECK_NEAR(pFlat.position.z, 0.020f - 0.075f, 1e-5f);
+    CHECK_NEAR(pFlat.position.y, defY, 1e-5f);
+    CHECK_NEAR(pFlat.position.z, defZ - 0.075f, 1e-5f);
 
     // 4. sizeScale and xCm: bottom edge stays anchored, right hand mirrors xCm, ray hit uses scaled size
     PaletteMountParams scaled = { 6.0f, -3.0f, 20.0f, 1.25f, 2.5f };
@@ -1994,14 +2003,14 @@ static void testMountParamsGeometryParsingAndClamping(void) {
     paletteRayHit(&st, panel, aimToward(eye, (Vec3){ 0.128f, 0.0f, -0.50f }), 0xF, &hit);
     CHECK(hit.zone == PALETTE_HIT_NONE);
 
-    // 5. String parsing: valid 4-field & 5-field (with spaces)
+    // 5. String parsing: valid 4-field (defaults xCm) & 5-field (with spaces)
     PaletteMountParams p;
     CHECK(paletteParseMountParams("3.0,2.0,20,1.0", &p) == 1);
     CHECK_NEAR(p.bottomYCm, 3.0f, 1e-4f);
     CHECK_NEAR(p.bottomZCm, 2.0f, 1e-4f);
     CHECK_NEAR(p.tiltDeg, 20.0f, 1e-4f);
     CHECK_NEAR(p.sizeScale, 1.0f, 1e-4f);
-    CHECK_NEAR(p.xCm, 0.0f, 1e-4f);
+    CHECK_NEAR(p.xCm, PALETTE_MOUNT_BOTTOM_X_CM_DEFAULT, 1e-4f);
 
     CHECK(paletteParseMountParams(" 6.5 , -3.25 , 35 , 1.25 , -2.5 ", &p) == 1);
     CHECK_NEAR(p.bottomYCm, 6.5f, 1e-4f);
@@ -2010,20 +2019,20 @@ static void testMountParamsGeometryParsingAndClamping(void) {
     CHECK_NEAR(p.sizeScale, 1.25f, 1e-4f);
     CHECK_NEAR(p.xCm, -2.5f, 1e-4f);
 
-    // 6. Clamping to sane ranges: y -5..30, z -30..15, tilt -30..120, scale 0.5..1.5, x -10..10
-    CHECK(paletteParseMountParams("50,-80,180,3.0,25", &p) == 1);
+    // 6. Clamping to sane ranges: y -5..30, z -30..15, tilt -30..120, scale 0.5..1.5, x -25..25
+    CHECK(paletteParseMountParams("50,-80,180,3.0,40", &p) == 1);
     CHECK_NEAR(p.bottomYCm, 30.0f, 1e-4f);
     CHECK_NEAR(p.bottomZCm, -30.0f, 1e-4f);
     CHECK_NEAR(p.tiltDeg, 120.0f, 1e-4f);
     CHECK_NEAR(p.sizeScale, 1.5f, 1e-4f);
-    CHECK_NEAR(p.xCm, 10.0f, 1e-4f);
+    CHECK_NEAR(p.xCm, 25.0f, 1e-4f);
 
-    CHECK(paletteParseMountParams("-20,50,-60,0.1,-25", &p) == 1);
+    CHECK(paletteParseMountParams("-20,50,-60,0.1,-40", &p) == 1);
     CHECK_NEAR(p.bottomYCm, -5.0f, 1e-4f);
     CHECK_NEAR(p.bottomZCm, 15.0f, 1e-4f);
     CHECK_NEAR(p.tiltDeg, -30.0f, 1e-4f);
     CHECK_NEAR(p.sizeScale, 0.5f, 1e-4f);
-    CHECK_NEAR(p.xCm, -10.0f, 1e-4f);
+    CHECK_NEAR(p.xCm, -25.0f, 1e-4f);
 
     // 7. Partial strings -> rejected (returns 0) and falls back cleanly to built-in default
     const char* partials[] = {
@@ -2214,12 +2223,13 @@ static void testAimMountNaturalHoldAndGripInAim(void) {
         CHECK(topWorld.z < pal.position.z);
         CHECK(botWorld.z <= aim.position.z + 0.030f);
 
-        // In aim local frame: centre and top are strictly forward (-Z), bottom anchored at +2 cm
+        // In grip local frame: centre and top are strictly forward (-Z), bottom anchored at default bottomZ
         XrPosef palInAim = poseInFrame(aim, pal);
         Vec3 uInAim = quatRotate(palInAim.orientation, yLocal);
         CHECK(palInAim.position.z < 0.0f);
         CHECK(uInAim.z < 0.0f);
-        CHECK_NEAR(palInAim.position.z - halfH * uInAim.z, 0.020f, 1e-4f);
+        CHECK_NEAR(palInAim.position.z - halfH * uInAim.z,
+                   PALETTE_MOUNT_BOTTOM_Z_CM_DEFAULT * 0.01f, 1e-4f);
         CHECK(palInAim.position.z + halfH * uInAim.z < palInAim.position.z);
     }
 
@@ -3393,6 +3403,198 @@ static void testDockPressScrubAndTap(void) {
     CHECK(pout.clickPy < 0.0f);
 }
 
+// Samples the hand-mounted palette+dock card rectangles against the swept bounding
+// volumes of BOTH the hand (all non-hold poses, and hold-pose non-pinching body) and
+// the bundled controller model (models/controller.room), for BOTH handedness mirrors,
+// asserting zero intersection and >= PALETTE_HAND_CLEARANCE_M (1.5 cm). Also verifies
+// chest-height ergonomics, near-ray/poke reachability, and unchanged pinned/far-pin poses.
+static void testPaletteClearedOfHandAndControllerSweptVolumes(void) {
+    FILE* f = fopen("../../main/assets/models/controller.room", "rb");
+    CHECK(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char* raw = (unsigned char*)malloc((size_t)sz);
+    CHECK(raw != NULL);
+    CHECK((long)fread(raw, 1, (size_t)sz, f) == sz);
+    fclose(f);
+
+    RoomMeshInfo info;
+    CHECK(roomMeshParse(raw, (size_t)sz, &info) == 1);
+    const float* ctrlVerts = (const float*)(raw + info.vertexOffset);
+
+    XrPosef idGrip = identityPose(0.0f, 0.0f, 0.0f);
+    for (int onRightHand = 0; onRightHand <= 1; onRightHand++) {
+        int leftHand = onRightHand ? 0 : 1;
+        XrPosef palPose = paletteComputeHandBasePose(idGrip, onRightHand, 0);
+
+        // 1. Controller mode: palette + dock clears controller.room swept AABB by >= 1.5 cm
+        HandBounds ctrlBounds;
+        CHECK(handControllerBounds(ctrlVerts, (int)info.vertexCount,
+                                   ROOM_MESH_VERTEX_FLOATS, leftHand, &ctrlBounds) == 1);
+        float dCtrlAabb = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
+                                                    ctrlBounds.lo, ctrlBounds.hi, 48);
+        CHECK(dCtrlAabb > 0.0f);
+        CHECK(dCtrlAabb >= PALETTE_HAND_CLEARANCE_M);
+
+        // Exact per-vertex check against controller.room (including tracking ring)
+        float dockH = PALETTE_H_M * ((float)DOCK_TEX_H / (float)PALETTE_TEX_H);
+        Vec3 palR = quatRotate(palPose.orientation, (Vec3){ 1.0f, 0.0f, 0.0f });
+        Vec3 palU = quatRotate(palPose.orientation, (Vec3){ 0.0f, 1.0f, 0.0f });
+        Vec3 palN = quatRotate(palPose.orientation, (Vec3){ 0.0f, 0.0f, 1.0f });
+        Vec3 palC = { palPose.position.x, palPose.position.y, palPose.position.z };
+        float minCtrlVert = 1e9f;
+        float xSign = leftHand ? -1.0f : 1.0f;
+        for (uint32_t i = 0; i < info.vertexCount; i++) {
+            const float* v = ctrlVerts + i * ROOM_MESH_VERTEX_FLOATS;
+            Vec3 p = { xSign * v[0], v[1], v[2] };
+            Vec3 rel = vecSub(p, palC);
+            float lx = vecDot(rel, palR);
+            float ly = vecDot(rel, palU);
+            float lz = vecDot(rel, palN);
+            float cx = lx < -0.5f * PALETTE_W_M ? -0.5f * PALETTE_W_M
+                    : (lx > 0.5f * PALETTE_W_M ? 0.5f * PALETTE_W_M : lx);
+            float cy = ly < -0.5f * PALETTE_H_M ? -0.5f * PALETTE_H_M
+                    : (ly > 0.5f * PALETTE_H_M + dockH ? 0.5f * PALETTE_H_M + dockH : ly);
+            float dx = lx - cx, dy = ly - cy;
+            float d = sqrtf(dx * dx + dy * dy + lz * lz);
+            if (d < minCtrlVert) {
+                minCtrlVert = d;
+            }
+        }
+        CHECK(minCtrlVert >= PALETTE_HAND_CLEARANCE_M);
+
+        // 2. Hand mode: palette + dock clears swept volume of ALL standard non-hold poses by >= 1.5 cm
+        HandBounds handStdBounds;
+        CHECK(handSweptBounds(leftHand, HAND_SWEPT_STANDARD, &handStdBounds) == 1);
+        float dHandStd = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
+                                                   handStdBounds.lo, handStdBounds.hi, 48);
+        CHECK(dHandStd > 0.0f);
+        CHECK(dHandStd >= PALETTE_HAND_CLEARANCE_M);
+
+        // 3. Hold pose non-pinching body (palm/wrist/ring/little) also clears by >= 1.5 cm
+        HandBounds holdBodyBounds;
+        CHECK(handSweptBounds(leftHand, HAND_SWEPT_HOLD_BODY, &holdBodyBounds) == 1);
+        float dHoldBody = paletteCardDistanceToAabb(palPose, PALETTE_W_M, PALETTE_H_M, 1,
+                                                    holdBodyBounds.lo, holdBodyBounds.hi, 48);
+        CHECK(dHoldBody > 0.0f);
+        CHECK(dHoldBody >= PALETTE_HAND_CLEARANCE_M);
+
+        // 4. Dock strip alone clears the FULL hold pose (incl. pinching thumb/index/middle)
+        //    by >= 1.5 cm (in addition to clearing HAND_SWEPT_STANDARD above)
+        HandBounds handHoldBounds;
+        CHECK(handSweptBounds(leftHand, HAND_SWEPT_HOLD, &handHoldBounds) == 1);
+        XrPosef dockPose = palPose;
+        dockPose.position.x += palU.x * 0.5f * (PALETTE_H_M + dockH);
+        dockPose.position.y += palU.y * 0.5f * (PALETTE_H_M + dockH);
+        dockPose.position.z += palU.z * 0.5f * (PALETTE_H_M + dockH);
+        float dDockHold = paletteCardDistanceToAabb(dockPose, PALETTE_W_M, dockH, 0,
+                                                    handHoldBounds.lo, handHoldBounds.hi, 32);
+        CHECK(dDockHold >= PALETTE_HAND_CLEARANCE_M);
+    }
+    free(raw);
+
+    // 5. Ergonomics at natural chest height: faces eyes (< raise enter 35 deg), comfortable
+    //    distance (~0.45-0.55 m), and right hand is well within near-ray enter threshold (< 30 cm).
+    Vec3 head = { 0.0f, 1.55f, 0.0f };
+    XrPosef leftHeld = identityPose(-0.17f, 1.24f, -0.38f);
+    leftHeld.orientation = axisAngleQuat((Vec3){ 1.0f, 0.0f, 0.0f }, 10.0f * (float)M_PI / 180.0f);
+    XrPosef heldPal = paletteComputeHandBasePose(leftHeld, 0, 0);
+    Vec3 palC = { heldPal.position.x, heldPal.position.y, heldPal.position.z };
+    Vec3 toEye = vecSub(palC, head);
+    float eyeDist = sqrtf(vecDot(toEye, toEye));
+    CHECK(eyeDist >= 0.40f && eyeDist <= 0.58f);
+    CHECK(paletteNormalAngleDeg(heldPal, head) < PALETTE_RAISE_NORM_ENTER_DEG);
+    Vec3 rightAimOrigin = { 0.17f, 1.24f, -0.36f };
+    Vec3 toRight = vecSub(palC, rightAimOrigin);
+    float rightDist = sqrtf(vecDot(toRight, toRight));
+    CHECK(rightDist < PALETTE_NEAR_ENTER_DIST_M);
+
+    // 6. Pinned (0.5 m) and far-pin (2.0 m immersive) placements remain unchanged
+    PaletteState st;
+    paletteInit(&st);
+    XrPosef headPose = identityPose(0.0f, 1.55f, 0.0f);
+    paletteOpenFromBar(&st, headPose, 0, MS(1000));
+    CHECK(st.pinned == 1);
+    Vec3 pinOff = vecSub((Vec3){ st.pinnedPose.position.x, st.pinnedPose.position.y,
+                                 st.pinnedPose.position.z }, head);
+    float pinDist = sqrtf(vecDot(pinOff, pinOff));
+    CHECK_NEAR(pinDist, PALETTE_PIN_DIST_M, 1e-3f);
+    paletteClose(&st, MS(1500));
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    paletteOpenFromBar(&st, headPose, 0, MS(2000));
+    Vec3 farOff = vecSub((Vec3){ st.pinnedPose.position.x, st.pinnedPose.position.y,
+                                 st.pinnedPose.position.z }, head);
+    float farDist = sqrtf(vecDot(farOff, farOff));
+    CHECK_NEAR(farDist, IMMERSIVE_PALETTE_PIN_DIST_M, 1e-3f);
+}
+
+static void testPaletteHoldPosePredicateAndDockPoke(void) {
+    PaletteState st;
+    paletteInit(&st);
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef grip = identityPose(-0.15f, -0.25f, -0.45f);
+    PaletteRenderPose rp;
+
+    // Closed -> neither hand holds
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(100), 1, &rp);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 0);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 1) == 0);
+
+    // Hand-mounted open on left hand -> left holds, right does not
+    paletteOpenFromMenu(&st, head, grip, 1, 0, MS(1000));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1200), 1, &rp);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 1);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 1) == 0);
+
+    // Right-handed mirror -> right holds, left does not
+    paletteSetHand(&st, 1);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 0);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 1) == 1);
+    paletteSetHand(&st, 0);
+
+    // Pinned -> neither hand holds
+    paletteTogglePin(&st, (Vec3){ 0, 0, 0 }, 0, MS(1300));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1400), 1, &rp);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 0);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 1) == 0);
+
+    // Optical hand tracking mode -> never controller-driven hold pose
+    paletteTogglePin(&st, (Vec3){ 0, 0, 0 }, 0, MS(1500));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1800), 1, &rp);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 1);
+    st.handTrackingMode = 1;
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 0);
+    st.handTrackingMode = 0;
+
+    // Closing (fading out) -> immediately releases hold pose
+    paletteClose(&st, MS(1900));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(1950), 1, &rp);
+    CHECK(paletteShouldHoldHandPose(&st, &rp, 0) == 0);
+
+    // Direct poke on the dock strip when dockShown == 1 (works in flat & immersive local playback)
+    paletteInit(&st);
+    paletteSetDebugHandPoke(&st, 1);
+    paletteSetDock(&st, 1, 1);
+    XrPosef pal = identityPose(0.0f, 0.0f, -0.45f);
+    float dockH = paletteDockHeightM(&st);
+    Vec3 hoverDock = { 0.0f, 0.5f * PALETTE_H_M + 0.5f * dockH, -0.45f + 0.02f };
+    Vec3 pressDock = { 0.0f, 0.5f * PALETTE_H_M + 0.5f * dockH, -0.45f - 0.005f };
+    PaletteHit hit;
+    int pressEdge = 0, releaseEdge = 0;
+    CHECK(palettePokeStep(&st, pal, hoverDock, 1, 0xF, 0, 0, MS(2000), &hit, &pressEdge, &releaseEdge) == 1);
+    CHECK(hit.zone == PALETTE_HIT_DOCK);
+    CHECK(hit.py < 0.0f);
+    CHECK(hit.v < 0.0f);
+    CHECK(pressEdge == 0);
+    CHECK(palettePokeStep(&st, pal, pressDock, 1, 0xF, 0, 0, MS(2020), &hit, &pressEdge, &releaseEdge) == 1);
+    CHECK(hit.zone == PALETTE_HIT_DOCK);
+    CHECK(pressEdge == 1);
+    // With dock hidden, poking above top edge does not register
+    paletteSetDock(&st, 0, 0);
+    CHECK(palettePokeStep(&st, pal, hoverDock, 1, 0xF, 0, 0, MS(2050), &hit, &pressEdge, &releaseEdge) == 0);
+}
+
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
     testPaletteFarPin();
@@ -3428,5 +3630,7 @@ int main(void) {
     testPaletteSummon();
     testDockGeometryAndHit();
     testDockPressScrubAndTap();
+    testPaletteClearedOfHandAndControllerSweptVolumes();
+    testPaletteHoldPosePredicateAndDockPoke();
     return checksDone("xr_palette");
 }

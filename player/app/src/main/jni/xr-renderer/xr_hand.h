@@ -64,6 +64,12 @@ typedef struct {
     // The thumb on a rest of its own beside the buttons, which only some
     // controllers have: down on the face, but not on anything it works
     int thumbrestTouch;
+    // 1 while the hand-mounted palette is up on this hand: blends into a
+    // pinch-hold of the card's lower inner corner (thumb pad on the front
+    // face, index and middle curled behind, ring and little relaxed).
+    // Touching/moving the stick or pressing buttons still moves the thumb to
+    // that control; trigger and grip still curl their fingers.
+    int paletteHold;
 } HandInput;
 
 // The pose as a handful of weights, each 0 to 1, which is what is smoothed
@@ -87,9 +93,11 @@ typedef struct {
     float pinch;
     // The grip pressed all the way: the fingers squeeze in a little more
     float squeeze;
+    // How far into the palette edge pinch-hold pose (0 normal, 1 holding)
+    float hold;
 } HandPose;
 
-#define HAND_POSE_FIELDS 9
+#define HAND_POSE_FIELDS 10
 
 // Where the index sits off the trigger and resting on it, as curls
 #define HAND_INDEX_LIFTED 0.0f
@@ -112,6 +120,7 @@ typedef struct {
 #define HAND_TAU_THUMB_S 0.060f
 #define HAND_TAU_PINCH_S 0.050f
 #define HAND_TAU_SQUEEZE_S 0.080f
+#define HAND_TAU_HOLD_S 0.060f
 // A frame longer than this, a hitch or the first after a gap, is taken as
 // this long, so a hand that comes back never jumps through the whole way
 #define HAND_DT_MAX_S 0.1f
@@ -214,5 +223,38 @@ void handModelMatrix(XrPosef grip, int leftHand, float* out16);
 // How opaque a hand that came into view sinceS seconds ago is drawn
 #define HAND_FADE_IN_S 0.12f
 float handFadeIn(float sinceS);
+
+// Axis-aligned bounding volume in the controller grip frame (metres)
+typedef struct {
+    Vec3 lo;
+    Vec3 hi;
+} HandBounds;
+
+// Pose sets for handSweptBounds (in controller grip frame):
+// - HAND_SWEPT_STANDARD: all non-hold controller poses (relaxed, resting, full grip,
+//   point, fist, thumbup, trigger, thumb on stick/lower/upper/menu, thumbrest, notouch)
+// - HAND_SWEPT_ALL: standard poses plus the palette hold pose and hold+control variants
+// - HAND_SWEPT_HOLD_BODY: non-pinching body of the hold pose (wrist/palm, ring, little)
+// - HAND_SWEPT_HOLD: full hold pose alone
+#define HAND_SWEPT_STANDARD  0
+#define HAND_SWEPT_ALL       1
+#define HAND_SWEPT_HOLD_BODY 2
+#define HAND_SWEPT_HOLD      3
+
+// Computes the AABB of a single posed hand in the controller grip frame.
+// When boneMask != 0, only vertices whose primary bone bit (1u << bone) is set
+// are included. Returns 1 on success, 0 on failure.
+int handPoseBounds(int leftHand, const HandAngles* angles, unsigned int boneMask,
+                   HandBounds* out);
+
+// Computes the swept AABB of the hand across poseSet in the controller grip frame.
+// Returns 1 on success, 0 on failure.
+int handSweptBounds(int leftHand, int poseSet, HandBounds* out);
+
+// Computes the AABB of a controller .room mesh (vertex positions at strideFloats)
+// in the controller grip frame (leftHand = 1 mirrors X as controllerModelMatrix does).
+// Returns 1 on success, 0 on failure.
+int handControllerBounds(const float* roomVerts, int vertexCount, int strideFloats,
+                         int leftHand, HandBounds* out);
 
 #endif
