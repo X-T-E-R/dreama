@@ -92,6 +92,7 @@ import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.TmdbUrlValidator
 import com.limelight.local.stream.AndroidPrefsStore
 import com.limelight.local.stream.BitratePreset
+import com.limelight.local.stream.ControllerLook
 import com.limelight.local.stream.CurvatureDisabledReason
 import com.limelight.local.stream.DepthBackendMode
 import com.limelight.local.stream.DepthQualityMode
@@ -1891,6 +1892,21 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             WallSwitch(snapshot.showRay) {
                                 update { StreamSettingsMapper.setShowRay(store, it) }
                             }
+                        }
+                    }
+                    item("controller-look") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_controller_look_title),
+                            sub = stringResource(R.string.settings_controller_look_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    ControllerLook.HAND to stringResource(R.string.settings_controller_look_hand),
+                                    ControllerLook.CONTROLLER to stringResource(R.string.settings_controller_look_controller),
+                                ),
+                                selected = snapshot.controllerLook,
+                                onSelect = { update { StreamSettingsMapper.setControllerLook(store, it) } },
+                            )
                         }
                     }
                     item("pointer-sleep") {

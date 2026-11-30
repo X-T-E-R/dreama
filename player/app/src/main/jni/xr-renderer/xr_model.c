@@ -4,6 +4,10 @@
 // the picture and the panels, so a controller held up in front of the screen
 // is never lost behind it. Only the beam, the dot and what hangs off the head
 // go over it.
+//
+// What it draws at each grip is a hand by default (xr_hand.h), posed from
+// the controller's trigger, grip and thumb, or the bundled controller where
+// the settings ask for it or the hands could not be made.
 #include "xr_renderer.h"
 #include "xr_shaders.h"
 
@@ -76,6 +80,94 @@ static int initModelPass(XrCtx* ctx) {
     return 1;
 }
 
+// The hands' mesh, made here (xr_hand.h) and put into buffers of its own,
+// and their program, the first frame a hand shows. One failure is enough to
+// stop asking, and the bundled controller is drawn from then on.
+static int initHands(XrCtx* ctx) {
+    if (ctx->handsReady) {
+        return 1;
+    }
+    if (ctx->handsFailed) {
+        return 0;
+    }
+    ctx->handsFailed = 1;
+
+    GLuint vs = compileShader(GL_VERTEX_SHADER, HAND_VERTEX_SRC);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, HAND_FRAGMENT_SRC);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) {
+            glDeleteShader(vs);
+        }
+        if (fs != 0) {
+            glDeleteShader(fs);
+        }
+        LOGE("hands: shaders did not compile, the controller is drawn instead");
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glBindAttribLocation(program, 0, "a_position");
+    glBindAttribLocation(program, 1, "a_normal");
+    glBindAttribLocation(program, 2, "a_bones");
+    glBindAttribLocation(program, 3, "a_weightAlpha");
+    glLinkProgram(program);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        LOGE("hands: program link failed, the controller is drawn instead: %s", log);
+        glDeleteProgram(program);
+        return 0;
+    }
+
+    float* vertices = malloc(sizeof(float) * HAND_MESH_VERTS_MAX * HAND_VERTEX_FLOATS);
+    uint16_t* indices = malloc(sizeof(uint16_t) * HAND_MESH_INDICES_MAX);
+    int vertexCount = 0;
+    int indexCount = 0;
+    int built = vertices != NULL && indices != NULL
+            && handMeshBuild(vertices, HAND_MESH_VERTS_MAX, indices, HAND_MESH_INDICES_MAX,
+                             &vertexCount, &indexCount)
+            && vertexCount > 0 && indexCount > 0;
+    if (!built) {
+        free(vertices);
+        free(indices);
+        glDeleteProgram(program);
+        LOGE("hands: the mesh could not be made, the controller is drawn instead");
+        return 0;
+    }
+    glGenBuffers(1, &ctx->handVertexBuffer);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->handVertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vertexCount * HAND_VERTEX_FLOATS * sizeof(float),
+                 vertices, GL_STATIC_DRAW);
+    glGenBuffers(1, &ctx->handIndexBuffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->handIndexBuffer);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint16_t), indices,
+                 GL_STATIC_DRAW);
+    // The other passes draw from client arrays with nothing bound
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    free(vertices);
+    free(indices);
+
+    ctx->handProgram = program;
+    ctx->handViewProjUniform = glGetUniformLocation(program, "u_viewproj");
+    ctx->handMatrixUniform = glGetUniformLocation(program, "u_model");
+    ctx->handBonesUniform = glGetUniformLocation(program, "u_bones");
+    ctx->handEyeUniform = glGetUniformLocation(program, "u_eye");
+    ctx->handAlphaUniform = glGetUniformLocation(program, "u_alpha");
+    ctx->handAlphaCutUniform = glGetUniformLocation(program, "u_alphaCut");
+    ctx->handIndexCount = indexCount;
+    ctx->handsReady = 1;
+    ctx->handsFailed = 0;
+    LOGEV("hands ready: %d vertices, %d triangles, %d bones a hand", vertexCount,
+          indexCount / 3, HAND_BONE_COUNT);
+    return 1;
+}
+
 // Where both eyes are this frame, for the models' own layer. A frame they
 // cannot be placed on keeps the image it has.
 static int locateModelViews(XrCtx* ctx) {
@@ -139,6 +231,119 @@ static void collectModelTimer(XrCtx* ctx) {
 }
 
 
+// The controller's inputs as a hand reads them. The input pass has its own
+// readers; these are the hands' and ask no more of it.
+static int handActionState(XrCtx* ctx, XrAction action, int hand, XrActionType type,
+                           float* outValue) {
+    *outValue = 0.0f;
+    if (action == XR_NULL_HANDLE) {
+        return 0;
+    }
+    XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
+    get.action = action;
+    get.subactionPath = ctx->handPaths[hand];
+    if (type == XR_ACTION_TYPE_FLOAT_INPUT) {
+        XrActionStateFloat state = { XR_TYPE_ACTION_STATE_FLOAT };
+        if (XR_FAILED(xrGetActionStateFloat(ctx->session, &get, &state)) || !state.isActive) {
+            return 0;
+        }
+        *outValue = state.currentState;
+        return 1;
+    }
+    XrActionStateBoolean state = { XR_TYPE_ACTION_STATE_BOOLEAN };
+    if (XR_FAILED(xrGetActionStateBoolean(ctx->session, &get, &state)) || !state.isActive) {
+        return 0;
+    }
+    *outValue = state.currentState ? 1.0f : 0.0f;
+    return 1;
+}
+
+static float handFloat(XrCtx* ctx, XrAction action, int hand) {
+    float value;
+    handActionState(ctx, action, hand, XR_ACTION_TYPE_FLOAT_INPUT, &value);
+    return value;
+}
+
+static int handPressed(XrCtx* ctx, XrAction action, int hand) {
+    float value;
+    return handActionState(ctx, action, hand, XR_ACTION_TYPE_BOOLEAN_INPUT, &value)
+            && value > 0.5f;
+}
+
+// A capacitive sensor: 1 or 0 where this controller's profile took the
+// binding, HAND_TOUCH_UNKNOWN where nothing says
+static int handTouch(XrCtx* ctx, XrAction action, int hand) {
+    float value;
+    if (!ctx->touchBound
+            || !handActionState(ctx, action, hand, XR_ACTION_TYPE_BOOLEAN_INPUT, &value)) {
+        return HAND_TOUCH_UNKNOWN;
+    }
+    return value > 0.5f ? 1 : 0;
+}
+
+// The stick pushed over this far puts the thumb down on it whatever the
+// sensors say
+#define HAND_STICK_PRESS 0.15f
+
+static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
+    in->trigger = handFloat(ctx, ctx->triggerAction, hand);
+    in->grip = handFloat(ctx, ctx->grabAction, hand);
+    in->triggerTouch = handTouch(ctx, ctx->triggerTouchAction, hand);
+    in->thumbTouch = handTouch(ctx, ctx->thumbTouchAction, hand);
+    // Unknown on a controller without a thumb rest, where nothing binds it
+    in->thumbrestTouch = handTouch(ctx, ctx->thumbrestTouchAction, hand);
+    int stick = 0;
+    if (ctx->scrollAction != XR_NULL_HANDLE) {
+        XrActionStateGetInfo get = { XR_TYPE_ACTION_STATE_GET_INFO };
+        get.action = ctx->scrollAction;
+        get.subactionPath = ctx->handPaths[hand];
+        XrActionStateVector2f state = { XR_TYPE_ACTION_STATE_VECTOR2F };
+        if (XR_SUCCEEDED(xrGetActionStateVector2f(ctx->session, &get, &state))
+                && state.isActive) {
+            stick = fabsf(state.currentState.x) > HAND_STICK_PRESS
+                    || fabsf(state.currentState.y) > HAND_STICK_PRESS;
+        }
+    }
+    in->thumbPress = stick || handPressed(ctx, ctx->rightClickAction, hand)
+            || handPressed(ctx, ctx->middleClickAction, hand)
+            || handPressed(ctx, ctx->toggleAction, hand)
+            || (ctx->menuBound && handPressed(ctx, ctx->menuAction, hand));
+}
+
+// One hand's pose this frame: the controller read, the weights smoothed,
+// the joints turned, a straight index laid along the ray, and the bones'
+// skinning matrices the pass draws with
+static void poseHand(XrCtx* ctx, int hand, float dt) {
+    HandInput in;
+    readHandInput(ctx, hand, &in);
+    HandPose target;
+    handPoseTarget(&in, &target);
+    handPoseFilterStep(&ctx->handFilter[hand], &target, dt);
+    const HandPose* pose = &ctx->handFilter[hand].pose;
+
+    HandAngles angles;
+    handPoseAngles(pose, &angles);
+    // The aim against the grip is fixed for a controller, but read with the
+    // grip each frame so a runtime that changes it is followed
+    XrSpaceLocation aim = { XR_TYPE_SPACE_LOCATION };
+    if (ctx->aimSpaces[hand] != XR_NULL_HANDLE
+            && XR_SUCCEEDED(xrLocateSpace(ctx->aimSpaces[hand], ctx->gripSpaces[hand],
+                                          ctx->predictedDisplayTime, &aim))
+            && (aim.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+        Vec3 along = handAimDirection(aim.pose.orientation, hand == HAND_LEFT);
+        handSteerIndex(&angles, pose->index, along, 1.0f);
+    }
+    float world[HAND_BONE_COUNT][16];
+    handPoseBones(&angles, world);
+    handSkinMatrices(world, ctx->handSkin[hand]);
+
+    if (ctx->handShownSince[hand] == 0) {
+        ctx->handShownSince[hand] = ctx->predictedDisplayTime;
+    }
+    double since = (double)(ctx->predictedDisplayTime - ctx->handShownSince[hand]) * 1e-9;
+    ctx->handAlpha[hand] = handFadeIn((float)since);
+}
+
 // Where each hand's grip is this frame, and whether its model shows, read once
 // a frame at the time the frame is shown, the time the eyes are drawn from.
 // The input pass syncs the actions; where it returned before doing so, they
@@ -147,7 +352,11 @@ void updateControllerModels(XrCtx* ctx) {
     int shown[HAND_COUNT] = { 0, 0 };
     int wantModels = ctx->modelOn
             || (ctx->localMedia && paletteShouldShowControllers(&ctx->palette, &ctx->palettePose));
-    int live = wantModels && ctx->modelReady && !ctx->modelPassFailed && ctx->inputReady
+    // Hands unless the setting asks for the controller or they could not be
+    // made, where the controller stands in for them
+    int useHands = !ctx->modelLookController && !ctx->handsFailed;
+    int live = wantModels && (useHands || ctx->modelReady) && !ctx->modelPassFailed
+            && ctx->inputReady
             && ctx->gripAction != XR_NULL_HANDLE && !ctx->passthrough && ctx->shouldRender
             && ctx->sessionState == XR_SESSION_STATE_FOCUSED
             && ctx->splash.phase == SPLASH_GONE;
@@ -186,74 +395,125 @@ void updateControllerModels(XrCtx* ctx) {
         }
     }
 
+    // The hands' poses, smoothed over the time between the frames shown. A
+    // hand that goes lands on its pose and fades in again when it is back.
+    float dt = 0.0f;
+    if (live && ctx->handLastTime != 0 && ctx->predictedDisplayTime > ctx->handLastTime) {
+        dt = (float)((double)(ctx->predictedDisplayTime - ctx->handLastTime) * 1e-9);
+    }
+    ctx->handLastTime = live ? ctx->predictedDisplayTime : 0;
+    for (int h = 0; h < HAND_COUNT; h++) {
+        if (useHands && shown[h]) {
+            poseHand(ctx, h, dt);
+        }
+        else {
+            ctx->handFilter[h].valid = 0;
+            ctx->handShownSince[h] = 0;
+        }
+    }
+
     for (int h = 0; h < HAND_COUNT; h++) {
         ctx->modelShown[h] = shown[h];
     }
     ctx->modelsShowing = shown[HAND_LEFT] || shown[HAND_RIGHT];
+    ctx->handsDrawn = useHands && ctx->modelsShowing;
     // An image left from before the models went is not shown when they come
     // back: the pass draws a fresh one first
     if (!ctx->modelsShowing) {
         ctx->modelRendered = 0;
     }
     int said = shown[HAND_LEFT] | (shown[HAND_RIGHT] << 1);
+    if (said != 0 && useHands) {
+        said |= 4;
+    }
     if (said != ctx->modelsSaid) {
         ctx->modelsSaid = said;
-        LOGI("controller models: left %s, right %s", shown[HAND_LEFT] ? "drawn" : "not drawn",
-             shown[HAND_RIGHT] ? "drawn" : "not drawn");
+        LOGI("controller models: left %s, right %s, as %s",
+             shown[HAND_LEFT] ? "drawn" : "not drawn",
+             shown[HAND_RIGHT] ? "drawn" : "not drawn", useHands ? "hands" : "controllers");
     }
 }
 
-// The models' own pass, every display frame one shows, picture or not: a
-// controller moves on its own, and the compositor only moves an image with
-// the head. Queued after the warp, so the picture never waits on it. Both
-// eyes, each model at its grip, over a clear to nothing, with a depth buffer
-// of its own so a hand crossed in front of the other hides it.
-void renderControllerModels(XrCtx* ctx) {
-    if (ctx->modelPassReady && ctx->timerSupported) {
-        collectModelTimer(ctx);
-    }
-    if (!ctx->modelsShowing || !initModelPass(ctx) || !locateModelViews(ctx)) {
-        return;
-    }
-    uint32_t index = 0;
-    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
-    if (!checkXr(xrAcquireSwapchainImage(ctx->modelSwapchain, &acquire, &index),
-                 "acquire controller model image")) {
-        return;
-    }
-    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
-    wait.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(ctx->modelSwapchain, &wait);
-
-    // Opened with the image in hand, as the room's is
-    int timing = ctx->timerSupported && !ctx->captureRequested && !ctx->gpuTimerActive
-            && !ctx->modelTimerPending[ctx->modelTimerSlot];
-    if (timing) {
-        pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->modelTimerQueries[ctx->modelTimerSlot]);
-        ctx->gpuTimerActive = 1;
-        ctx->modelTimerFrameSeq[ctx->modelTimerSlot] = ctx->renderFrameSeq;
-    }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
-                           ctx->modelImages[index].image, 0);
-    if (!ctx->modelRendered) {
-        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE) {
-            LOGE("controller model framebuffer incomplete: 0x%x", status);
+// Both hands into the pass's image for one eye: their depth first and then
+// their colour over it, so each pixel shows only the nearest skin and a hand
+// reads as one translucent surface rather than its fingers through each
+// other. The depth pass leaves out the faded wrist, which would otherwise
+// cut a hole in the other hand behind it. Premultiplied, as the layer is
+// composed.
+static void drawHandsForEye(XrCtx* ctx, const float* models) {
+    for (int pass = 0; pass < 2; pass++) {
+        GLboolean colour = pass == 1 ? GL_TRUE : GL_FALSE;
+        glColorMask(colour, colour, colour, colour);
+        glDepthMask(pass == 0 ? GL_TRUE : GL_FALSE);
+        glDepthFunc(pass == 0 ? GL_LESS : GL_LEQUAL);
+        glUniform1f(ctx->handAlphaCutUniform, pass == 0 ? HAND_DEPTH_ALPHA_CUT : 0.0f);
+        for (int h = 0; h < HAND_COUNT; h++) {
+            if (!ctx->modelShown[h] || ctx->handAlpha[h] <= 0.0f) {
+                continue;
+            }
+            // The left hand is the right one mirrored, which turns its
+            // triangles the other way round
+            glFrontFace(h == HAND_LEFT ? GL_CW : GL_CCW);
+            glUniformMatrix4fv(ctx->handMatrixUniform, 1, GL_FALSE, models + h * 16);
+            glUniformMatrix4fv(ctx->handBonesUniform, HAND_BONE_COUNT, GL_FALSE,
+                               &ctx->handSkin[h][0][0]);
+            glUniform1f(ctx->handAlphaUniform, ctx->handAlpha[h]);
+            glDrawElements(GL_TRIANGLES, (GLsizei)ctx->handIndexCount, GL_UNSIGNED_SHORT,
+                           (const void*)0);
         }
     }
-    // Colours as authored, already gamma encoded, like the room's
-    if (ctx->srgbWriteControl) {
-        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
-    }
-    // Nothing but the models, so the layer shows through everywhere else.
-    // They write an alpha of one, which is premultiplied as it stands.
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClearDepthf(1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glEnable(GL_DEPTH_TEST);
+}
 
+static void drawHands(XrCtx* ctx) {
+    float models[HAND_COUNT * 16];
+    for (int h = 0; h < HAND_COUNT; h++) {
+        if (ctx->modelShown[h]) {
+            handModelMatrix(ctx->modelGrip[h], h == HAND_LEFT, models + h * 16);
+        }
+    }
+    glUseProgram(ctx->handProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, ctx->handVertexBuffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->handIndexBuffer);
+    // Position, normal, the two bones, the first one's weight and the alpha
+    GLsizei stride = HAND_VERTEX_FLOATS * sizeof(float);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (const void*)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (const void*)(3 * sizeof(float)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, (const void*)(6 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, (const void*)(8 * sizeof(float)));
+    glEnableVertexAttribArray(3);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    for (int eye = 0; eye < ROOM_EYES; eye++) {
+        glViewport(eye * ctx->modelEyeWidth, 0, ctx->modelEyeWidth, ctx->modelEyeHeight);
+        float proj[16];
+        float view[16];
+        float viewProj[16];
+        projectionFromFov(proj, ctx->modelViews[eye].fov, ROOM_NEAR_M, ROOM_FAR_MIN_M);
+        viewFromPose(view, ctx->modelViews[eye].pose);
+        matMul(viewProj, proj, view);
+        glUniformMatrix4fv(ctx->handViewProjUniform, 1, GL_FALSE, viewProj);
+        XrVector3f eyeAt = ctx->modelViews[eye].pose.position;
+        glUniform3f(ctx->handEyeUniform, eyeAt.x, eyeAt.y, eyeAt.z);
+        drawHandsForEye(ctx, models);
+    }
+    // Back as the controller's draw leaves things, but for the attribute
+    // arrays past the first two, which the caller turns off
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glFrontFace(GL_CCW);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDisableVertexAttribArray(3);
+}
+
+// The bundled controller at each grip, both eyes
+static void drawControllers(XrCtx* ctx) {
     float models[HAND_COUNT][16];
     for (int h = 0; h < HAND_COUNT; h++) {
         if (ctx->modelShown[h]) {
@@ -291,6 +551,70 @@ void renderControllerModels(XrCtx* ctx) {
             glDrawElements(GL_TRIANGLES, (GLsizei)ctx->modelIndexCount, GL_UNSIGNED_INT,
                            (const void*)0);
         }
+    }
+}
+
+// The models' own pass, every display frame one shows, picture or not: a
+// controller moves on its own, and the compositor only moves an image with
+// the head. Queued after the warp, so the picture never waits on it. Both
+// eyes, each model at its grip, over a clear to nothing, with a depth buffer
+// of its own so a hand crossed in front of the other hides it.
+void renderControllerModels(XrCtx* ctx) {
+    if (ctx->modelPassReady && ctx->timerSupported) {
+        collectModelTimer(ctx);
+    }
+    if (!ctx->modelsShowing || !initModelPass(ctx) || !locateModelViews(ctx)) {
+        return;
+    }
+    // Hands where they are wanted and could be made, else the controller
+    int hands = ctx->handsDrawn && initHands(ctx);
+    if (!hands && !ctx->modelReady) {
+        return;
+    }
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
+    if (!checkXr(xrAcquireSwapchainImage(ctx->modelSwapchain, &acquire, &index),
+                 "acquire controller model image")) {
+        return;
+    }
+    XrSwapchainImageWaitInfo wait = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+    wait.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(ctx->modelSwapchain, &wait);
+
+    // Opened with the image in hand, as the room's is
+    int timing = ctx->timerSupported && !ctx->captureRequested && !ctx->gpuTimerActive
+            && !ctx->modelTimerPending[ctx->modelTimerSlot];
+    if (timing) {
+        pfnBeginQuery(GL_TIME_ELAPSED_EXT, ctx->modelTimerQueries[ctx->modelTimerSlot]);
+        ctx->gpuTimerActive = 1;
+        ctx->modelTimerFrameSeq[ctx->modelTimerSlot] = ctx->renderFrameSeq;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->modelFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           ctx->modelImages[index].image, 0);
+    if (!ctx->modelRendered) {
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            LOGE("controller model framebuffer incomplete: 0x%x", status);
+        }
+    }
+    // Colours as authored, already gamma encoded, like the room's
+    if (ctx->srgbWriteControl) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+    // Nothing but the models, so the layer shows through everywhere else.
+    // The controller writes an alpha of one, which is premultiplied as it
+    // stands, and the hands write theirs premultiplied.
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClearDepthf(1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    if (hands) {
+        drawHands(ctx);
+    }
+    else {
+        drawControllers(ctx);
     }
 
     if (timing) {
@@ -371,4 +695,18 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetControllerModel(JNIEnv* env
     }
     ctx->modelOn = on ? 1 : 0;
     LOGEV("controller model %s at the start of the session", on ? "on" : "off");
+}
+
+// What the model is drawn as, a hand at each grip or the bundled controller,
+// from the settings. Handed down before the first frame.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetControllerLook(JNIEnv* env, jobject thiz,
+                                                                     jlong handle,
+                                                                     jboolean hands) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->modelLookController = hands ? 0 : 1;
+    LOGEV("controller model drawn as %s", hands ? "hands" : "the controller");
 }
