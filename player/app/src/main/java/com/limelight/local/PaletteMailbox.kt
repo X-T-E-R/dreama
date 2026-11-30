@@ -26,6 +26,8 @@ class PaletteDrainedInput {
     @JvmField var screenDimsSaved: Boolean = false
     @JvmField var savedFovDeg: Float = 0f
     @JvmField var savedDistM: Float = 0f
+    // The nominal width saved with them (metres; 0 for none: the width they show)
+    @JvmField var savedNominalWidthM: Float = 0f
 }
 
 /**
@@ -37,7 +39,7 @@ class PaletteDrainedInput {
  */
 fun applyDrainedPaletteInput(palette: PaletteController, d: PaletteDrainedInput): PaletteActionResult? {
     if (d.screenDimsSaved) {
-        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM)
+        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM, d.savedNominalWidthM)
     }
     if (!d.inputFresh) {
         return null
@@ -88,15 +90,19 @@ class PaletteInputMailbox {
     private val pendingPageSteps = AtomicInteger(0)
     private val continuousDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
-    // The screen adjust's last saved size and distance not yet drained, or NO_DIMS
+    // The screen adjust's last saved size and distance not yet drained, or NO_DIMS, and the
+    // nominal width saved with them (written first, read after: see drainOnWorker)
     private val pendingSavedDims = AtomicLong(NO_DIMS)
+    private val pendingSavedNominalW = AtomicInteger(0)
 
     /**
      * Called on the XR render thread when a screen adjust is saved, before that frame's palette
      * input is offered: whatever drain sees the input sees these with it, and applies them first.
      * Returns `true` iff the caller should post its drain Runnable to the worker.
      */
-    fun offerSavedScreenDims(fovDeg: Float, distM: Float): Boolean {
+    @JvmOverloads
+    fun offerSavedScreenDims(fovDeg: Float, distM: Float, nominalWidthM: Float = 0f): Boolean {
+        pendingSavedNominalW.set(java.lang.Float.floatToRawIntBits(nominalWidthM))
         pendingSavedDims.set(packCoords(fovDeg, distM))
         return drainScheduled.compareAndSet(false, true)
     }
@@ -186,6 +192,10 @@ class PaletteInputMailbox {
         if (hasDims) {
             out.savedFovDeg = unpackX(dims)
             out.savedDistM = unpackY(dims)
+            // Written ahead of the dimensions, so it is theirs (or, with a save landing in
+            // between, the next one's, which comes in the next drain with its own dimensions and
+            // sets it right; syncExternalScreen keeps none that does not fit what is shown)
+            out.savedNominalWidthM = java.lang.Float.intBitsToFloat(pendingSavedNominalW.get())
         }
         out.inputFresh = hasInput
         if (!hasInput) {

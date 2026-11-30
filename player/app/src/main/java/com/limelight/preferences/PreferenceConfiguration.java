@@ -76,6 +76,10 @@ public class PreferenceConfiguration {
     // The same two in centimetres, written beside them (ScreenReadout.localCentimetres)
     public static final String VR_LOCAL_DISTANCE_CM_PREF_STRING = "vr_local_distance_cm";
     public static final String VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING = "vr_local_screen_size_cm";
+    // The local screen's nominal width in millimetres (ScreenReadout.nominalWidthFor): what a
+    // distance change keeps, so a screen pushed out past 12 deg comes back to the angle it had.
+    // Absent in saves from before it was kept: the width stored above stands for it.
+    public static final String VR_LOCAL_NOMINAL_WIDTH_MM_PREF_STRING = "vr_local_nominal_width_mm";
     public static final String VR_CURVATURE_PREF_STRING = "seekbar_vr_curvature";
     public static final String VR_SCREEN_FACE_VIEWER_PREF_STRING = "checkbox_vr_screen_face_viewer";
     public static final String VR_TRIGGER_SCREEN_ADJUST_PREF_STRING = "checkbox_vr_trigger_screen_adjust";
@@ -387,6 +391,8 @@ public class PreferenceConfiguration {
     // The same in centimetres, what local playback places the screen at
     public int vrLocalDistanceCm;
     public int vrLocalScreenSizeCm;
+    // The nominal width stored with them, in millimetres; 0 for none (the width above stands)
+    public int vrLocalNominalWidthMm;
     // 0 to 100
     public int vrCurvature;
     // G2: Whether the screen tilts in pitch+yaw to face the viewer (default true; false = always vertical)
@@ -828,6 +834,15 @@ public class PreferenceConfiguration {
      */
     public static void saveLocalScreenDimensions(SharedPreferences prefs,
                                                  float fovDeg, float distM) {
+        saveLocalScreenDimensions(prefs, fovDeg, distM, 0.0f);
+    }
+
+    /**
+     * The same, with the nominal width that goes with them (metres; 0 for none: the width they
+     * show), kept where it still fits them (ScreenReadout.nominalWidthFor).
+     */
+    public static void saveLocalScreenDimensions(SharedPreferences prefs,
+                                                 float fovDeg, float distM, float nominalWidthM) {
         float clampedDist = com.limelight.binding.video.ScreenReadout.clampDist(distM);
         float clampedFov = com.limelight.binding.video.ScreenReadout.clampDistFov(fovDeg);
         float flatW = com.limelight.binding.video.ScreenReadout.flatWidthMeters(clampedFov, clampedDist);
@@ -835,6 +850,9 @@ public class PreferenceConfiguration {
         SharedPreferences.Editor editor = prefs.edit();
         com.limelight.local.stream.LocalScreenDims.putDistM(editor, clampedDist);
         com.limelight.local.stream.LocalScreenDims.putSizeM(editor, flatW);
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(editor,
+                com.limelight.binding.video.ScreenReadout.nominalWidthFor(nominalWidthM,
+                        clampedFov, clampedDist));
         editor.apply();
     }
 
@@ -1593,6 +1611,7 @@ public class PreferenceConfiguration {
         config.vrLocalScreenSize = com.limelight.local.stream.LocalScreenDims.sizeDm(prefs, config.vrScreenSize);
         config.vrLocalDistanceCm = com.limelight.local.stream.LocalScreenDims.distCm(prefs, config.vrDistance);
         config.vrLocalScreenSizeCm = com.limelight.local.stream.LocalScreenDims.sizeCm(prefs, config.vrScreenSize);
+        config.vrLocalNominalWidthMm = com.limelight.local.stream.LocalScreenDims.nominalWidthMm(prefs);
         config.vrCurvature = clampCurvature(
                 prefs.getInt(VR_CURVATURE_PREF_STRING, DEFAULT_VR_CURVATURE));
         config.vrScreenFaceViewer = screenFaceViewerOn(prefs);

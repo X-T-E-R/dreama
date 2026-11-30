@@ -857,10 +857,12 @@ static int roomHangsPicture(XrCtx* ctx) {
 // screen since; otherwise the previous dimensions, level with the eye, the way it is now
 // (screenGiantToggle). A room hangs its own picture, so there it is the dimensions alone, as the
 // sliders are.
-static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, float curve) {
+static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, float curve,
+                             float nominalW) {
     if (screenInputStopGlide(&ctx->screenCtrl)) {
         ctx->adjustSnap.valid = 0;
     }
+    ctx->screenNominalW = nominalW;
     float fov = screenClampDistFov(fovDeg);
     float dist = screenClampDist(distM);
     float qCurve = screenQuantizeCurve(curve);
@@ -884,7 +886,8 @@ static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, floa
 }
 
 // Size, distance and curve from the palette's sliders
-static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float curve) {
+static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float curve,
+                                 float nominalW) {
     // A stick adjust's glide still running stops where it is first (the palette's numbers are
     // the ones kept; a palette press during a glide has landed and saved it already, so these
     // numbers were made from the landed screen)
@@ -892,6 +895,7 @@ static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float cu
         ctx->adjustSnap.valid = 0;
     }
     ctx->giantSnap.valid = 0;
+    ctx->screenNominalW = nominalW;
     ScreenPlacementState ps;
     ps.placementValid = ctx->placementValid;
     ps.sliderSeen = ctx->sliderSeen;
@@ -933,6 +937,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->localPending.screenFovDeg = cmd.screenFovDeg;
         ctx->localPending.screenDistM = cmd.screenDistM;
         ctx->localPending.screenCurve = cmd.screenCurve;
+        ctx->localPending.screenNominalW = cmd.screenNominalW;
         ctx->localPending.screenDimsSeq = cmd.screenDimsSeq;
         cmd.hasScreenDims = 0;
     }
@@ -942,6 +947,7 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->localPending.giantFovDeg = cmd.giantFovDeg;
         ctx->localPending.giantDistM = cmd.giantDistM;
         ctx->localPending.giantCurve = cmd.giantCurve;
+        ctx->localPending.giantNominalW = cmd.giantNominalW;
         ctx->localPending.screenGiantSeq = cmd.screenGiantSeq;
         cmd.hasScreenGiant = 0;
     }
@@ -1024,20 +1030,25 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     if (cmd.pendingHaptic > PALETTE_HAPTIC_NONE) {
         ctx->palettePendingHaptic = paletteMergeHaptic(ctx->palettePendingHaptic, cmd.pendingHaptic);
     }
+    if (cmd.hasNominalW) {
+        // Ahead of the placement commands in the batch: theirs, sent later, stand
+        ctx->screenNominalW = cmd.nominalW;
+    }
     if (allowPlacement && (cmd.hasScreenDims || cmd.hasScreenGiant)) {
         // Both in one batch run in the order they were sent, so the later one's numbers stand
         int giantFirst = cmd.hasScreenDims && cmd.hasScreenGiant
                 && screenLocalCmdGiantFirst(cmd.screenDimsSeq, cmd.screenGiantSeq);
         if (cmd.hasScreenGiant && giantFirst) {
             applyScreenGiant(ctx, cmd.screenGiantOn, cmd.giantFovDeg, cmd.giantDistM,
-                             cmd.giantCurve);
+                             cmd.giantCurve, cmd.giantNominalW);
         }
         if (cmd.hasScreenDims) {
-            applyLocalScreenDims(ctx, cmd.screenFovDeg, cmd.screenDistM, cmd.screenCurve);
+            applyLocalScreenDims(ctx, cmd.screenFovDeg, cmd.screenDistM, cmd.screenCurve,
+                                 cmd.screenNominalW);
         }
         if (cmd.hasScreenGiant && !giantFirst) {
             applyScreenGiant(ctx, cmd.screenGiantOn, cmd.giantFovDeg, cmd.giantDistM,
-                             cmd.giantCurve);
+                             cmd.giantCurve, cmd.giantNominalW);
         }
     }
     if (cmd.hasSubtitleState && ctx->localMedia) {
@@ -1416,6 +1427,8 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         ctx->grabRoomPercent = roomStyle > 0 ? roomScreenPercent(ctx, roomStyle) : 0;
         ctx->grabRoomReach = ctx->grabByGaze ? 1.0f : diagonalReach(ctx, u, v);
         ctx->grabMode = GRAB_RESIZE;
+        // A new size, set here: the width it is shown at is the screen's from now on
+        ctx->screenNominalW = 0.0f;
         return;
     }
 
@@ -1814,6 +1827,8 @@ static void releaseInput(XrCtx* ctx, float* out) {
         out[IN_ADJUST_SAVED] = 1.0f;
         out[IN_ADJUST_FOV_TENTHS] = roundf(fovDeg * 10.0f);
         out[IN_ADJUST_DIST_CM] = roundf(distM * 100.0f);
+        ctx->screenNominalW = screenInputNominalWidth(&ctx->screenCtrl);
+        out[IN_ADJUST_NOMINAL_W_MM] = roundf(ctx->screenNominalW * 1000.0f);
         out[IN_ADJUST_INCHES] = (float)screenDiagonalInches(fovDeg, distM);
         out[IN_ADJUST_PRESET] = (float)screenSizePresetIndex(fovDeg);
         LOGEV("depth3d: screen adjust glide landed by focus loss (fov %.1f deg, dist %.2f m)",
@@ -4463,9 +4478,16 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float dist = screenDistanceFrom(ctx->screenPose, distRef);
     in.curDistM = dist;
     in.curFovDeg = screenFovFromPlacement(ctx->screenWidth, dist, ctx->screenRadius, f->curved);
+    in.curNominalWidthM = ctx->screenNominalW;
 
     ScreenInputResult res;
     screenInputStep(&ctx->screenCtrl, &in, &res);
+    if (res.adjustActive || res.adjustGliding || res.adjustSaved || res.adjustUndone
+            || res.adjustSavedInPlace) {
+        // The adjust's own (or, undone, the one from before it); idle frames leave it alone,
+        // so a head walking off the 12 deg edge does not lose a pushed-out screen's width
+        ctx->screenNominalW = res.nominalWidthM;
+    }
     int screenHapticHand = (adjustCtrlHand >= 0 && adjustCtrlHand < HAND_COUNT)
             ? adjustCtrlHand : opH;
     applyUiHaptic(ctx, res.hapticEvent, screenHapticHand, f->now);
@@ -4715,6 +4737,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_ADJUST_AXIS] = (float)res.adjustAxis;
     f->out[IN_ADJUST_FOV_TENTHS] = roundf(res.fovDeg * 10.0f);
     f->out[IN_ADJUST_DIST_CM] = roundf(res.distM * 100.0f);
+    f->out[IN_ADJUST_NOMINAL_W_MM] = roundf(res.nominalWidthM * 1000.0f);
     f->out[IN_ADJUST_INCHES] = (float)res.diagonalInches;
     f->out[IN_ADJUST_PRESET] = (float)res.sizePresetIdx;
     if (res.adjustSavedInPlace && !res.adjustActive && !res.adjustGliding && !res.adjustUndone) {

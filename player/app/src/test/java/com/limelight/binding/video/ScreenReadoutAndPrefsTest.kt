@@ -323,7 +323,8 @@ class ScreenReadoutAndPrefsTest {
         assertEquals(3, XrShared.FACE_REF_VALUES)
         assertEquals(XrShared.IN_POSE_FACE_REF + XrShared.FACE_REF_VALUES, XrShared.IN_POSE_NEAR)
         assertEquals(2, XrShared.NEAR_VALUES)
-        assertEquals(XrShared.IN_POSE_NEAR + XrShared.NEAR_VALUES, XrShared.IN_SLOTS)
+        assertEquals(XrShared.IN_POSE_NEAR + XrShared.NEAR_VALUES, XrShared.IN_ADJUST_NOMINAL_W_MM)
+        assertEquals(XrShared.IN_ADJUST_NOMINAL_W_MM + 1, XrShared.IN_SLOTS)
         assertEquals(256, XrShared.STICK_BADGE_TEX_SIZE)
         assertEquals(1, XrShared.STICK_BADGE_LIMIT_FAR)
         assertEquals(2, XrShared.STICK_BADGE_LIMIT_NEAR)
@@ -402,6 +403,118 @@ class ScreenReadoutAndPrefsTest {
             12.0f,
         )
         assertEquals(refAt3, refAt12, 1e-3f)
+    }
+
+    @Test
+    fun nominalWidthHelpersMatchNativeNumbers() {
+        // The same numbers native testNominalWidthRoundTrip holds (xr_screen_ctrl.c)
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        assertEquals(2.7978f, w0, 1e-4f)
+        val out = FloatArray(2)
+        assertTrue(ScreenReadout.applyDistanceNominal(w0, 3f, 40f, out))
+        assertEquals(40f, out[1], 1e-5f)
+        assertEquals(12f, out[0], 1e-4f)
+        assertFalse(ScreenReadout.applyDistanceNominal(w0, 40f, 3f, out))
+        assertEquals(3f, out[1], 1e-5f)
+        assertEquals(50f, out[0], 1e-3f)
+        assertTrue(ScreenReadout.applyDistanceNominal(w0, 3f, 0.5f, out))
+        assertEquals(110f, out[0], 1e-4f)
+        assertFalse(ScreenReadout.applyDistanceNominal(w0, 0.5f, 3f, out))
+        assertEquals(50f, out[0], 1e-3f)
+        assertEquals(22.6029f, ScreenReadout.fovForNominalWidth(w0, 7f), 2e-3f)
+        assertEquals(12.0088f, ScreenReadout.fovForNominalWidth(w0, 13.3f), 2e-3f)
+        assertEquals(12f, ScreenReadout.fovForNominalWidth(w0, 20f), 1e-4f)
+        assertEquals(86.0061f, ScreenReadout.fovForNominalWidth(w0, 1.5f), 2e-3f)
+        assertEquals(109.9745f, ScreenReadout.fovForNominalWidth(w0, 0.98f), 2e-3f)
+        assertEquals(110f, ScreenReadout.fovForNominalWidth(ScreenReadout.flatWidthMeters(80f, 30f), 3f), 1e-4f)
+        // What a kept width is worth
+        assertEquals(w0, ScreenReadout.nominalWidthFor(0f, 50f, 3f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(-1f, 50f, 3f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(Float.NaN, 50f, 3f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, 12f, 40f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, 12.09f, 39.7f), 1e-5f)
+        assertEquals(ScreenReadout.flatWidthMeters(12f, 40f),
+            ScreenReadout.nominalWidthFor(ScreenReadout.flatWidthMeters(20f, 40f), 12f, 40f), 1e-4f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, 110f, 0.5f), 1e-5f)
+        assertEquals(ScreenReadout.flatWidthMeters(110f, 0.5f), ScreenReadout.nominalWidthFor(0.5f, 110f, 0.5f), 1e-4f)
+        assertEquals(w0 * 1.005f, ScreenReadout.nominalWidthFor(w0 * 1.005f, 50f, 3f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0 * 1.2f, 50f, 3f), 1e-5f)
+        assertEquals(ScreenReadout.flatWidthMeters(30f, 3f), ScreenReadout.nominalWidthFor(w0, 30f, 3f), 1e-5f)
+        assertEquals(ScreenReadout.NOMINAL_MAX_W, ScreenReadout.nominalWidthFor(1000f, 110f, 40f), 1e-3f)
+        assertEquals(ScreenReadout.flatWidthMeters(110f, 40f), ScreenReadout.NOMINAL_MAX_W, 1e-3f)
+        assertEquals(ScreenReadout.flatWidthMeters(12f, 0.5f), ScreenReadout.NOMINAL_MIN_W, 1e-5f)
+        // The screen that shows its width: the old call is the same thing
+        assertTrue(ScreenReadout.applyDistanceKeepingPhysicalWidth(50f, 3f, 40f, out))
+        assertEquals(12f, out[0], 1e-4f)
+    }
+
+    @Test
+    fun distanceRoundTripInSmallStepsComesBackToTheAngleItLeft() {
+        // Review: 50 deg at 3 m out to 40 m and back came back 109 deg, in to 0.5 m and back 26.8
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        val out = floatArrayOf(50f, 3f)
+        repeat(200) { ScreenReadout.applyDistanceNominal(w0, out[1], out[1] * 1.03f, out) }
+        assertEquals(40f, out[1], 1e-5f)
+        assertEquals(12f, out[0], 1e-4f)
+        var guard = 0
+        while (out[1] > 3f + 1e-4f && guard++ < 400) {
+            ScreenReadout.applyDistanceNominal(w0, out[1], maxOf(3f, out[1] / 1.03f), out)
+        }
+        assertEquals(3f, out[1], 1e-5f)
+        assertEquals(50f, out[0], 1e-3f)
+        repeat(200) { ScreenReadout.applyDistanceNominal(w0, out[1], out[1] / 1.03f, out) }
+        assertEquals(0.5f, out[1], 1e-5f)
+        assertEquals(110f, out[0], 1e-4f)
+        guard = 0
+        while (out[1] < 3f - 1e-4f && guard++ < 400) {
+            ScreenReadout.applyDistanceNominal(w0, out[1], minOf(3f, out[1] * 1.03f), out)
+        }
+        assertEquals(50f, out[0], 1e-3f)
+    }
+
+    @Test
+    fun localNominalWidthIsStoredAndOldSavesWithoutItReadAsTheWidthShown() {
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        // Saved pushed out to 40 m (12 deg): the 50 deg screen's width comes back with it
+        val store = MapPrefsStore()
+        com.limelight.local.PaletteStore.saveGlobal(
+            store,
+            com.limelight.local.GlobalPaletteSettings(screenFovDeg = 12f, screenDistM = 40f, screenNominalWidthM = w0),
+        )
+        assertEquals(Math.round(w0 * 1000f),
+            store.getInt(PreferenceConfiguration.VR_LOCAL_NOMINAL_WIDTH_MM_PREF_STRING, -1))
+        assertEquals(Math.round(w0 * 1000f), com.limelight.local.stream.LocalScreenDims.nominalWidthMm(store as com.limelight.local.stream.PrefsStore))
+        val back = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals(12f, back.screenFovDeg, 0.05f)
+        assertEquals(40f, back.screenDistM, 1e-3f)
+        assertEquals(w0, back.screenNominalWidthM, 1e-3f)
+
+        // A save from before the width was kept (the size and distance alone): the width shown
+        val old = MapPrefsStore()
+        com.limelight.local.stream.LocalScreenDims.putDistM(old, 40f)
+        com.limelight.local.stream.LocalScreenDims.putSizeM(old, ScreenReadout.flatWidthMeters(12f, 40f))
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(old as com.limelight.local.stream.PrefsStore))
+        val migrated = com.limelight.local.PaletteStore.readGlobal(old)
+        assertEquals(12f, migrated.screenFovDeg, 0.05f)
+        assertEquals(ScreenReadout.flatWidthMeters(12f, 40f), migrated.screenNominalWidthM, 0.02f)
+
+        // One that no longer fits the size stored beside it (2D Settings changed the size): the
+        // width shown
+        val stale = MapPrefsStore()
+        com.limelight.local.stream.LocalScreenDims.putDistM(stale, 3f)
+        com.limelight.local.stream.LocalScreenDims.putSizeM(stale, ScreenReadout.flatWidthMeters(70f, 3f))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(stale, w0)
+        val staleBack = com.limelight.local.PaletteStore.readGlobal(stale)
+        assertEquals(70f, staleBack.screenFovDeg, 0.05f)
+        assertEquals(ScreenReadout.flatWidthMeters(70f, 3f), staleBack.screenNominalWidthM, 0.01f)
+
+        // Nothing kept is written as nothing; widths are held to their range
+        val none = MapPrefsStore()
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(none, 0f)
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(none as com.limelight.local.stream.PrefsStore))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(none, 1000f)
+        assertEquals(Math.round(ScreenReadout.NOMINAL_MAX_W * 1000f),
+            com.limelight.local.stream.LocalScreenDims.nominalWidthMm(none as com.limelight.local.stream.PrefsStore))
     }
 
     @Test

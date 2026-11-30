@@ -94,6 +94,8 @@ object PaletteStore {
     const val KEY_SCREEN_GIANT = "vr_palette_screen_giant"
     const val KEY_GIANT_PREV_FOV_TENTHS = "vr_palette_giant_prev_fov_tenths"
     const val KEY_GIANT_PREV_DIST_CM = "vr_palette_giant_prev_dist_cm"
+    // ...and the nominal width it replaced, in millimetres (none: the width those make)
+    const val KEY_GIANT_PREV_NOMINAL_MM = "vr_palette_giant_prev_nominal_mm"
     // The 3D tab's 显示方式 round the viewer (GlobalPaletteSettings.immersiveOwnPass)
     const val KEY_IMMERSIVE_OWN_PASS = "vr_palette_immersive_own_pass"
 
@@ -290,7 +292,10 @@ object PaletteStore {
             || store.contains(PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING)
         val localDistM: Float
         val localFovDeg: Float
+        // The nominal width stored with them, where it was (else the width they make)
+        var localNominalMm = 0
         if (hasLocalDims) {
+            localNominalMm = LocalScreenDims.nominalWidthMm(store)
             // Centimetres where they still agree with the decimetre keys, so a screen
             // at 0.54 m comes back at 0.54 m rather than 0.5 m (and 30 deg, not 33.4)
             val localDistCm = LocalScreenDims.distCm(store, snap.actualScreenDistanceDm)
@@ -303,6 +308,12 @@ object PaletteStore {
             localDistM = snap.actualScreenDistanceDm / 10f
             localFovDeg = snap.screenFovDeg
         }
+        val giantPrevFov = ScreenReadout.clampDistFov(
+            store.getInt(KEY_GIANT_PREV_FOV_TENTHS, (ScreenReadout.FOV_DEFAULT_DEG * 10f).roundToInt()) / 10f,
+        )
+        val giantPrevDist = ScreenReadout.clampDist(
+            store.getInt(KEY_GIANT_PREV_DIST_CM, (ScreenReadout.DIST_DEFAULT_M * 100f).roundToInt()) / 100f,
+        )
         return GlobalPaletteSettings(
             defaultStrength = snap.depthStrength,
             floatAuto = store.getBoolean(KEY_FLOAT_AUTO, true),
@@ -319,11 +330,11 @@ object PaletteStore {
             screenGiant = store.getBoolean(KEY_SCREEN_GIANT, false)
                 && abs(localFovDeg - ScreenReadout.GIANT_FOV_DEG) < 0.6f
                 && abs(localDistM - ScreenReadout.GIANT_DIST_M) < 0.06f,
-            giantPrevFovDeg = ScreenReadout.clampDistFov(
-                store.getInt(KEY_GIANT_PREV_FOV_TENTHS, (ScreenReadout.FOV_DEFAULT_DEG * 10f).roundToInt()) / 10f,
-            ),
-            giantPrevDistM = ScreenReadout.clampDist(
-                store.getInt(KEY_GIANT_PREV_DIST_CM, (ScreenReadout.DIST_DEFAULT_M * 100f).roundToInt()) / 100f,
+            giantPrevFovDeg = giantPrevFov,
+            giantPrevDistM = giantPrevDist,
+            screenNominalWidthM = ScreenReadout.nominalWidthFor(localNominalMm / 1000f, localFovDeg, localDistM),
+            giantPrevNominalWidthM = ScreenReadout.nominalWidthFor(
+                store.getInt(KEY_GIANT_PREV_NOMINAL_MM, 0) / 1000f, giantPrevFov, giantPrevDist,
             ),
             immersiveOwnPass = store.getBoolean(KEY_IMMERSIVE_OWN_PASS, false),
             environment = env,
@@ -434,6 +445,8 @@ object PaletteStore {
             // local poses (0.5..40 m, 12..110 deg) never contaminate PC streaming's global keys.
             LocalScreenDims.putDistM(b, clampedDist)
             LocalScreenDims.putSizeM(b, flatW)
+            LocalScreenDims.putNominalWidthM(b,
+                ScreenReadout.nominalWidthFor(settings.screenNominalWidthM, clampedFov, clampedDist))
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
             b.putBoolean(KEY_SCREEN_GIANT, settings.screenGiant)
             b.putBoolean(KEY_IMMERSIVE_OWN_PASS, settings.immersiveOwnPass)
@@ -441,6 +454,11 @@ object PaletteStore {
                 (ScreenReadout.clampDistFov(settings.giantPrevFovDeg) * 10f).roundToInt())
             b.putInt(KEY_GIANT_PREV_DIST_CM,
                 (ScreenReadout.clampDist(settings.giantPrevDistM) * 100f).roundToInt())
+            b.putInt(KEY_GIANT_PREV_NOMINAL_MM, (ScreenReadout.nominalWidthFor(
+                settings.giantPrevNominalWidthM,
+                ScreenReadout.clampDistFov(settings.giantPrevFovDeg),
+                ScreenReadout.clampDist(settings.giantPrevDistM),
+            ) * 1000f).roundToInt())
 
             if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {
                 b.putInt(KEY_LAST_ROOM_ENV_ID, currentEnvId)

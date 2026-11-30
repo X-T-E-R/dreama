@@ -17,6 +17,7 @@ object LocalScreenDims {
     private const val KEY_SIZE_DM = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_PREF_STRING
     private const val KEY_DIST_CM = PreferenceConfiguration.VR_LOCAL_DISTANCE_CM_PREF_STRING
     private const val KEY_SIZE_CM = PreferenceConfiguration.VR_LOCAL_SCREEN_SIZE_CM_PREF_STRING
+    private const val KEY_NOMINAL_MM = PreferenceConfiguration.VR_LOCAL_NOMINAL_WIDTH_MM_PREF_STRING
 
     private fun dm(has: Boolean, raw: Int, fallbackDm: Int, lo: Int, hi: Int): Int =
         (if (has) raw else fallbackDm).coerceIn(lo, hi)
@@ -83,7 +84,32 @@ object LocalScreenDims {
         ),
     )
 
+    /**
+     * The nominal width stored with the placement (ScreenReadout.nominalWidthFor), in millimetres;
+     * 0 where none is (a save from before it was kept, or 2D Settings' own), for the width stored
+     * above to stand for it. Read it through nominalWidthFor against the size and distance.
+     */
+    @JvmStatic
+    fun nominalWidthMm(store: PrefsStore): Int =
+        if (store.contains(KEY_NOMINAL_MM)) store.getInt(KEY_NOMINAL_MM, 0).coerceAtLeast(0) else 0
+
+    @JvmStatic
+    fun nominalWidthMm(prefs: SharedPreferences): Int =
+        if (prefs.contains(KEY_NOMINAL_MM)) prefs.getInt(KEY_NOMINAL_MM, 0).coerceAtLeast(0) else 0
+
     // ---- writing: both keys from the one value ----------------------------------------------
+
+    private fun nominalMm(meters: Float): Int =
+        if (meters.isFinite() && meters > 0f) {
+            (meters.coerceIn(ScreenReadout.NOMINAL_MIN_W, ScreenReadout.NOMINAL_MAX_W) * 1000f).roundToInt()
+        } else 0
+
+    @JvmStatic
+    fun putNominalWidthM(store: PrefsStore, meters: Float) = store.putInt(KEY_NOMINAL_MM, nominalMm(meters))
+
+    @JvmStatic
+    fun putNominalWidthM(editor: SharedPreferences.Editor, meters: Float): SharedPreferences.Editor =
+        editor.putInt(KEY_NOMINAL_MM, nominalMm(meters))
 
     private fun distPair(cm: Int): IntArray {
         val c = ScreenReadout.clampLocalDistCm(cm)

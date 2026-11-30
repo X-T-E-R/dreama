@@ -5475,6 +5475,198 @@ static int holdStick(ScreenInputState* st, ScreenInputFrame* f, ScreenInputResul
     return ticks;
 }
 
+// Review: past 12 / 110 deg the distance rewrote the width for good, so a distance round trip
+// changed the size (50 deg at 3 m out to 40 m and back came back 109 deg; in to 0.5 m and back,
+// 26.8 deg). The nominal width is kept through distance changes, and only the size sets it.
+static void testNominalWidthRoundTrip(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f); // 2.7978 m
+    float fov = 0.0f;
+    float dist = 0.0f;
+
+    // --- The helpers, with the numbers the JVM test holds too ---
+    CHECK(screenApplyDistanceNominal(w0, 3.0f, 40.0f, &fov, &dist) == 1);
+    CHECK_NEAR(dist, 40.0f, 1e-5f);
+    CHECK_NEAR(fov, 12.0f, 1e-4f);
+    CHECK(screenApplyDistanceNominal(w0, 40.0f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(dist, 3.0f, 1e-5f);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+    CHECK(screenApplyDistanceNominal(w0, 3.0f, 0.5f, &fov, &dist) == 1);
+    CHECK_NEAR(fov, 110.0f, 1e-4f);
+    CHECK(screenApplyDistanceNominal(w0, 0.5f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 7.0f), 22.6029f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 13.3f), 12.0088f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 20.0f), 12.0f, 1e-4f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 1.5f), 86.0061f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(w0, 0.98f), 109.9745f, 2e-3f);
+    CHECK_NEAR(screenFovForNominalWidth(screenFlatWidth(80.0f, 30.0f), 3.0f), 110.0f, 1e-4f);
+    // Small steps out to the end and back, as a held stick takes it: back to 50 deg
+    float d = 3.0f;
+    float fv = 50.0f;
+    for (int i = 0; i < 200; i++) {
+        screenApplyDistanceNominal(w0, d, d * 1.03f, &fv, &d);
+    }
+    CHECK_NEAR(d, 40.0f, 1e-5f);
+    CHECK_NEAR(fv, 12.0f, 1e-4f);
+    for (int i = 0; i < 400 && d > 3.0f + 1e-4f; i++) {
+        float next = d / 1.03f < 3.0f ? 3.0f : d / 1.03f;
+        screenApplyDistanceNominal(w0, d, next, &fv, &d);
+    }
+    CHECK_NEAR(d, 3.0f, 1e-5f);
+    CHECK_NEAR(fv, 50.0f, 1e-3f);
+    for (int i = 0; i < 200; i++) {
+        screenApplyDistanceNominal(w0, d, d / 1.03f, &fv, &d);
+    }
+    CHECK_NEAR(d, 0.5f, 1e-5f);
+    CHECK_NEAR(fv, 110.0f, 1e-4f);
+    for (int i = 0; i < 400 && d < 3.0f - 1e-4f; i++) {
+        float next = d * 1.03f > 3.0f ? 3.0f : d * 1.03f;
+        screenApplyDistanceNominal(w0, d, next, &fv, &d);
+    }
+    CHECK_NEAR(fv, 50.0f, 1e-3f);
+    // A screen whose width is the one it shows: the old call is the same thing
+    CHECK(screenApplyDistanceKeepingPhysicalWidth(50.0f, 3.0f, 40.0f, &fov, &dist) == 1);
+    CHECK_NEAR(fov, 12.0f, 1e-4f);
+
+    // --- What a kept width is worth (screenNominalWidthFor) ---
+    CHECK_NEAR(screenNominalWidthFor(0.0f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(-1.0f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(NAN, 50.0f, 3.0f), w0, 1e-5f);
+    // Pushed out past 12 deg: the narrower width it was given is kept, also with the head a
+    // little off where it was (12.09 deg read at 39.7 m)
+    CHECK_NEAR(screenNominalWidthFor(w0, 12.0f, 40.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 12.09f, 39.7f), w0, 1e-5f);
+    // ...but one wider than a 12 deg screen shows cannot be (it would show more than 12 deg)
+    CHECK_NEAR(screenNominalWidthFor(screenFlatWidth(20.0f, 40.0f), 12.0f, 40.0f),
+               screenFlatWidth(12.0f, 40.0f), 1e-4f);
+    // Pulled in past 110 deg: the wider width is kept, a narrower one cannot be
+    CHECK_NEAR(screenNominalWidthFor(w0, 110.0f, 0.5f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(0.5f, 110.0f, 0.5f), screenFlatWidth(110.0f, 0.5f), 1e-4f);
+    // In between, it has to be the width shown, give or take 1%: else the size was changed
+    // somewhere that keeps none (2D Settings, a corner resize) and the width shown is the one
+    CHECK_NEAR(screenNominalWidthFor(w0 * 1.005f, 50.0f, 3.0f), w0 * 1.005f, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0 * 1.2f, 50.0f, 3.0f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 30.0f, 3.0f), screenFlatWidth(30.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(1000.0f, 110.0f, 40.0f), SCREEN_NOMINAL_MAX_W, 1e-3f);
+    CHECK_NEAR(SCREEN_NOMINAL_MAX_W, screenFlatWidth(110.0f, 40.0f), 1e-3f);
+    CHECK_NEAR(SCREEN_NOMINAL_MIN_W, screenFlatWidth(12.0f, 0.5f), 1e-5f);
+
+    // --- One gesture: out to 40 m and back in, the angle follows the width it started with ---
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(1000), 1.0f / 72.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 6.0f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 3.0f);
+    CHECK(res.distM > 1.0f && res.distM < 13.0f);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    // On in past 110 deg and back out to about 3 m: still the width it started with
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 6.0f);
+    CHECK_NEAR(res.distM, 0.5f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 110.0f, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 2.0f);
+    CHECK(res.distM > 1.0f && res.distM < 13.0f);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    // Let go: the glide (and its detent) keeps it, and the save carries it
+    f.triggerDown = 0;
+    f.rStickX = 0.0f;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+
+    // --- Two gestures: saved pushed out at 40 m (12 deg), then brought back by another ---
+    screenInputInit(&st);
+    f = baseFrame(MS(100000), 1.0f / 72.0f);
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    holdStick(&st, &f, &res, 0.0f, 1.0f, 6.0f);
+    f.triggerDown = 0;
+    f.rStickY = 0.0f;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(glideToRest(&st, &f, &res) == 1);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    float savedW = res.nominalWidthM;
+    CHECK_NEAR(savedW, w0, 1e-4f);
+    // What the caller keeps: the screen as placed (read off the head, a little off), and W
+    for (int kept = 0; kept < 2; kept++) {
+        ScreenInputState st2;
+        screenInputInit(&st2);
+        ScreenInputFrame g = baseFrame(MS(200000 + kept * 100000), 1.0f / 72.0f);
+        g.curFovDeg = 12.05f;
+        g.curDistM = 39.8f;
+        g.curNominalWidthM = kept ? savedW : 0.0f;
+        for (int i = 0; i < 5; i++) { // idle frames first: they keep it as well
+            g.nowNs += MS(14);
+            screenInputStep(&st2, &g, &res);
+        }
+        g.triggerDown = 1;
+        g.nowNs += MS(14);
+        screenInputStep(&st2, &g, &res);
+        holdStick(&st2, &g, &res, 0.0f, -1.0f, 3.5f);
+        CHECK(res.distM > 1.0f && res.distM < 13.0f);
+        if (kept) {
+            CHECK_NEAR(res.fovDeg, screenFovFromFlatWidth(w0, res.distM), 1e-2f);
+            CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+        }
+        else {
+            // Without it (an old save): the width the 12 deg screen shows, so it comes in larger
+            CHECK(res.fovDeg > screenFovFromFlatWidth(w0, res.distM) + 5.0f);
+        }
+    }
+    // Right back to 3 m by the palette's way in (one call): 50 deg, as it left
+    CHECK(screenApplyDistanceNominal(savedW, 40.0f, 3.0f, &fov, &dist) == 0);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+
+    // --- A new size after the push sets the width from the angle shown; B puts the old back ---
+    screenInputInit(&st);
+    f = baseFrame(MS(500000), 1.0f / 72.0f);
+    f.curFovDeg = 12.0f;
+    f.curDistM = 40.0f;
+    f.curNominalWidthM = w0;
+    f.triggerDown = 1;
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    // Smaller at 12 deg: at the limit, nothing changes (the narrower width is kept)
+    holdStick(&st, &f, &res, -1.0f, 0.0f, 0.5f);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    holdStick(&st, &f, &res, 1.0f, 0.0f, 1.0f);
+    CHECK(res.fovDeg > 20.0f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, screenFlatWidth(res.fovDeg, 40.0f), 1e-3f);
+    // ...and the distance keeps that one now (once the size has stopped gliding)
+    holdStick(&st, &f, &res, 0.0f, 0.0f, 0.5f);
+    CHECK_NEAR(res.nominalWidthM, screenFlatWidth(res.fovDeg, 40.0f), 1e-3f);
+    float wBig = res.nominalWidthM;
+    holdStick(&st, &f, &res, 0.0f, -1.0f, 1.0f);
+    CHECK(res.distM < 39.0f);
+    CHECK_NEAR(res.fovDeg, screenFovForNominalWidth(wBig, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, wBig, 1e-3f);
+    // B: all of it undone, the pushed-out width with it
+    f.btnB = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustUndone == 1);
+    CHECK_NEAR(res.fovDeg, 12.0f, 1e-4f);
+    CHECK_NEAR(res.distM, 40.0f, 1e-4f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
+}
+
 // Headset report: pushed as far as it goes, then made bigger or smaller, the screen was no longer
 // as far as it goes (the far end was where the screen got to 12 deg wide, so it moved with the
 // size). Now the far end is 40 m and the near end 0.5 m for every size, and a resize never
@@ -5646,5 +5838,6 @@ int main(void) {
     testLandGlideAndRecentreSaveInPlace();
     testGiantToggleSnapshotAndLocalCmdOrder();
     testFarthestStaysFarthestAcrossResize();
+    testNominalWidthRoundTrip();
     return checksDone("xr_screen_ctrl");
 }

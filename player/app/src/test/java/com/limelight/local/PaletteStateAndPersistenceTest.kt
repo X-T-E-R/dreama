@@ -1,5 +1,6 @@
 package com.limelight.local
 
+import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
 import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuPosition
@@ -1897,10 +1898,12 @@ class PaletteStateAndPersistenceTest {
         c.toggleScreenGiant()
         c.resetRow(1)
         assertFalse(c.global.screenGiant)
-        // The reset goes to 3 m as every distance change gets where it is sent: the 50.3 m wide
-        // screen shrinks to hold 110 deg on the way in
-        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MAX_DEG, c.global.screenFovDeg, 1e-2f)
+        // The reset goes to 3 m: the 50.3 m wide screen would be 110 deg there, so the size is
+        // held to the size row's 90 deg and the width with it
+        assertEquals(com.limelight.binding.video.ScreenReadout.FOV_MAX_DEG, c.global.screenFovDeg, 1e-3f)
         assertEquals(PaletteController.DEFAULT_DIST_M, c.global.screenDistM, 1e-3f)
+        assertEquals(com.limelight.binding.video.ScreenReadout.flatWidthMeters(90f, 3f), c.screenNominalWidthM, 1e-3f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 1))
 
         // The stick adjust's save: the same numbers keep it on, others put it off
         c.toggleScreenGiant()
@@ -2051,4 +2054,182 @@ class PaletteStateAndPersistenceTest {
         assertEquals(0.0f, distBarMin.progress, 1e-3f)
         assertEquals(1.0f, distBarMax.progress, 1e-3f)
     }
+
+    private fun distRowX(distM: Float): Float {
+        val frac = (Math.log((distM / ScreenReadout.DIST_MIN_M).toDouble()) / Math.log((ScreenReadout.DIST_MAX_M / ScreenReadout.DIST_MIN_M).toDouble())).toFloat()
+        return XrShared.PALETTE_ROW_X + XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X + XrShared.PALETTE_FLOAT_SLIDER_W * frac
+    }
+
+    private fun dragDist(c: PaletteController, vararg distM: Float) {
+        val row1Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
+        for (d in distM) {
+            c.processFrameInput(
+                open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+                hoverX = distRowX(d), hoverY = row1Y, clickState = if (d == distM.first()) 1 else 2,
+                rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+            )
+        }
+        c.processFrameInput(
+            open = true, pinned = true, handTrackingMode = false, dimFallback = false,
+            hoverX = distRowX(distM.last()), hoverY = row1Y, clickState = 0,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+    }
+
+    @Test
+    fun paletteDistanceRoundTripComesBackToTheSizeItLeft() {
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        // One drag: out to the 40 m end and back to 3 m
+        val c = PaletteController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        dragDist(c, 3f, 10f, 25f, 40f, 20f, 6f, 3f)
+        assertEquals(3f, c.global.screenDistM, 1e-3f)
+        assertEquals(50f, c.global.screenFovDeg, 1e-2f)
+        assertEquals(w0, c.screenNominalWidthM, 1e-3f)
+        // ...and in to the 0.5 m end and back
+        dragDist(c, 3f, 1.2f, 0.5f, 2f, 3f)
+        assertEquals(3f, c.global.screenDistM, 1e-3f)
+        assertEquals(50f, c.global.screenFovDeg, 1e-2f)
+
+        // Many drags and steps: out to 40 m by steps, back in by drags; the angle on the way is
+        // the one the width makes there
+        repeat(80) { c.stepRow(1, 1) }
+        assertEquals(ScreenReadout.DIST_MAX_M, c.global.screenDistM, 1e-3f)
+        assertEquals(12f, c.global.screenFovDeg, 1e-3f)
+        dragDist(c, 40f, 30f)
+        dragDist(c, 30f, 8f)
+        assertEquals(ScreenReadout.fovForNominalWidth(w0, c.global.screenDistM), c.global.screenFovDeg, 1e-2f)
+        repeat(80) { c.stepRow(1, -1) }
+        assertEquals(ScreenReadout.DIST_MIN_M, c.global.screenDistM, 1e-3f)
+        assertEquals(110f, c.global.screenFovDeg, 1e-3f)
+        dragDist(c, 0.5f, 3f)
+        assertEquals(3f, c.global.screenDistM, 1e-3f)
+        assertEquals(50f, c.global.screenFovDeg, 1e-2f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+    }
+
+    @Test
+    fun distanceResetAfterAPushPutsBackTheSize() {
+        // Pushed out to 40 m (12 deg), the reset brings 50 deg back at 3 m: no size to reset
+        val c = PaletteController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        dragDist(c, 3f, 40f)
+        assertEquals(12f, c.global.screenFovDeg, 1e-3f)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+        val reset = c.resetRow(1)
+        assertTrue(reset.screenChanged)
+        assertEquals(PaletteController.DEFAULT_DIST_M, c.global.screenDistM, 1e-4f)
+        assertEquals(50f, c.global.screenFovDeg, 1e-4f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 1))
+        // Pulled in to 0.5 m (110 deg): the same
+        dragDist(c, 3f, 0.5f)
+        assertEquals(110f, c.global.screenFovDeg, 1e-3f)
+        c.resetRow(1)
+        assertEquals(50f, c.global.screenFovDeg, 1e-4f)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+
+        // A screen saved pushed out before the width was kept (a 12 deg, 8.4 m wide one at 40 m)
+        // is that width: 109 deg at 3 m, held to the size row's 90
+        val old = PaletteController()
+        old.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        old.syncExternalScreen(12f, 40f)
+        old.resetRow(1)
+        assertEquals(90f, old.global.screenFovDeg, 1e-4f)
+        assertEquals(ScreenReadout.flatWidthMeters(90f, 3f), old.screenNominalWidthM, 1e-3f)
+        // ...and a narrow one at 0.5 m, held to 30
+        old.syncExternalScreen(30f, 0.5f)
+        old.resetRow(1)
+        assertEquals(30f, old.global.screenFovDeg, 1e-4f)
+        assertEquals(ScreenReadout.flatWidthMeters(30f, 3f), old.screenNominalWidthM, 1e-3f)
+
+        // A size within the size row's reset tolerance of 50 lands on it exactly
+        val near = PaletteController(
+            initialGlobal = GlobalPaletteSettings(screenFovDeg = 12f, screenDistM = 40f,
+                screenNominalWidthM = ScreenReadout.flatWidthMeters(50.3f, 3f)),
+        )
+        near.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        near.resetRow(1)
+        assertEquals(50f, near.global.screenFovDeg, 1e-4f)
+        assertEquals(ScreenReadout.flatWidthMeters(50f, 3f), near.screenNominalWidthM, 1e-4f)
+    }
+
+    @Test
+    fun aSizeChangeAfterAPushIsTheWidthTheDistanceKeepsFromThen() {
+        val c = PaletteController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        dragDist(c, 3f, 40f)
+        assertEquals(12f, c.global.screenFovDeg, 1e-3f)
+        // Larger by the size row at 40 m: the width is the one now shown there
+        repeat(18) { c.stepRow(0, 1) }
+        assertEquals(30f, c.global.screenFovDeg, 1e-3f)
+        assertEquals(40f, c.global.screenDistM, 1e-3f)
+        val w30 = ScreenReadout.flatWidthMeters(30f, 40f)
+        assertEquals(w30, c.screenNominalWidthM, 1e-3f)
+        // ...and the distance keeps that one: 30 m and back to 40 m
+        dragDist(c, 40f, 30f)
+        assertEquals(ScreenReadout.fovForNominalWidth(w30, 30f), c.global.screenFovDeg, 1e-2f)
+        dragDist(c, 30f, 40f)
+        assertEquals(30f, c.global.screenFovDeg, 1e-2f)
+        // Smaller at 12 deg is at the limit and leaves the narrower width the push kept
+        val d = PaletteController()
+        d.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        dragDist(d, 3f, 40f)
+        d.stepRow(0, -1)
+        assertEquals(12f, d.global.screenFovDeg, 1e-3f)
+        assertEquals(ScreenReadout.flatWidthMeters(50f, 3f), d.screenNominalWidthM, 1e-3f)
+        // The 巨幕 preset keeps its own width and puts back the one it replaced
+        d.toggleScreenGiant()
+        assertEquals(ScreenReadout.flatWidthMeters(80f, 30f), d.screenNominalWidthM, 1e-2f)
+        d.toggleScreenGiant()
+        assertEquals(12f, d.global.screenFovDeg, 1e-3f)
+        assertEquals(ScreenReadout.flatWidthMeters(50f, 3f), d.screenNominalWidthM, 1e-3f)
+        d.resetRow(1)
+        assertEquals(50f, d.global.screenFovDeg, 1e-3f)
+    }
+
+    @Test
+    fun stickSavedNominalWidthReachesThePaletteAndPersists() {
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        // The stick pushed the screen out to 40 m: saved at 12 deg, with the width it kept
+        val m = PaletteInputMailbox()
+        val d = PaletteDrainedInput()
+        assertTrue(m.offerSavedScreenDims(12f, 40f, w0))
+        assertTrue(m.drainOnWorker(d))
+        assertEquals(w0, d.savedNominalWidthM, 1e-5f)
+        val c = PaletteController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertNull(applyDrainedPaletteInput(c, d))
+        assertEquals(12f, c.global.screenFovDeg, 1e-3f)
+        assertEquals(w0, c.screenNominalWidthM, 1e-4f)
+        // Brought back by the palette: the angle it had
+        dragDist(c, 40f, 3f)
+        assertEquals(50f, c.global.screenFovDeg, 1e-2f)
+
+        // Saved and read back with the giant preset's replaced width too
+        val store = MapPrefsStore()
+        val g = PaletteController(initialGlobal = GlobalPaletteSettings(screenFovDeg = 12f, screenDistM = 40f,
+            screenNominalWidthM = w0))
+        g.toggleScreenGiant()
+        PaletteStore.saveGlobal(store, g.global)
+        val back = PaletteController(initialGlobal = PaletteStore.readGlobal(store))
+        back.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertTrue(back.global.screenGiant)
+        assertEquals(ScreenReadout.flatWidthMeters(80f, 30f), back.screenNominalWidthM, 0.01f)
+        assertEquals(w0, back.global.giantPrevNominalWidthM, 1e-3f)
+        back.toggleScreenGiant()
+        assertEquals(12f, back.global.screenFovDeg, 0.05f)
+        assertEquals(w0, back.screenNominalWidthM, 1e-3f)
+        back.resetRow(1)
+        assertEquals(50f, back.global.screenFovDeg, 1e-2f)
+
+        // No width with the save (0): the width the 12 deg screen shows
+        val m2 = PaletteInputMailbox()
+        m2.offerSavedScreenDims(12f, 40f)
+        assertTrue(m2.drainOnWorker(d))
+        val c2 = PaletteController()
+        applyDrainedPaletteInput(c2, d)
+        assertEquals(ScreenReadout.flatWidthMeters(12f, 40f), c2.screenNominalWidthM, 1e-3f)
+    }
+
 }

@@ -493,7 +493,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         default void onVrScreenCenterElevChanged(float elevDeg) { }
         default void onVrScreenGeometryChanged(float elevDeg, float pitchDeg,
                                                float belowSubtitleReserveDeg) { }
-        default void onVrScreenDimensionsSaved(float fovDeg, float distM) { }
+        default void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) { }
         default void onVrDepthModelUnavailable() { }
         default void onVrDanmakuUnavailable() { }
         default void onVrSubtitleUnavailable() { }
@@ -798,9 +798,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetPictureHold(long ctx, boolean on);
     private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
-                                                       float curvature);
+                                                       float curvature, float nominalW);
     private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
-                                                  float curvature);
+                                                  float curvature, float nominalW);
+    private native void nativeSetLocalScreenNominalWidth(long ctx, float nominalW);
     private native void nativeTriggerPaletteHaptic(long ctx, int kind);
     private native boolean nativeEnsureDepthModel(long ctx);
     // depth3d G4: GPU-accelerated instanced danmaku RGBA8 atlas, slot-generation & anchor-clock bridge
@@ -1232,12 +1233,22 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setLocalScreenDimensions(float fovDeg, float distM, float curvature) {
+        setLocalScreenDimensions(fovDeg, distM, curvature, 0.0f);
+    }
+
+    /**
+     * The palette's size, distance and curve, with the nominal width that goes with them
+     * (ScreenReadout.nominalWidthFor; 0 for none, the width they make): what the stick's distance
+     * keeps from here, so a screen the palette pushed out past 12 deg comes back as it was.
+     */
+    public void setLocalScreenDimensions(float fovDeg, float distM, float curvature,
+                                         float nominalWidthM) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
-                nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature);
+                nativeSetLocalScreenDimensions(nativeCtx, fovDeg, distM, curvature, nominalWidthM);
             }
             if (prefConfig != null) {
-                setLocalPrefDimensions(prefConfig, fovDeg, distM);
+                setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalWidthM);
             }
         }
     }
@@ -1248,19 +1259,27 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * it had before). The pose it lands on comes back through IN_POSE_DIRTY as any move does.
      */
     public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature) {
+        setLocalScreenGiant(on, fovDeg, distM, curvature, 0.0f);
+    }
+
+    public void setLocalScreenGiant(boolean on, float fovDeg, float distM, float curvature,
+                                    float nominalWidthM) {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
-                nativeSetLocalScreenGiant(nativeCtx, on, fovDeg, distM, curvature);
+                nativeSetLocalScreenGiant(nativeCtx, on, fovDeg, distM, curvature, nominalWidthM);
             }
             if (prefConfig != null) {
-                setLocalPrefDimensions(prefConfig, fovDeg, distM);
+                setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalWidthM);
             }
         }
     }
 
-    // What a later start places a local screen at, in decimetres and the centimetres it uses
+    // What a later start places a local screen at, in decimetres and the centimetres it uses,
+    // and the nominal width that goes with it (millimetres; 0 for none)
     private static void setLocalPrefDimensions(PreferenceConfiguration config, float fovDeg,
-                                               float distM) {
+                                               float distM, float nominalWidthM) {
+        float w = ScreenReadout.nominalWidthFor(nominalWidthM, fovDeg, distM);
+        config.vrLocalNominalWidthMm = Math.round(w * 1000.0f);
         float flatW = ScreenReadout.flatWidthMeters(fovDeg, distM);
         config.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
                 Math.min(ScreenReadout.MAX_SCREEN_DIST_DM, Math.round(distM * 10.0f)));
@@ -2230,6 +2249,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (localMedia) {
             distance = prefs.vrLocalDistanceCm / 100.0f;
             quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
+            // The nominal width kept with the stored placement, for the stick's distance to keep
+            // (native reads it against the placement and drops one that no longer fits)
+            synchronized (nativeLock) {
+                if (nativeCtx != 0) {
+                    nativeSetLocalScreenNominalWidth(nativeCtx, prefs.vrLocalNominalWidthMm / 1000.0f);
+                }
+            }
         } else {
             int[] streamDims = PreferenceConfiguration.clampStreamingScreenDimensions(
                     prefs.vrDistance, prefs.vrScreenSize);
@@ -3360,7 +3386,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     // Ahead of the palette input from the same frame: a palette press that
                     // landed a stick adjust's glide applies to where the screen came to rest
                     inputListener.onVrScreenDimensionsSaved(inputState[IN_ADJUST_FOV_TENTHS] / 10.0f,
-                            inputState[IN_ADJUST_DIST_CM] / 100.0f);
+                            inputState[IN_ADJUST_DIST_CM] / 100.0f,
+                            inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f);
                 }
                 inputListener.onVrPaletteFrame(
                         inputState[IN_PALETTE_OPEN] != 0.0f,
@@ -3497,11 +3524,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             float fovDeg = inputState[IN_ADJUST_FOV_TENTHS] / 10.0f;
             float distM = inputState[IN_ADJUST_DIST_CM] / 100.0f;
             if (localMedia) {
+                float nominalW = inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f;
                 // R1: Write local adjust dimensions to dedicated local keys so PC streaming stays isolated.
                 PreferenceConfiguration.saveLocalScreenDimensions(
-                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM);
+                        PreferenceManager.getDefaultSharedPreferences(prefsContext), fovDeg, distM,
+                        nominalW);
                 if (prefConfig != null) {
-                    setLocalPrefDimensions(prefConfig, fovDeg, distM);
+                    setLocalPrefDimensions(prefConfig, fovDeg, distM, nominalW);
                 }
             } else {
                 PreferenceConfiguration.saveGlobalScreenDimensions(
