@@ -294,7 +294,9 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
     in->trigger = handFloat(ctx, ctx->triggerAction, hand);
     in->grip = handFloat(ctx, ctx->grabAction, hand);
     in->triggerTouch = handTouch(ctx, ctx->triggerTouchAction, hand);
-    in->thumbTouch = handTouch(ctx, ctx->thumbTouchAction, hand);
+    in->thumbTouch[HAND_SPOT_STICK] = handTouch(ctx, ctx->stickTouchAction, hand);
+    in->thumbTouch[HAND_SPOT_LOWER] = handTouch(ctx, ctx->lowerTouchAction, hand);
+    in->thumbTouch[HAND_SPOT_UPPER] = handTouch(ctx, ctx->upperTouchAction, hand);
     // Unknown on a controller without a thumb rest, where nothing binds it
     in->thumbrestTouch = handTouch(ctx, ctx->thumbrestTouchAction, hand);
     int stick = 0;
@@ -309,10 +311,14 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
                     || fabsf(state.currentState.y) > HAND_STICK_PRESS;
         }
     }
-    in->thumbPress = stick || handPressed(ctx, ctx->rightClickAction, hand)
-            || handPressed(ctx, ctx->middleClickAction, hand)
-            || handPressed(ctx, ctx->toggleAction, hand)
-            || (ctx->menuBound && handPressed(ctx, ctx->menuAction, hand));
+    // The stick pushed over or clicked; A or X, the right click, is the
+    // lower button and B or Y, the middle click, the upper. The left menu
+    // button puts the thumb on the stick, not on X (handThumbPresses).
+    handThumbPresses(stick || handPressed(ctx, ctx->toggleAction, hand),
+                     handPressed(ctx, ctx->rightClickAction, hand),
+                     handPressed(ctx, ctx->middleClickAction, hand),
+                     ctx->menuBound && handPressed(ctx, ctx->menuAction, hand),
+                     in->thumbPress);
 }
 
 // One hand's pose this frame: the controller read, the weights smoothed,
@@ -336,7 +342,9 @@ static void poseHand(XrCtx* ctx, int hand, float dt) {
                                           ctx->predictedDisplayTime, &aim))
             && (aim.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
         Vec3 along = handAimDirection(aim.pose.orientation, hand == HAND_LEFT);
-        handSteerIndex(&angles, pose->index, along, 1.0f);
+        // Only a pointing index, off the trigger with the hand closed, and
+        // not a loose one with the hand open
+        handSteerIndex(&angles, pose->index, along, handPointing(pose));
     }
     float world[HAND_BONE_COUNT][16];
     handPoseBones(&angles, world);
@@ -883,7 +891,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadControllerModel(JNIEnv* 
 }
 
 // Whether the model is drawn, the setting each session starts from, which the
-// Display tab's row can change. Handed down before the first frame.
+// Display tab's row can change. Handed down before the first frame, and again
+// mid-session where the palette's hand mode row turns it on; it is read each
+// frame, so the change shows on the next.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetControllerModel(JNIEnv* env, jobject thiz,
                                                                       jlong handle, jboolean on) {
@@ -892,11 +902,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetControllerModel(JNIEnv* env
         return;
     }
     ctx->modelOn = on ? 1 : 0;
-    LOGEV("controller model %s at the start of the session", on ? "on" : "off");
+    LOGEV("controller model %s", on ? "on" : "off");
 }
 
 // What the model is drawn as, a hand at each grip or the bundled controller,
-// from the settings. Handed down before the first frame.
+// from the settings. Handed down before the first frame, and again mid-session
+// from the palette's hand mode row. Either can be drawn at any time: the
+// controller's mesh goes up with every session and the hands are made the
+// first time they are drawn. updateControllerModels reads this each frame and
+// clears the hands' pose when they go, so the switch shows on the next frame
+// and hands coming back fade in.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetControllerLook(JNIEnv* env, jobject thiz,
                                                                      jlong handle,

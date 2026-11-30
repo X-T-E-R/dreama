@@ -456,6 +456,7 @@ object StreamSettingsMapper {
     const val KEY_HAND_TRACKING = PreferenceConfiguration.VR_HAND_TRACKING_PREF_STRING
     const val KEY_SHOW_RAY = PreferenceConfiguration.VR_SHOW_RAY_PREF_STRING
     const val KEY_CONTROLLER_LOOK = PreferenceConfiguration.VR_CONTROLLER_LOOK_PREF_STRING
+    const val KEY_CONTROLLER_MODEL = PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING
     const val KEY_POINTER_SLEEP = PreferenceConfiguration.VR_POINTER_SLEEP_PREF_STRING
     const val KEY_HEAD_AIM = PreferenceConfiguration.VR_HEAD_AIM_PREF_STRING
     const val KEY_CLICK_SOUND = PreferenceConfiguration.VR_CLICK_SOUND_PREF_STRING
@@ -910,6 +911,19 @@ object StreamSettingsMapper {
     /** Setting: "手柄外观 手 / 手柄". */
     fun setControllerLook(store: PrefsStore, look: ControllerLook) {
         store.putString(KEY_CONTROLLER_LOOK, look.prefValue)
+    }
+
+    /**
+     * The palette's 「手模式」 开 / 关: the look (hands, or the controller) and the 显示 panel's
+     * 手柄模型 switch turned on, so leaving hand mode shows the controller rather than nothing.
+     * One write, the same keys the settings' 手柄外观 and the panel's row use.
+     */
+    @JvmStatic
+    fun setControllerHandMode(store: PrefsStore, hands: Boolean) {
+        store.batch { b ->
+            b.putString(KEY_CONTROLLER_LOOK, (if (hands) ControllerLook.HAND else ControllerLook.CONTROLLER).prefValue)
+            b.putBoolean(KEY_CONTROLLER_MODEL, true)
+        }
     }
 
     fun setPointerSleep(store: PrefsStore, enabled: Boolean) {

@@ -280,6 +280,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private volatile SessionListener sessionListener;
     private Context prefsContext;
     private PreferenceConfiguration prefConfig;
+    // How the controllers are drawn right now, for the palette's 「手模式」
+    // row: CONTROLLER_LOOK_MODEL_ON and CONTROLLER_LOOK_HANDS bits, or -1
+    // before the session hands them down. Written at the session's start, by
+    // the 显示 panel's 手柄模型 row (frame loop) and by setControllerHandMode
+    // (palette worker); read by the palette worker each drain.
+    private final AtomicInteger controllerLook = new AtomicInteger(-1);
+    public static final int CONTROLLER_LOOK_MODEL_ON = 1;
+    public static final int CONTROLLER_LOOK_HANDS = 2;
 
     // The baked rooms that ship with the app, a mesh and its atlases each,
     // named by the picker cell that shows them in roomMeshFile and
@@ -704,10 +712,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // The controller model's .room file, whole
     private native void nativeUploadControllerModel(long ctx, ByteBuffer mesh, int length);
     // Whether the controller model is drawn, which the Display tab's row
-    // then writes back
+    // then writes back; also sent mid-session by the palette's 「手模式」
     private native void nativeSetControllerModel(long ctx, boolean on);
     // Whether that model is drawn as a hand at each grip rather than the
-    // controller, from the settings
+    // controller, from the settings, or mid-session from 「手模式」
     private native void nativeSetControllerLook(long ctx, boolean hands);
     private native void nativeUploadPicker(long ctx, ByteBuffer grid, ByteBuffer button, int cells);
     private native void nativeUploadCogSheet(long ctx, int art, ByteBuffer sheet);
@@ -1161,6 +1169,47 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 nativeNotifyPalettePlaybackStart(nativeCtx);
             }
         }
+    }
+
+    /**
+     * The palette's 「手模式」: hands at each grip when on, the controller when
+     * off, and the model drawn either way, so leaving hand mode shows the
+     * controller rather than nothing. Applied at once; the caller saves it.
+     */
+    public void setControllerHandMode(boolean hands) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetControllerModel(nativeCtx, true);
+                nativeSetControllerLook(nativeCtx, hands);
+            }
+        }
+        PreferenceConfiguration p = prefConfig;
+        if (p != null) {
+            p.vrControllerModel = true;
+            p.vrControllerHands = hands;
+        }
+        controllerLook.set(CONTROLLER_LOOK_MODEL_ON | (hands ? CONTROLLER_LOOK_HANDS : 0));
+    }
+
+    /**
+     * How the controllers are drawn right now as CONTROLLER_LOOK_* bits, or -1
+     * while no session has handed them down.
+     */
+    public int getControllerLookState() {
+        return controllerLook.get();
+    }
+
+    // Only the model's switch, from the 显示 panel's row: the look stays
+    private void noteControllerModel(boolean on) {
+        int cur;
+        int next;
+        do {
+            cur = controllerLook.get();
+            if (cur < 0) {
+                return;
+            }
+            next = on ? (cur | CONTROLLER_LOOK_MODEL_ON) : (cur & ~CONTROLLER_LOOK_MODEL_ON);
+        } while (!controllerLook.compareAndSet(cur, next));
     }
 
     public void markPaletteEdited() {
@@ -2798,6 +2847,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         nativeSetGamepad(nativeCtx, prefs.vrGamepadToggle, prefs.deadzonePercentage);
         nativeSetControllerModel(nativeCtx, prefs.vrControllerModel);
         nativeSetControllerLook(nativeCtx, prefs.vrControllerHands);
+        controllerLook.set((prefs.vrControllerModel ? CONTROLLER_LOOK_MODEL_ON : 0)
+                | (prefs.vrControllerHands ? CONTROLLER_LOOK_HANDS : 0));
         nativeSetTriggerScreenAdjust(nativeCtx, prefs.vrTriggerScreenAdjust);
         nativeSetScreenFaceViewer(nativeCtx, prefs.vrScreenFaceViewer);
         nativeSetPaletteHand(nativeCtx, prefs.vrPaletteOnRightHand);
@@ -4384,6 +4435,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (prefConfig != null) {
                 prefConfig.vrControllerModel = on;
             }
+            // The palette's 「手模式」 reads it on its next drain
+            noteControllerModel(on);
             PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
                     .putBoolean(PreferenceConfiguration.VR_CONTROLLER_MODEL_PREF_STRING, on)
                     .apply();
@@ -4974,6 +5027,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         clock = null;
         prefConfig = null;
         prefsContext = null;
+        controllerLook.set(-1);
         inputListener = null;
         sessionListener = null;
         screenPresetLabels = null;

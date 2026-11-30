@@ -39,38 +39,56 @@ static const FingerSpec FINGERS[HAND_FINGERS] = {
 static const Vec3 THUMB_DIR = { -0.55f, 0.78f, -0.30f };
 static const Vec3 THUMB_NAIL = { -0.70f, -0.05f, 0.71f };
 
-// Flexion of the knuckle, the middle joint and the end joint. The index
-// straight out; hooked on the trigger at rest (curl HAND_INDEX_ON_TRIGGER)
-// and with the trigger pulled all the way, its pad on the trigger's face both
-// times and its knuckle well bent at the end, so a full grip and a full pull
-// make a fist; and the index in a pinch, its pad on the thumb's.
-static const float INDEX_OPEN[3] = { 0.06f, 0.10f, 0.06f };
+// Flexion of the knuckle, the middle joint and the end joint. The index off
+// the trigger, loose with the hand open and straight out pointing with it
+// closed; hooked on the trigger at rest (curl HAND_INDEX_ON_TRIGGER) and with
+// the trigger pulled all the way, its pad on the trigger's face both times
+// and its knuckle well bent at the end, so a full grip and a full pull make a
+// fist; and the index in a pinch, its pad on the thumb's.
+static const float INDEX_RELAXED[3] = { 0.22f, 0.36f, 0.20f };
+static const float INDEX_POINT[3] = { 0.06f, 0.10f, 0.06f };
 static const float INDEX_ON_TRIGGER[3] = { 0.11f, 1.22f, 0.76f };
 static const float INDEX_FIST[3] = { 0.62f, 1.32f, 0.92f };
 static const float INDEX_PINCH[3] = { 1.37f, 0.39f, 0.59f };
-// The middle, ring and little fingers lying on the handle with nothing
-// pressed, and closed on it with the grip pressed. Solved against the bundled
-// controller model: at rest each touches it without going in, gripped each
-// wraps it pressing in 2-3 mm as a squeezing hand's skin does, and every step
-// between goes in under 2 mm, so a half pressed grip never sinks a finger
-// through. The middle sits
-// under the trigger, where the handle is deep, so it curls the least.
-static const float FINGER_REST[HAND_FINGERS][3] = {
-    { 0 }, { 0 }, { 1.20f, 0.80f, 0.60f }, { 0.75f, 1.90f, 1.00f }, { 0.85f, 1.90f, 1.00f },
+// The middle, ring and little fingers relaxed with the grip let go, loose in
+// front of the handle and curled a little more toward the little finger, as
+// an open hand at rest is; and closed round the handle with the grip
+// pressed. Solved against the bundled controller model: relaxed each is
+// clear of it, gripped each wraps it pressing in 2-3 mm as a squeezing
+// hand's skin does, and every step between goes in under 2 mm, so a half
+// pressed grip never sinks a finger through. The middle closes under the
+// trigger, where the handle is deep, so it curls the least.
+static const float FINGER_RELAXED[HAND_FINGERS][3] = {
+    { 0 }, { 0 }, { 0.30f, 0.45f, 0.25f }, { 0.36f, 0.52f, 0.28f }, { 0.42f, 0.58f, 0.30f },
 };
 static const float FINGER_GRIP[HAND_FINGERS][3] = {
     { 0 }, { 0 }, { 1.42f, 1.22f, 0.76f }, { 1.00f, 1.90f, 1.30f }, { 1.10f, 1.90f, 1.30f },
 };
+// On the way round, the middle passes under the trigger's lower end, which
+// comes down past its knuckle: it is turned toward the little finger by this
+// much halfway there, and the ring with it to keep out of its way, so it goes
+// under rather than through. None at either end.
+static const float FINGER_DODGE[HAND_FINGERS] = { 0.0f, 0.0f, 0.25f, 0.12f, 0.0f };
+#define DODGE_FROM 0.15f
+#define DODGE_TO 0.95f
+// How each joint of the three follows their curl, as a power of it. The ring
+// and little fingers curl their two end joints first and the knuckle last,
+// as a hand closing round a handle does, so each tip comes in round the
+// handle and not through it. The middle bends all three evenly: knuckle last
+// would swing its tip up into the trigger's lower end, which it passes under.
+static const float FINGER_EASE[HAND_FINGERS][3] = {
+    { 0 }, { 0 }, { 1.0f, 1.0f, 1.0f }, { 2.0f, 0.7f, 0.7f }, { 2.0f, 0.7f, 0.7f },
+};
 // What a grip pressed all the way adds to the three fingers' knuckles
 #define SQUEEZE_FLEX 0.03f
 // How much of its fan the index gives up as it curls, and each of the other
-// three round the handle
+// three relaxed and round the handle
 #define FAN_CLOSE 0.6f
+#define FAN_RELAXED 0.0f
 #define FAN_HELD 0.48f
 
-// The thumb's three poses: flexion, spread and twist of the metacarpal, then
-// flexion of the two joints past it. Lifted off the controller, resting on
-// its face, and meeting the index in a pinch.
+// The thumb's poses: flexion, spread and twist of the metacarpal, then
+// flexion of the two joints past it
 typedef struct {
     float metaFlex;
     float metaSpread;
@@ -79,20 +97,41 @@ typedef struct {
     float tipFlex;
 } ThumbKey;
 
-// Solved against the bundled controller model: at rest the pad lies on the
-// stick with the thumb laid flat along the face, lifted it stands up well
-// clear of the top of the controller, a thumb up, so the two read apart at a
-// glance, and in a pinch its pad meets the index's with neither in the
-// controller by more than a couple of millimetres
-static const ThumbKey THUMB_LIFT = { -0.87f, 0.98f, -0.57f, 0.31f, -0.11f };
-static const ThumbKey THUMB_REST = { -0.48f, 0.21f, -0.07f, 0.77f, 0.34f };
+// Solved against the bundled controller model. Off the face it is loose with
+// the hand open, out from the side of the hand and leaning forward over the
+// index, slightly bent, clear of the tracking ring; and with the hand closed
+// it stands up clear of the top of the controller, a thumb up, so the two
+// read apart at a glance. Down on the face its pad lies on the spot it works:
+// the stick, the lower button or the upper one, laid flat along the face. In
+// a pinch its pad meets the index's with neither in the controller by more
+// than a couple of millimetres. The face buttons are not in the model, so
+// their places are where the controller has them, beside the stick toward
+// the outside, the pad a button's height off the face.
+static const ThumbKey THUMB_RELAXED = { -0.48f, 0.05f, -0.22f, 0.22f, 0.10f };
+static const ThumbKey THUMB_UP = { -0.87f, 0.98f, -0.57f, 0.31f, -0.11f };
+static const ThumbKey THUMB_ON[HAND_SPOTS] = {
+    { -0.48f, 0.21f, -0.07f, 0.77f, 0.34f },
+    { -0.76f, 0.03f, 0.19f, 0.96f, 0.75f },
+    { -0.57f, 0.07f, -0.20f, 0.68f, 0.57f },
+};
 static const ThumbKey THUMB_PINCH = { 0.38f, 0.41f, -0.62f, 0.66f, -0.12f };
-// A straight mix of two of those cuts through the controller on the way: up
-// through the tracking ring from lifted to resting, down through the face
-// into a pinch. Each way is bowed out round it instead, by these added in
-// full halfway and not at all at either end. Solved against the same model.
-static const ThumbKey THUMB_REST_ARC = { 0.0f, -0.40f, 0.0f, 0.0f, 0.0f };
-static const ThumbKey THUMB_PINCH_ARC = { 0.0f, 0.40f, 0.0f, 0.0f, 0.0f };
+// A straight mix of two of those can cut through the controller on the way:
+// from loose to a thumb up through the ring, from a thumb up down onto the
+// face through the ring again, and from anywhere into a pinch down through
+// the face. Each way is bowed out round it instead, by an arc added in full
+// halfway and not at all at either end, which depends on where the thumb
+// sets out from; the thumb up's way down is wanted from when the thumb is
+// halfway up. Solved against the same model.
+static const ThumbKey THUMB_UP_ARC = { -0.10f, 0.09f, 0.03f, -0.09f, -0.04f };
+static const ThumbKey THUMB_DOWN_ARC_RELAXED = { 0.0f, -0.16f, 0.0f, 0.0f, 0.0f };
+static const ThumbKey THUMB_DOWN_ARC_UP = { 0.0f, -0.40f, 0.0f, 0.0f, 0.0f };
+static const ThumbKey THUMB_PINCH_ARC_RELAXED = { -0.01f, 0.62f, 0.06f, 0.73f, 0.0f };
+static const ThumbKey THUMB_PINCH_ARC_UP = { 0.0f, 0.40f, 0.0f, 0.0f, 0.0f };
+static const ThumbKey THUMB_PINCH_ARC_ON[HAND_SPOTS] = {
+    { 0.0f, 0.40f, 0.0f, 0.0f, 0.0f },
+    { 0.17f, 0.49f, -0.66f, -0.17f, -0.56f },
+    { 0.10f, 0.61f, -0.13f, 0.11f, -0.25f },
+};
 
 // Where the hand sits on the grip, fitted to the bundled controller model as
 // it is drawn there (models/controller.room): +y up out of the top of the
@@ -305,7 +344,15 @@ void handSkinVertex(const float* vertex, const float skin[HAND_BONE_COUNT][16], 
 // ---------------------------------------------------------------------------
 // From the controller to the pose
 
+void handThumbPresses(int stick, int lowerButton, int upperButton, int menu,
+                      int press[HAND_SPOTS]) {
+    press[HAND_SPOT_STICK] = stick || menu;
+    press[HAND_SPOT_LOWER] = lowerButton != 0;
+    press[HAND_SPOT_UPPER] = upperButton != 0;
+}
+
 void handPoseTarget(const HandInput* in, HandPose* out) {
+    memset(out, 0, sizeof(*out));
     float trigger = clamp01(in->trigger);
     if (trigger < HAND_TRIGGER_FLOOR) {
         trigger = 0.0f;
@@ -322,24 +369,42 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
         indexBase = HAND_INDEX_LIFTED;
     }
     out->index = indexBase + (1.0f - indexBase) * trigger;
-    // The other three lie on the handle and the grip closes them on it
-    out->middle = grip;
-    out->ring = grip;
-    out->pinky = grip;
+    // The other three are the grip's, relaxed with it let go and closed round
+    // the handle with it pressed. The middle leads and the little finger
+    // follows, so a grip part pressed shows them closing one after another.
+    out->middle = clamp01(grip / 0.85f);
+    out->ring = clamp01((grip - 0.05f) / 0.88f);
+    out->pinky = clamp01((grip - 0.10f) / 0.90f);
 
-    // The thumb is down on the face where the controller feels it there, on
-    // the stick, a button or a thumb rest, or wherever it is pressing
-    // something; where nothing can feel it, it hovers most of the way down,
-    // as a thumb mostly is
-    int onControls = in->thumbTouch == 1 || in->thumbPress;
-    if (onControls || in->thumbrestTouch == 1) {
-        out->thumbRest = 1.0f;
+    // The thumb is down on what it is pressing, or else on what the
+    // controller feels it on, shared between two it lies across; on a thumb
+    // rest it is drawn on the lower button, which the rest is beside. Where
+    // nothing can feel it, it hovers most of the way down over the stick, as
+    // a thumb mostly is.
+    int pressed = 0, touched = 0, felt = 1;
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        pressed += in->thumbPress[s] != 0;
+        touched += in->thumbTouch[s] == 1;
+        felt = felt && in->thumbTouch[s] != HAND_TOUCH_UNKNOWN;
     }
-    else if (in->thumbTouch == 0) {
-        out->thumbRest = 0.0f;
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        if (pressed > 0) {
+            out->thumbOn[s] = in->thumbPress[s] ? 1.0f / (float)pressed : 0.0f;
+        }
+        else if (touched > 0) {
+            out->thumbOn[s] = in->thumbTouch[s] == 1 ? 1.0f / (float)touched : 0.0f;
+        }
+        else {
+            out->thumbOn[s] = 0.0f;
+        }
     }
-    else {
-        out->thumbRest = HAND_THUMB_UNKNOWN;
+    if (pressed == 0 && touched == 0) {
+        if (in->thumbrestTouch == 1) {
+            out->thumbOn[HAND_SPOT_LOWER] = 1.0f;
+        }
+        else if (!felt) {
+            out->thumbOn[HAND_SPOT_STICK] = HAND_THUMB_UNKNOWN;
+        }
     }
 
     // The trigger is the pointer's click, so a pull only pinches with the
@@ -347,13 +412,18 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
     // rest. A thumb on the stick stays there while the index pulls, and
     // where the controller cannot feel the thumb it is never taken as free.
     // With the grip closed as well it is a fist instead.
-    int thumbFree = !onControls && in->thumbTouch == 0;
+    int thumbFree = pressed == 0 && touched == 0 && felt;
     out->pinch = thumbFree ? trigger * (1.0f - grip) : 0.0f;
     out->squeeze = smoothstepf(0.90f, 1.0f, grip);
 }
 
+// Within this of its target a weight is there: it lands on it exactly
+// rather than creeping on toward it for ever
+#define HAND_FOLLOW_SNAP 1e-6f
+
 static float follow(float from, float to, float dt, float tau) {
-    return from + (to - from) * (1.0f - expf(-dt / tau));
+    float next = from + (to - from) * (1.0f - expf(-dt / tau));
+    return fabsf(to - next) < HAND_FOLLOW_SNAP ? to : next;
 }
 
 void handPoseFilterStep(HandPoseFilter* filter, const HandPose* target, float dt) {
@@ -371,9 +441,13 @@ void handPoseFilterStep(HandPoseFilter* filter, const HandPose* target, float dt
     HandPose* p = &filter->pose;
     p->index = follow(p->index, target->index, dt, HAND_TAU_FINGER_S);
     p->middle = follow(p->middle, target->middle, dt, HAND_TAU_FINGER_S);
-    p->ring = follow(p->ring, target->ring, dt, HAND_TAU_FINGER_S);
-    p->pinky = follow(p->pinky, target->pinky, dt, HAND_TAU_FINGER_S);
-    p->thumbRest = follow(p->thumbRest, target->thumbRest, dt, HAND_TAU_THUMB_S);
+    p->ring = follow(p->ring, target->ring, dt, HAND_TAU_RING_S);
+    p->pinky = follow(p->pinky, target->pinky, dt, HAND_TAU_PINKY_S);
+    // All at the one rate, so the spots' weights between them never come to
+    // more than one
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        p->thumbOn[s] = follow(p->thumbOn[s], target->thumbOn[s], dt, HAND_TAU_THUMB_S);
+    }
     p->pinch = follow(p->pinch, target->pinch, dt, HAND_TAU_PINCH_S);
     p->squeeze = follow(p->squeeze, target->squeeze, dt, HAND_TAU_SQUEEZE_S);
 }
@@ -390,19 +464,46 @@ static ThumbKey mixThumb(ThumbKey a, ThumbKey b, ThumbKey arc, float t) {
     return out;
 }
 
+// sum += k * w
+static void addKey(ThumbKey* sum, ThumbKey k, float w) {
+    sum->metaFlex += w * k.metaFlex;
+    sum->metaSpread += w * k.metaSpread;
+    sum->metaTwist += w * k.metaTwist;
+    sum->baseFlex += w * k.baseFlex;
+    sum->tipFlex += w * k.tipFlex;
+}
+
+float handClosed(const HandPose* pose) {
+    return clamp01((pose->middle + pose->ring + pose->pinky) / 3.0f);
+}
+
+float handPointing(const HandPose* pose) {
+    return smoothstepf(0.25f, 0.85f, handClosed(pose));
+}
+
+// 0 at either end of the way round the handle, 1 in the middle of it
+static float dodgeOf(float c) {
+    float t = clamp01((c - DODGE_FROM) / (DODGE_TO - DODGE_FROM));
+    float s = sinf((float)M_PI * t);
+    return s * s;
+}
+
 void handPoseAngles(const HandPose* pose, HandAngles* out) {
     memset(out, 0, sizeof(*out));
     float curls[HAND_FINGERS] = { 0.0f, pose->index, pose->middle, pose->ring, pose->pinky };
     float pinch = clamp01(pose->pinch);
     float squeeze = clamp01(pose->squeeze);
+    float point = handPointing(pose);
     for (int f = HAND_INDEX; f < HAND_FINGERS; f++) {
         float c = clamp01(curls[f]);
         for (int j = 0; j < 3; j++) {
             float flex;
             if (f == HAND_INDEX) {
-                // Open to hooked on the trigger, then on round the pull
+                // Off the trigger, loose or pointing; to hooked on the
+                // trigger, then on round the pull
+                float lifted = mixf(INDEX_RELAXED[j], INDEX_POINT[j], point);
                 if (c <= HAND_INDEX_ON_TRIGGER) {
-                    flex = mixf(INDEX_OPEN[j], INDEX_ON_TRIGGER[j], c / HAND_INDEX_ON_TRIGGER);
+                    flex = mixf(lifted, INDEX_ON_TRIGGER[j], c / HAND_INDEX_ON_TRIGGER);
                 }
                 else {
                     flex = mixf(INDEX_ON_TRIGGER[j], INDEX_FIST[j],
@@ -411,20 +512,54 @@ void handPoseAngles(const HandPose* pose, HandAngles* out) {
                 flex = mixf(flex, INDEX_PINCH[j], pinch);
             }
             else {
-                // From lying on the handle to closed on it
-                flex = mixf(FINGER_REST[f][j], FINGER_GRIP[f][j], c);
+                // From relaxed and open to closed round the handle
+                flex = mixf(FINGER_RELAXED[f][j], FINGER_GRIP[f][j], powf(c, FINGER_EASE[f][j]));
                 if (j == 0) {
                     flex += SQUEEZE_FLEX * squeeze;
                 }
             }
             out->flex[HAND_BONE(f, j)] = flex;
         }
-        float fanClose = f == HAND_INDEX ? FAN_CLOSE * c : FAN_HELD;
-        out->spread[HAND_BONE(f, 0)] = -FINGERS[f].fan * fanClose;
+        float fanClose = f == HAND_INDEX ? FAN_CLOSE * c : mixf(FAN_RELAXED, FAN_HELD, c);
+        out->spread[HAND_BONE(f, 0)] = -FINGERS[f].fan * fanClose - FINGER_DODGE[f] * dodgeOf(c);
     }
 
-    ThumbKey thumb = mixThumb(THUMB_LIFT, THUMB_REST, THUMB_REST_ARC, clamp01(pose->thumbRest));
-    thumb = mixThumb(thumb, THUMB_PINCH, THUMB_PINCH_ARC, pinch);
+    // Off the face, loose or a thumb up as the hand closes
+    ThumbKey thumb = mixThumb(THUMB_RELAXED, THUMB_UP, THUMB_UP_ARC, point);
+    // Down on the spots it is on, the weights between them placing it, and
+    // bowed on the way by what it comes down from
+    float on[HAND_SPOTS], down = 0.0f;
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        on[s] = clamp01(pose->thumbOn[s]);
+        down += on[s];
+    }
+    if (down > 1.0f) {
+        for (int s = 0; s < HAND_SPOTS; s++) {
+            on[s] /= down;
+        }
+        down = 1.0f;
+    }
+    ThumbKey spot = THUMB_ON[HAND_SPOT_STICK];
+    if (down > 1e-4f) {
+        spot = (ThumbKey){ 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int s = 0; s < HAND_SPOTS; s++) {
+            addKey(&spot, THUMB_ON[s], on[s] / down);
+        }
+    }
+    float upWay = clamp01(2.0f * point);
+    ThumbKey arc = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    addKey(&arc, THUMB_DOWN_ARC_RELAXED, 1.0f - upWay);
+    addKey(&arc, THUMB_DOWN_ARC_UP, upWay);
+    thumb = mixThumb(thumb, spot, arc, down);
+    // Then into a pinch, bowed by the arc of each place it sets out from, as
+    // much as it was there
+    arc = (ThumbKey){ 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    addKey(&arc, THUMB_PINCH_ARC_RELAXED, (1.0f - down) * (1.0f - point));
+    addKey(&arc, THUMB_PINCH_ARC_UP, (1.0f - down) * point);
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        addKey(&arc, THUMB_PINCH_ARC_ON[s], on[s]);
+    }
+    thumb = mixThumb(thumb, THUMB_PINCH, arc, pinch);
     out->flex[HAND_BONE(HAND_THUMB, 0)] = thumb.metaFlex;
     out->spread[HAND_BONE(HAND_THUMB, 0)] = thumb.metaSpread;
     out->twist[HAND_BONE(HAND_THUMB, 0)] = thumb.metaTwist;

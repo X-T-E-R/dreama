@@ -295,6 +295,13 @@ data class PaletteStrings(
     val audioUnsupportedSkipped: String = "跳过了无法解码的音轨",
     // The 巨幕 preset's chip on the 屏幕 page's 距离 row
     val screenGiant: String = "巨幕",
+    // The 屏幕 tab's second page: 「手模式」, a hand drawn at each grip or the controller
+    // model, reached from the link beside the gesture hint on its first page
+    val screenMoreHandMode: String = "手模式",
+    val rowHandMode: String = "手模式",
+    val handModeHint: String = "开：手代替手柄 · 关：显示手柄",
+    // In place of the hint while the 显示 panel has the controller model off
+    val handModeModelOffHint: String = "手柄模型已在显示面板关闭，点开或关恢复显示",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -444,6 +451,8 @@ sealed class PaletteHover {
     data object Pin : PaletteHover()
     data object SubtitleMoreFooter : PaletteHover()
     data object StoragePermAction : PaletteHover()
+    /** The 「手模式 ›」 link at the right of the 屏幕 tab's first page footer. */
+    data object ScreenMoreFooter : PaletteHover()
     data class Row(
         val index: Int,
         val chipIndex: Int = -1,
@@ -483,6 +492,11 @@ data class PaletteActionResult(
     val saveGlobalSettings: Boolean = false,
     /** Quality id the viewer chose on the 清晰度 row (the playing id cancels a pending switch). */
     val qualityRequestId: String? = null,
+    /**
+     * The 「手模式」 row was switched: the model is now drawn, as hands when
+     * [PaletteController.controllerHands], else as the controller. Applied live and saved.
+     */
+    val handModeChanged: Boolean = false,
 )
 
 /**
@@ -515,6 +529,40 @@ class PaletteController(
     // The 舒适 tab's page (the 屏幕 tab's place round the viewer): 0 the eyes, 1 the posture
     var comfortPage: Int = 0
         private set
+    /** 屏幕 tab: page 0 = 大小 / 距离 / 曲度 / 环境, page 1 = 「手模式」 (and ‹ 返回). */
+    var screenPage: Int = 0
+        private set
+    /**
+     * How the renderer draws the controllers, kept in step with it by [syncControllerLook]:
+     * whether the model is drawn at all (the 显示 panel's 手柄模型 row) and whether it is drawn
+     * as hands rather than the controller (the settings' 手柄外观).
+     */
+    var controllerModelOn: Boolean = true
+        private set
+    var controllerHands: Boolean = true
+        private set
+    /**
+     * Whether [page] of the 屏幕 tab is its 「手模式」 page; round the viewer the tab is 舒适, whose
+     * 「手模式」 page comes after its two pages of sliders.
+     */
+    fun isHandModePage(page: Int): Boolean =
+        page == if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE
+    /** The 屏幕 tab (round the viewer the 舒适 tab) is showing its 「手模式」 page. */
+    val onHandModePage: Boolean
+        get() = activeTab == XrShared.PALETTE_TAB_SCREEN && isHandModePage(activePage)
+    /** 「手模式」 reads 开 only when hands are what is drawn: the look is hands and the model is on. */
+    val handModeOn: Boolean
+        get() = controllerHands && controllerModelOn
+    /**
+     * The 「手模式」 chip shown chosen: 开 (0) for hands, 关 (1) for the controller, and neither
+     * (-1) while the 显示 panel has the model off, when nothing is drawn at all.
+     */
+    val handModeChip: Int
+        get() = when {
+            !controllerModelOn -> -1
+            controllerHands -> 0
+            else -> 1
+        }
     var subtitleLoadFailed: Boolean = false
     var subtitleGlUnavailable: Boolean = false
         set(value) {
@@ -544,7 +592,7 @@ class PaletteController(
         get() = when (activeTab) {
             XrShared.PALETTE_TAB_DANMAKU -> danmakuPage
             XrShared.PALETTE_TAB_SUBTITLE -> subtitlePage
-            XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortPage else 0
+            XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortPage else screenPage
             else -> 0
         }
     var isPinned: Boolean = false
@@ -1029,6 +1077,8 @@ class PaletteController(
     fun showQualityRow(): PaletteActionResult {
         if (!qualityLayout) return PaletteActionResult()
         if (activeTab == XrShared.PALETTE_TAB_DANMAKU) danmakuPage = 0
+        screenPage = 0
+        comfortPage = 0
         activeTab = XrShared.PALETTE_TAB_SUBTITLE
         subtitlePage = 0
         quality.resetCursor()
@@ -1100,6 +1150,12 @@ class PaletteController(
         activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
             row == SubtitleTabLayout.failedRow(qualityLayout) &&
             !subtitleGlUnavailable && subtitleLoadFailed && selectedSubtitleIndex > 0
+
+    /**
+     * True for the 「手模式」 page's last row, "‹ 返回" to the first page of the 屏幕 tab (round
+     * the viewer the 舒适 tab).
+     */
+    private fun isScreenBackRow(row: Int): Boolean = onHandModePage && row == 3
 
     /** Page a click on subtitle-tab nav row [row] leads to, or -1 when the row is not a live nav row. */
     private fun subtitleNavTarget(row: Int, splitSide: Int): Int {
@@ -1445,8 +1501,11 @@ class PaletteController(
             1, 2, 3 -> true
             else -> false
         }
-        // Round the viewer the 舒适 tab: its three sliders a page, the fourth row the other page
-        XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortRowAdjustable(page, row) else when (row) {
+        // Round the viewer the 舒适 tab: its three sliders a page, the fourth row the other page;
+        // its 「手模式」 page is the 屏幕 tab's
+        XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
+            row == SCREEN_HAND_MODE_ROW // Rows 1, 2 nothing to adjust; row 3 is "‹ 返回"
+        } else if (immersiveActive) comfortRowAdjustable(page, row) else when (row) {
             0 -> screenSizeDisabledMessage == null
             1 -> screenDistDisabledMessage == null
             2 -> curvatureDisabledMessage == null
@@ -1511,7 +1570,10 @@ class PaletteController(
                 else global.depthLayer != DepthLayerLevel.OFF
             else -> false
         }
-        XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortResetVisible(page, row) else when (row) {
+        XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
+            // Hands are where a new install starts
+            row == SCREEN_HAND_MODE_ROW && !handModeOn
+        } else if (immersiveActive) comfortResetVisible(page, row) else when (row) {
             0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
             1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
             2 -> curvatureDisabledMessage == null && global.screenCurvaturePct != 0
@@ -1599,6 +1661,7 @@ class PaletteController(
         }
         if (activeTab == XrShared.PALETTE_TAB_SCREEN && clamped != XrShared.PALETTE_TAB_SCREEN) {
             comfortPage = 0
+            screenPage = 0
         }
         quality.resetCursor()
         activeTab = clamped
@@ -1619,20 +1682,21 @@ class PaletteController(
         return selectTab(next)
     }
 
-    /** Left-stick Y page switch on Danmaku (3 pages: 0 <-> 1 <-> 2), Subtitle or 舒适 (0 <-> 1). */
+    /**
+     * Left-stick Y page switch on Danmaku (3 pages: 0 <-> 1 <-> 2), Subtitle (0 <-> 1, or three
+     * pages with 清晰度), Screen (0 <-> 1, 「手模式」) or, round the viewer, 舒适 (0 <-> 1 <->
+     * 2, 「手模式」).
+     */
     fun stepPage(dir: Int): PaletteActionResult {
         if (dir == 0) return PaletteActionResult()
-        if (activeTab == XrShared.PALETTE_TAB_SCREEN && immersiveActive) {
-            val target = (comfortPage + if (dir < 0) 1 else -1).coerceIn(0, ImmersiveComfortRow.PAGE_COUNT - 1)
-            if (target == comfortPage) {
+        if (activeTab == XrShared.PALETTE_TAB_SCREEN) {
+            val last = if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE
+            val cur = activePage
+            val target = (cur + if (dir < 0) 1 else -1).coerceIn(0, last)
+            if (target == cur) {
                 return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
             }
-            comfortPage = target
-            return PaletteActionResult(
-                changed = true,
-                hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                clickSound = true,
-            )
+            return setScreenPage(target)
         }
         if (activeTab == XrShared.PALETTE_TAB_DANMAKU) {
             if (!danmakuControlsEnabled) {
@@ -1668,6 +1732,41 @@ class PaletteController(
             )
         }
         return PaletteActionResult()
+    }
+
+    /** Turns the 屏幕 tab to [page], or round the viewer the 舒适 tab. */
+    private fun setScreenPage(page: Int): PaletteActionResult {
+        if (immersiveActive) comfortPage = page else screenPage = page
+        return PaletteActionResult(
+            changed = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
+    }
+
+    /**
+     * Takes how the renderer draws the controllers right now: the 显示 panel can switch the model
+     * off and on mid-session, and the settings set the look the session started with.
+     */
+    fun syncControllerLook(modelOn: Boolean, hands: Boolean) {
+        controllerModelOn = modelOn
+        controllerHands = hands
+    }
+
+    /**
+     * 「手模式」 开 draws hands, 关 the controller; either way the model is switched on, so leaving
+     * hand mode always shows the controller rather than nothing.
+     */
+    private fun setHandMode(on: Boolean): PaletteActionResult {
+        if (controllerModelOn && controllerHands == on) return PaletteActionResult()
+        controllerModelOn = true
+        controllerHands = on
+        return PaletteActionResult(
+            changed = true,
+            handModeChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+        )
     }
 
     /** Toggles danmaku globally via Y button or TransportBar 「弹」 button. */
@@ -1731,6 +1830,14 @@ class PaletteController(
         ) {
             return PaletteHover.StoragePermAction
         }
+        // 屏幕 tab page 0: the 「手模式 ›」 link at the right of the gesture hint strip (round the
+        // viewer the 舒适 tab's first page, under its 更多 row)
+        if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 &&
+            py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
+            px >= SCREEN_MORE_BTN_X0 && px <= SCREEN_MORE_BTN_X1
+        ) {
+            return PaletteHover.ScreenMoreFooter
+        }
         // Rows 0..3
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val rw = XrShared.PALETTE_ROW_W.toFloat()
@@ -1769,6 +1876,9 @@ class PaletteController(
                 if (localX < rw * 0.5f) -1 else 1
             } else 0
             return PaletteHover.Row(index = row, splitSide = side)
+        }
+        if (isScreenBackRow(row)) {
+            return PaletteHover.Row(index = row)
         }
         if (activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
             when (subSlot(subtitlePage, row)) {
@@ -1911,6 +2021,13 @@ class PaletteController(
                 PaletteActionResult()
             }
         }
+        PaletteHover.ScreenMoreFooter -> {
+            if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0) {
+                setScreenPage(if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE)
+            } else {
+                PaletteActionResult()
+            }
+        }
         is PaletteHover.Row -> {
             val row = target.index
             val page = activePage
@@ -1945,6 +2062,8 @@ class PaletteController(
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
                     clickSound = true,
                 )
+            } else if (isScreenBackRow(row)) {
+                setScreenPage(0)
             } else if (subtitleNavTarget(row, target.splitSide) >= 0) {
                 setSubtitlePageResettingCursor(subtitleNavTarget(row, target.splitSide))
                 PaletteActionResult(
@@ -1952,16 +2071,11 @@ class PaletteController(
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
                     clickSound = true,
                 )
-            } else if (activeTab == XrShared.PALETTE_TAB_SCREEN && immersiveActive &&
+            } else if (activeTab == XrShared.PALETTE_TAB_SCREEN && immersiveActive && !onHandModePage &&
                 row == ImmersiveComfortRow.NAV_ROW
             ) {
                 // 舒适: 更多 on the first page, 返回 on the second
-                comfortPage = if (comfortPage == 0) 1 else 0
-                PaletteActionResult(
-                    changed = true,
-                    hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                    clickSound = true,
-                )
+                setScreenPage(if (comfortPage == 0) 1 else 0)
             } else if (!isRowAdjustable(activeTab, page, row)) {
                 PaletteActionResult()
             } else {
@@ -2010,7 +2124,10 @@ class PaletteController(
                 }
                 else -> PaletteActionResult()
             }
-            XrShared.PALETTE_TAB_SCREEN -> if (row == 3) {
+            XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
+                // [开] then [关]
+                if (row == SCREEN_HAND_MODE_ROW) setHandMode(chipIdx == 0) else PaletteActionResult()
+            } else if (row == 3) {
                 setEnvironment(PaletteEnvironment.fromOrdinal(chipIdx))
             } else {
                 PaletteActionResult()
@@ -2095,7 +2212,15 @@ class PaletteController(
                 }
                 else -> PaletteActionResult()
             }
-            XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) stepComfort(activePage, row, steps) else when (row) {
+            XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
+                if (row == SCREEN_HAND_MODE_ROW) {
+                    val wantOn = steps < 0 // Left chip is 开 (0), right chip is 关 (1)
+                    val res = setHandMode(wantOn)
+                    if (res.changed) res else PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                } else {
+                    PaletteActionResult()
+                }
+            } else if (immersiveActive) stepComfort(activePage, row, steps) else when (row) {
                 0 -> stepScreenFov(steps)
                 1 -> stepScreenDist(steps)
                 2 -> stepScreenCurvature(steps)
@@ -2201,7 +2326,8 @@ class PaletteController(
                     XrShared.PALETTE_FLOAT_SLIDER_W.toFloat()).coerceIn(0f, 1f)
                 setFloatSliderNormalized(frac)
             } else PaletteActionResult()
-            XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) {
+            // The 「手模式」 page has no track
+            XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) PaletteActionResult() else if (immersiveActive) {
                 setComfortAt(activePage, row, sliderFrac(localX))
             } else {
                 // The distance track sits after the 巨幕 chip, where the 3D page's float track does
@@ -2351,7 +2477,9 @@ class PaletteController(
                 3 -> if (immersiveActive) setImmersiveOwnPass(false) else setDepthLayer(DepthLayerLevel.OFF)
                 else -> PaletteActionResult()
             }
-            XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) resetComfort(activePage, row) else when (row) {
+            XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
+                if (row == SCREEN_HAND_MODE_ROW) setHandMode(true) else PaletteActionResult()
+            } else if (immersiveActive) resetComfort(activePage, row) else when (row) {
                 0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
                 1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
                 2 -> if (curvatureDisabledMessage == null) setScreenCurvature(0) else PaletteActionResult()
@@ -3142,7 +3270,8 @@ class PaletteController(
         XrShared.PALETTE_TAB_3D -> if (row == 2) {
             (global.floatPct / 50f).coerceIn(0f, 1f)
         } else 0f
-        XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortNormalized(page, row) else when (row) {
+        XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) 0f
+            else if (immersiveActive) comfortNormalized(page, row) else when (row) {
             0 -> ScreenReadout.sizeNorm(global.screenFovDeg)
             1 -> ScreenReadout.distNorm(global.screenDistM)
             2 -> global.screenCurvaturePct / 100f
@@ -3209,6 +3338,7 @@ class PaletteController(
         mixInt(danmakuPage)
         mixInt(subtitlePage)
         mixInt(comfortPage)
+        mixInt(screenPage)
         mixBool(isPinned)
         mixBool(isHandTrackingMode)
         mixBool(isDimFallback)
@@ -3243,6 +3373,7 @@ class PaletteController(
             }
             PaletteHover.SubtitleMoreFooter -> mixInt(4)
             PaletteHover.StoragePermAction -> mixInt(5)
+            PaletteHover.ScreenMoreFooter -> mixInt(6)
         }
 
         when (activeTab) {
@@ -3269,6 +3400,8 @@ class PaletteController(
                 mixBool(immersiveActive)
                 mixInt(effectiveImmersiveLayout.ordinal)
                 for (r in ImmersiveComfortRow.entries) mixInt(global.immersiveComfort.steps(r))
+                mixBool(controllerModelOn)
+                mixBool(controllerHands)
                 mixInt(global.screenFovDeg.roundToInt())
                 mixInt((global.screenDistM * 100f).roundToInt())
                 mixInt(global.screenCurvaturePct)
@@ -3352,7 +3485,9 @@ class PaletteController(
             2 -> if (immersiveActive) RowControlKind.CHIPS else RowControlKind.FLOAT_SLIDER
             else -> RowControlKind.NONE
         }
-        XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) {
+        XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
+            if (row == SCREEN_HAND_MODE_ROW) RowControlKind.CHIPS else RowControlKind.NONE // [开] [关]
+        } else if (immersiveActive) {
             if (ImmersiveComfortRow.at(page, row) != null) RowControlKind.SLIDER else RowControlKind.NONE
         } else when (row) {
             0, 2 -> RowControlKind.SLIDER
@@ -3419,7 +3554,9 @@ class PaletteController(
             2 -> if (immersiveActive) ImmersiveLayout.entries.size else 0 // 单眼 / 左右 / 上下
             else -> 0
         }
-        XrShared.PALETTE_TAB_SCREEN -> if (row == 3 && !immersiveActive) 4 else 0
+        XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
+            if (row == SCREEN_HAND_MODE_ROW) 2 else 0
+        } else if (row == 3 && !immersiveActive) 4 else 0
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> when (row) {
                 0 -> DANMAKU_POS_CHIP_ORDER.size // 上方 / 下方 / 环绕 / 跨屏 / 屏内
@@ -3528,6 +3665,14 @@ class PaletteController(
         const val SUB_MORE_FOOTER_Y1 = 764f
         const val STORAGE_PERM_BTN_X0 = 804f
         const val STORAGE_PERM_BTN_X1 = 984f
+        // 屏幕 tab page 0: the 「手模式 ›」 link, in the strip under 环境 where 去授权 sits elsewhere
+        const val SCREEN_MORE_BTN_X0 = 804f
+        const val SCREEN_MORE_BTN_X1 = 984f
+        /** The 屏幕 tab's second page and its one row: 「手模式」 [开] [关]. */
+        const val SCREEN_PAGE_HAND_MODE = 1
+        const val SCREEN_HAND_MODE_ROW = 0
+        /** Round the viewer, the 舒适 tab's 「手模式」 page: after its two pages of sliders. */
+        const val COMFORT_PAGE_HAND_MODE = ImmersiveComfortRow.PAGE_COUNT
 
         val TAB_X = floatArrayOf(
             XrShared.PALETTE_TAB0_X.toFloat(),
@@ -3610,6 +3755,7 @@ class PaletteController(
                 saveVideoOverrides = a.saveVideoOverrides || b.saveVideoOverrides,
                 saveGlobalSettings = a.saveGlobalSettings || b.saveGlobalSettings,
                 qualityRequestId = b.qualityRequestId ?: a.qualityRequestId,
+                handModeChanged = a.handModeChanged || b.handModeChanged,
             )
     }
 }

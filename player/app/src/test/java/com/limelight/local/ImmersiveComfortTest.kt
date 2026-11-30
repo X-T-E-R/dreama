@@ -132,9 +132,12 @@ class ImmersiveComfortTest {
         assertEquals(RowControlKind.SLIDER, c.rowKind(tabScreen, 0, 0))
         assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tabScreen, 0, 1))
         assertEquals(4, c.chipCount(tabScreen, 0, 3))
-        // The stick's page step is nothing there
-        assertFalse(c.stepPage(-1).changed)
+        // The stick's page step turns to the 屏幕 tab's 「手模式」 page, not to a 舒适 page
+        assertTrue(c.stepPage(-1).changed)
+        assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
         assertEquals(0, c.comfortPage)
+        c.stepPage(1)
+        assertEquals(0, c.activePage)
         // A drag of the size row is the screen's, not 字幕距离
         val before = c.global.immersiveComfort
         c.handleSliderDrag(0, sliderPx(0.1f))
@@ -222,6 +225,72 @@ class ImmersiveComfortTest {
     }
 
     @Test
+    fun theHandModePageFollowsTheSliders() {
+        val c = round()
+        c.syncControllerLook(modelOn = true, hands = true)
+        val linkX = (PaletteController.SCREEN_MORE_BTN_X0 + PaletteController.SCREEN_MORE_BTN_X1) * 0.5f
+        val footerY = 740f
+        val navX = XrShared.PALETTE_ROW_X + 120f
+        // The 「手模式 ›」 link in the strip under the first page's 更多 row, which still answers
+        assertEquals(PaletteHover.ScreenMoreFooter, c.hitTest(linkX, footerY))
+        assertEquals(PaletteHover.Row(index = ImmersiveComfortRow.NAV_ROW),
+            c.hitTest(navX, rowCentreY(ImmersiveComfortRow.NAV_ROW)))
+
+        val open = click(c, linkX, footerY)
+        assertTrue(open.changed)
+        assertFalse(open.handModeChanged)
+        assertEquals(PaletteController.COMFORT_PAGE_HAND_MODE, c.comfortPage)
+        assertEquals(PaletteController.COMFORT_PAGE_HAND_MODE, c.activePage)
+        assertTrue(c.onHandModePage)
+        // The flat 屏幕 tab keeps its own page
+        assertEquals(0, c.screenPage)
+        click(c, -1f, -1f, 0)
+
+        // The 屏幕 tab's page: one chip row [开] [关] and nothing else to adjust
+        val page = PaletteController.COMFORT_PAGE_HAND_MODE
+        assertTrue(c.isRowAdjustable(tabScreen, page, 0))
+        assertFalse(c.isRowAdjustable(tabScreen, page, 1))
+        assertFalse(c.isRowAdjustable(tabScreen, page, 2))
+        assertFalse(c.isRowAdjustable(tabScreen, page, 3))
+        assertEquals(RowControlKind.CHIPS, c.rowKind(tabScreen, page, 0))
+        assertEquals(2, c.chipCount(tabScreen, page, 0))
+        assertEquals(0f, c.sliderNormalized(tabScreen, page, 0), 0f)
+        assertEquals(0x001, c.nativeRowMask())
+        assertNotEquals(PaletteHover.ScreenMoreFooter, c.hitTest(linkX, footerY))
+
+        // 关 draws the controller, the reset and the stick bring the hands back
+        val offX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + XrShared.PALETTE_CTRL_W - 40).toFloat()
+        val off = click(c, offX, rowCentreY(0))
+        assertTrue(off.handModeChanged)
+        assertTrue(c.controllerModelOn)
+        assertFalse(c.controllerHands)
+        assertTrue(c.isRowResetVisible(tabScreen, page, 0))
+        click(c, -1f, -1f, 0)
+        assertTrue(c.stepRow(0, -1).handModeChanged)
+        assertTrue(c.controllerHands)
+        assertFalse(c.isRowResetVisible(tabScreen, page, 0))
+        // A drag there is nothing
+        assertFalse(c.handleSliderDrag(0, sliderPx(0.5f)).changed)
+
+        // 返回 goes back to the first page, not on to the second
+        assertTrue(click(c, navX, rowCentreY(ImmersiveComfortRow.NAV_ROW)).changed)
+        assertEquals(0, c.comfortPage)
+        assertFalse(c.onHandModePage)
+        click(c, -1f, -1f, 0)
+        // The second page has no link
+        c.stepPage(-1)
+        assertEquals(1, c.comfortPage)
+        assertNotEquals(PaletteHover.ScreenMoreFooter, c.hitTest(linkX, footerY))
+        // None of it touched the comfort values
+        assertEquals(ImmersiveComfortSettings(), c.global.immersiveComfort)
+        // Leaving the tab starts it on its first page again
+        c.stepPage(-1)
+        c.selectTab(XrShared.PALETTE_TAB_3D)
+        c.selectTab(tabScreen)
+        assertEquals(0, c.comfortPage)
+    }
+
+    @Test
     fun theFourthRowAndTheStickTurnThePage() {
         val c = round()
         // 更多 on page 0
@@ -240,10 +309,13 @@ class ImmersiveComfortTest {
         // 返回 on page 1
         assertTrue(click(c, XrShared.PALETTE_ROW_X + 120f, rowCentreY(ImmersiveComfortRow.NAV_ROW)).changed)
         assertEquals(0, c.comfortPage)
-        // The stick: down to page 1, down again is the end, up back
+        // The stick: down to page 1, then the 「手模式」 page, down again is the end, up back
         assertTrue(c.stepPage(-1).changed)
         assertEquals(1, c.comfortPage)
+        assertTrue(c.stepPage(-1).changed)
+        assertEquals(PaletteController.COMFORT_PAGE_HAND_MODE, c.comfortPage)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepPage(-1).hapticKind)
+        assertTrue(c.stepPage(1).changed)
         assertTrue(c.stepPage(1).changed)
         assertEquals(0, c.comfortPage)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepPage(1).hapticKind)

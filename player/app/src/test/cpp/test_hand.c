@@ -1,5 +1,5 @@
 // The hands drawn in place of the controller model: how the controller's
-// trigger, grip and thumb become a pose, how the pose is smoothed, the
+// trigger, grip, stick and buttons become a pose, how the pose is smoothed, the
 // skeleton and the skinning the vertex shader repeats, the mesh, where the
 // hand sits on the grip, and how it fits round the bundled controller
 #include <stdio.h>
@@ -17,23 +17,54 @@ static HandPose targetOf(HandInput in) {
     return p;
 }
 
-// A controller without a thumb rest, as PICO's are: that touch unknown
+// A controller without a thumb rest, as PICO's are: that touch unknown. The
+// thumb's touch and press here are the stick's; the buttons feel nothing, or
+// cannot feel either where the stick cannot.
+static HandInput inputOf(float trigger, float grip, int triggerTouch, int thumbTouch, int thumbPress) {
+    int buttons = thumbTouch == HAND_TOUCH_UNKNOWN ? HAND_TOUCH_UNKNOWN : 0;
+    HandInput in = { trigger, grip, triggerTouch, { thumbTouch, buttons, buttons }, { thumbPress, 0, 0 },
+                     HAND_TOUCH_UNKNOWN };
+    return in;
+}
+
 static HandPose target(float trigger, float grip, int triggerTouch, int thumbTouch, int thumbPress) {
-    HandInput in = { trigger, grip, triggerTouch, thumbTouch, thumbPress, HAND_TOUCH_UNKNOWN };
-    return targetOf(in);
+    return targetOf(inputOf(trigger, grip, triggerTouch, thumbTouch, thumbPress));
+}
+
+// The index on the trigger and the thumb on one spot, felt there
+static HandInput onSpot(float trigger, float grip, int spot) {
+    HandInput in = inputOf(trigger, grip, 1, 0, 0);
+    in.thumbTouch[spot] = 1;
+    return in;
+}
+
+static float thumbDown(const HandPose* p) {
+    float down = 0.0f;
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        down += p->thumbOn[s];
+    }
+    return down;
+}
+
+static void checkThumbOn(const HandPose* p, float stick, float lower, float upper) {
+    CHECK_NEAR(p->thumbOn[HAND_SPOT_STICK], stick, 1e-6);
+    CHECK_NEAR(p->thumbOn[HAND_SPOT_LOWER], lower, 1e-6);
+    CHECK_NEAR(p->thumbOn[HAND_SPOT_UPPER], upper, 1e-6);
 }
 
 static void testInputMapping(void) {
-    // Nothing pressed or touched: the three fingers lying on the handle, the
-    // index lifted off the trigger, the thumb off the face
+    // Nothing pressed or touched: an open hand at rest, the index off the
+    // trigger, the other three relaxed, the thumb off the face
     HandPose p = target(0.0f, 0.0f, 0, 0, 0);
     CHECK_NEAR(p.index, HAND_INDEX_LIFTED, 1e-6);
     CHECK_NEAR(p.middle, 0.0, 1e-6);
     CHECK_NEAR(p.ring, 0.0, 1e-6);
     CHECK_NEAR(p.pinky, 0.0, 1e-6);
-    CHECK_NEAR(p.thumbRest, 0.0, 1e-6);
+    checkThumbOn(&p, 0.0f, 0.0f, 0.0f);
     CHECK_NEAR(p.pinch, 0.0, 1e-6);
     CHECK_NEAR(p.squeeze, 0.0, 1e-6);
+    CHECK_NEAR(handClosed(&p), 0.0, 1e-6);
+    CHECK_NEAR(handPointing(&p), 0.0, 1e-6);
 
     // The index on the trigger rests there; where the controller cannot
     // tell, it rests between
@@ -58,15 +89,40 @@ static void testInputMapping(void) {
         CHECK(c >= last - 1e-6f);
         last = c;
     }
+    // The trigger moves the index alone
+    p = target(1.0f, 0.0f, 1, 1, 0);
+    CHECK_NEAR(p.middle + p.ring + p.pinky, 0.0, 1e-6);
 
-    // The grip closes the other three on the handle as far as it is
-    // pressed, and squeezes them at the very end of its travel only
+    // The grip is the middle, ring and little fingers': it closes them round
+    // the handle as far as it is pressed, the middle leading and the little
+    // finger last, all three closed at the end of its travel, where it
+    // squeezes them
     p = target(0.0f, 1.0f, 0, 0, 0);
     CHECK_NEAR(p.middle, 1.0, 1e-6);
     CHECK_NEAR(p.ring, 1.0, 1e-6);
     CHECK_NEAR(p.pinky, 1.0, 1e-6);
     CHECK_NEAR(p.squeeze, 1.0, 1e-6);
-    CHECK_NEAR(target(0.0f, 0.5f, 0, 0, 0).middle, 0.5, 1e-6);
+    CHECK_NEAR(handClosed(&p), 1.0, 1e-6);
+    float lastMiddle = 0.0f, lastRing = 0.0f, lastPinky = 0.0f;
+    for (int i = 1; i < 20; i++) {
+        HandPose g = target(0.0f, (float)i / 20.0f, 0, 0, 0);
+        CHECK(g.middle >= g.ring && g.ring >= g.pinky);
+        CHECK(g.middle >= lastMiddle && g.ring >= lastRing && g.pinky >= lastPinky);
+        CHECK(g.middle < 1.0f || i >= 17);
+        lastMiddle = g.middle;
+        lastRing = g.ring;
+        lastPinky = g.pinky;
+        // It moves nothing else
+        CHECK_NEAR(g.index, HAND_INDEX_LIFTED, 1e-6);
+        CHECK_NEAR(thumbDown(&g), 0.0, 1e-6);
+    }
+    p = target(0.0f, 0.5f, 0, 0, 0);
+    CHECK(p.middle > p.ring + 0.03f && p.ring > p.pinky + 0.03f);
+    CHECK(p.pinky > 0.3f);
+    // A touch of grip starts the middle before the little finger
+    p = target(0.0f, 0.08f, 0, 0, 0);
+    CHECK(p.middle > 0.05f);
+    CHECK_NEAR(p.pinky, 0.0, 1e-6);
     CHECK_NEAR(target(0.0f, 0.85f, 0, 0, 0).squeeze, 0.0, 1e-6);
     CHECK(target(0.0f, 0.95f, 0, 0, 0).squeeze > 0.0f);
 
@@ -75,58 +131,129 @@ static void testInputMapping(void) {
     CHECK_NEAR(p.index, 0.0, 1e-6);
     CHECK_NEAR(p.middle, 1.0, 1e-6);
     CHECK_NEAR(p.pinch, 0.0, 1e-6);
+    CHECK_NEAR(handPointing(&p), 1.0, 1e-6);
 
-    // The thumb: down where it is felt on the face, or wherever it presses
-    // something, lifted where it is felt off, most of the way down where
-    // nothing can tell
-    CHECK_NEAR(target(0.0f, 0.0f, 0, 1, 0).thumbRest, 1.0, 1e-6);
-    CHECK_NEAR(target(0.0f, 0.0f, 0, 0, 1).thumbRest, 1.0, 1e-6);
-    CHECK_NEAR(target(0.0f, 0.0f, 0, HAND_TOUCH_UNKNOWN, 1).thumbRest, 1.0, 1e-6);
-    CHECK_NEAR(target(0.0f, 0.0f, 0, HAND_TOUCH_UNKNOWN, 0).thumbRest, HAND_THUMB_UNKNOWN, 1e-6);
+    // The thumb goes down on the spot it is on, each its own: felt there, or
+    // pressing what is there, felt or not. Pressing one wins over touching
+    // another, as a thumb slid across to press it.
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        float want[HAND_SPOTS] = { 0.0f, 0.0f, 0.0f };
+        want[s] = 1.0f;
+        HandInput in = onSpot(0.0f, 0.0f, s);
+        p = targetOf(in);
+        checkThumbOn(&p, want[0], want[1], want[2]);
+        HandInput pressed = inputOf(0.0f, 0.0f, 1, HAND_TOUCH_UNKNOWN, 0);
+        pressed.thumbPress[s] = 1;
+        p = targetOf(pressed);
+        checkThumbOn(&p, want[0], want[1], want[2]);
+        HandInput slid = onSpot(0.0f, 0.0f, (s + 1) % HAND_SPOTS);
+        slid.thumbPress[s] = 1;
+        p = targetOf(slid);
+        checkThumbOn(&p, want[0], want[1], want[2]);
+    }
+    // Each control the thumb presses has its spot: the stick pushed or
+    // clicked, A or X, B or Y. The left menu button, with no pose of its own,
+    // puts it on the stick and never on X.
+    int press[HAND_SPOTS];
+    handThumbPresses(0, 0, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(1, 0, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 1 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(0, 1, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 1 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(0, 0, 1, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 1);
+    handThumbPresses(0, 0, 0, 1, press);
+    CHECK(press[HAND_SPOT_STICK] == 1 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    // Truth is truth, whatever value the action read gave
+    handThumbPresses(0, 7, 0, 0, press);
+    CHECK(press[HAND_SPOT_LOWER] == 1);
+    // The menu pressed with nothing felt: the thumb on the stick, so a pull
+    // meanwhile clicks rather than pinches
+    HandInput menu = inputOf(1.0f, 0.0f, 1, 0, 0);
+    handThumbPresses(0, 0, 0, 1, menu.thumbPress);
+    p = targetOf(menu);
+    checkThumbOn(&p, 1.0f, 0.0f, 0.0f);
+    CHECK_NEAR(p.pinch, 0.0, 1e-6);
+
+    // Lying across two, or all three, it is shared between them, never more
+    // than one in all
+    HandInput across = onSpot(0.0f, 0.0f, HAND_SPOT_STICK);
+    across.thumbTouch[HAND_SPOT_LOWER] = 1;
+    p = targetOf(across);
+    checkThumbOn(&p, 0.5f, 0.5f, 0.0f);
+    across.thumbTouch[HAND_SPOT_UPPER] = 1;
+    p = targetOf(across);
+    checkThumbOn(&p, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f);
+    CHECK(thumbDown(&p) <= 1.0f + 1e-6f);
+    // Where any of the sensors cannot tell, it hovers most of the way down
+    // over the stick
+    p = target(0.0f, 0.0f, 0, HAND_TOUCH_UNKNOWN, 0);
+    checkThumbOn(&p, HAND_THUMB_UNKNOWN, 0.0f, 0.0f);
+    HandInput oneUnknown = inputOf(0.0f, 0.0f, 1, 0, 0);
+    oneUnknown.thumbTouch[HAND_SPOT_UPPER] = HAND_TOUCH_UNKNOWN;
+    p = targetOf(oneUnknown);
+    checkThumbOn(&p, HAND_THUMB_UNKNOWN, 0.0f, 0.0f);
 
     // The trigger is the pointer's click. Pulled with the thumb on the stick
     // or a button, it clicks and the thumb stays where it is: no pinch.
     p = target(1.0f, 0.0f, 1, 1, 0);
     CHECK_NEAR(p.pinch, 0.0, 1e-6);
-    CHECK_NEAR(p.thumbRest, 1.0, 1e-6);
+    checkThumbOn(&p, 1.0f, 0.0f, 0.0f);
     CHECK_NEAR(p.index, 1.0, 1e-6);
-    // Nor with the thumb pressing the stick, felt there or not
-    CHECK_NEAR(target(1.0f, 0.0f, 1, 0, 1).pinch, 0.0, 1e-6);
-    CHECK_NEAR(target(1.0f, 0.0f, 1, HAND_TOUCH_UNKNOWN, 1).pinch, 0.0, 1e-6);
-    // And where nothing can feel the thumb it is never taken as free
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        CHECK_NEAR(targetOf(onSpot(1.0f, 0.0f, s)).pinch, 0.0, 1e-6);
+        // Nor with the thumb pressing what is there, felt there or not
+        HandInput pressed = inputOf(1.0f, 0.0f, 1, 0, 0);
+        pressed.thumbPress[s] = 1;
+        CHECK_NEAR(targetOf(pressed).pinch, 0.0, 1e-6);
+        pressed.thumbTouch[s] = HAND_TOUCH_UNKNOWN;
+        CHECK_NEAR(targetOf(pressed).pinch, 0.0, 1e-6);
+    }
+    // And where anything cannot feel the thumb it is never taken as free
     CHECK_NEAR(target(1.0f, 0.0f, 1, HAND_TOUCH_UNKNOWN, 0).pinch, 0.0, 1e-6);
     CHECK_NEAR(target(1.0f, 0.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0).pinch, 0.0, 1e-6);
+    oneUnknown.trigger = 1.0f;
+    CHECK_NEAR(targetOf(oneUnknown).pinch, 0.0, 1e-6);
     // Pulled with the thumb felt off everything it works: a pinch, as far as
     // the pull goes. Closing the grip as well turns it into a fist, thumb up.
     CHECK_NEAR(target(1.0f, 0.0f, 1, 0, 0).pinch, 1.0, 1e-6);
     CHECK_NEAR(target(0.5f, 0.0f, 1, 0, 0).pinch, 0.5, 1e-6);
     CHECK_NEAR(target(1.0f, 1.0f, 1, 0, 0).pinch, 0.0, 1e-6);
     CHECK_NEAR(target(0.0f, 0.0f, 1, 0, 0).pinch, 0.0, 1e-6);
-    // A thumb on a thumb rest is down on the face, yet free of the controls,
-    // so a pull pinches
-    HandInput onRest = { 0.0f, 0.0f, 1, 0, 0, 1 };
+    // A thumb on a thumb rest is down on the face, drawn on the lower button
+    // beside it, yet free of the controls, so a pull pinches
+    HandInput onRest = inputOf(0.0f, 0.0f, 1, 0, 0);
+    onRest.thumbrestTouch = 1;
     p = targetOf(onRest);
-    CHECK_NEAR(p.thumbRest, 1.0, 1e-6);
+    checkThumbOn(&p, 0.0f, 1.0f, 0.0f);
     CHECK_NEAR(p.pinch, 0.0, 1e-6);
     onRest.trigger = 1.0f;
     CHECK_NEAR(targetOf(onRest).pinch, 1.0, 1e-6);
     // On the rest and the stick at once, the stick wins
-    onRest.thumbTouch = 1;
-    CHECK_NEAR(targetOf(onRest).pinch, 0.0, 1e-6);
+    onRest.thumbTouch[HAND_SPOT_STICK] = 1;
+    p = targetOf(onRest);
+    CHECK_NEAR(p.pinch, 0.0, 1e-6);
+    checkThumbOn(&p, 1.0f, 0.0f, 0.0f);
     // A rest that cannot feel, or feels nothing, changes nothing
-    HandInput noRest = { 1.0f, 0.0f, 1, 1, 0, 0 };
-    CHECK_NEAR(targetOf(noRest).pinch, 0.0, 1e-6);
-    CHECK_NEAR(targetOf(noRest).thumbRest, 1.0, 1e-6);
-    noRest.thumbTouch = 0;
-    CHECK_NEAR(targetOf(noRest).thumbRest, 0.0, 1e-6);
+    HandInput noRest = inputOf(1.0f, 0.0f, 1, 1, 0);
+    noRest.thumbrestTouch = 0;
+    p = targetOf(noRest);
+    CHECK_NEAR(p.pinch, 0.0, 1e-6);
+    checkThumbOn(&p, 1.0f, 0.0f, 0.0f);
+    noRest.thumbTouch[HAND_SPOT_STICK] = 0;
+    p = targetOf(noRest);
+    checkThumbOn(&p, 0.0f, 0.0f, 0.0f);
 
     // Out of range values are clamped, never pass through
     p = target(1.7f, -0.3f, 1, 1, 0);
     CHECK_NEAR(p.index, 1.0, 1e-6);
     CHECK_NEAR(p.middle, 0.0, 1e-6);
+    CHECK_NEAR(p.pinky, 0.0, 1e-6);
     p = target(-1.0f, 2.0f, 0, 0, 0);
     CHECK_NEAR(p.index, HAND_INDEX_LIFTED, 1e-6);
     CHECK_NEAR(p.middle, 1.0, 1e-6);
+    CHECK_NEAR(p.pinky, 1.0, 1e-6);
 }
 
 static float poseField(const HandPose* p, int i) {
@@ -194,9 +321,62 @@ static void testFilter(void) {
     memset(&f, 0, sizeof(f));
     handPoseFilterStep(&f, &open, 0.0f);
     HandPose down = open;
-    down.thumbRest = 1.0f;
+    down.thumbOn[HAND_SPOT_STICK] = 1.0f;
     handPoseFilterStep(&f, &down, 1.0f / 90.0f);
-    CHECK(f.pose.thumbRest > 0.05f && f.pose.thumbRest < 0.3f);
+    CHECK(f.pose.thumbOn[HAND_SPOT_STICK] > 0.05f && f.pose.thumbOn[HAND_SPOT_STICK] < 0.3f);
+
+    // Sliding from the stick to a button, the weights between them never
+    // come to more than one, and it gets there
+    HandPose onStick = targetOf(onSpot(0.0f, 0.0f, HAND_SPOT_STICK));
+    HandPose onUpper = targetOf(onSpot(0.0f, 0.0f, HAND_SPOT_UPPER));
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &onStick, 0.0f);
+    for (int k = 0; k < 40; k++) {
+        handPoseFilterStep(&f, &onUpper, 1.0f / 90.0f);
+        CHECK(thumbDown(&f.pose) <= 1.0f + 1e-5f);
+    }
+    CHECK(f.pose.thumbOn[HAND_SPOT_UPPER] > 0.97f);
+
+    // Within 1e-6 of its target a weight lands on it exactly, rather than
+    // creeping on for ever; further off it only moves part of the way
+    HandPose near = fist;
+    near.middle = fist.middle - 5e-7f;
+    near.thumbOn[HAND_SPOT_STICK] = fist.thumbOn[HAND_SPOT_STICK] + 9e-7f;
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &near, 0.0f);
+    handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    for (int i = 0; i < HAND_POSE_FIELDS; i++) {
+        CHECK(poseField(&f.pose, i) == poseField(&fist, i));
+    }
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &open, 0.0f);
+    handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    CHECK(f.pose.middle != fist.middle);
+    // Held, every weight comes to rest on its target exactly
+    for (int k = 0; k < 2 * 90; k++) {
+        handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    }
+    for (int i = 0; i < HAND_POSE_FIELDS; i++) {
+        CHECK(poseField(&f.pose, i) == poseField(&fist, i));
+    }
+    // And sliding between spots the weights still never come to more than
+    // one, snapping included
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &onStick, 0.0f);
+    for (int k = 0; k < 3 * 90; k++) {
+        handPoseFilterStep(&f, &onUpper, 1.0f / 90.0f);
+        CHECK(thumbDown(&f.pose) <= 1.0f + 2e-6f);
+    }
+    CHECK(f.pose.thumbOn[HAND_SPOT_UPPER] == 1.0f && f.pose.thumbOn[HAND_SPOT_STICK] == 0.0f);
+
+    // The grip's three close one after another: the first frame of a full
+    // grip takes the middle furthest and the little finger least
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &open, 0.0f);
+    HandPose grip = target(0.0f, 1.0f, 0, 0, 0);
+    handPoseFilterStep(&f, &grip, 1.0f / 90.0f);
+    CHECK(f.pose.middle > f.pose.ring + 0.01f && f.pose.ring > f.pose.pinky + 0.01f);
+    CHECK(HAND_TAU_FINGER_S < HAND_TAU_RING_S && HAND_TAU_RING_S < HAND_TAU_PINKY_S);
 }
 
 // --- matrices -------------------------------------------------------------
@@ -306,14 +486,33 @@ static void testSkeleton(void) {
         CHECK(handFingerTip(world, f).y < handFingerTip(open, f).y - 0.04f);
         CHECK(handFingerTip(world, f).z < handFingerTip(open, f).z);
     }
-    // At rest with nothing pressed the three fingers are already bent round
-    // the handle, never out straight
-    float rest[HAND_BONE_COUNT][16];
+    // At rest with nothing pressed the hand is open and relaxed: each finger
+    // a little bent, never ruler straight, and nowhere near round the handle,
+    // where the grip closes the three it works
+    float rest[HAND_BONE_COUNT][16], gripped[HAND_BONE_COUNT][16];
     HandPose idle = target(0.0f, 0.0f, 0, 0, 0);
+    HandPose grip = target(0.0f, 1.0f, 0, 0, 0);
     posed(&idle, rest);
+    posed(&grip, gripped);
+    for (int f = HAND_INDEX; f <= HAND_PINKY; f++) {
+        float drop = handFingerTip(open, f).y - handFingerTip(rest, f).y;
+        CHECK(drop > 0.002f && drop < 0.03f);
+        CHECK(handFingerTip(rest, f).z < handFingerTip(open, f).z - 0.01f);
+        if (f >= HAND_MIDDLE) {
+            CHECK(handFingerTip(gripped, f).y < handFingerTip(rest, f).y - 0.06f);
+        }
+    }
+    // Curled a little more toward the little finger, as a hand at rest is
+    HandAngles idleAngles;
+    handPoseAngles(&idle, &idleAngles);
+    float lastBend = 0.0f;
     for (int f = HAND_MIDDLE; f <= HAND_PINKY; f++) {
-        CHECK(handFingerTip(rest, f).y < handFingerTip(open, f).y - 0.06f);
-        CHECK(handFingerTip(rest, f).z < handFingerTip(open, f).z - 0.015f);
+        float bend = 0.0f;
+        for (int j = 0; j < 3; j++) {
+            bend += idleAngles.flex[HAND_BONE(f, j)];
+        }
+        CHECK(bend > lastBend);
+        lastBend = bend;
     }
 
     // Grip and trigger both closed is a fist: the index's knuckle well bent,
@@ -481,6 +680,11 @@ static void testMesh(void) {
 // running down and back from the grip's origin
 static const Vec3 TRIGGER_FACE = { 0.0f, 0.012f, -0.062f };
 static const Vec3 STICK = { -0.008f, 0.0516f, -0.017f };
+// The face buttons are not in the model: where the controller has them,
+// beside the stick toward the outside, the lower (A or X) nearer the wearer
+// than the upper (B or Y), a button's height off the face
+static const Vec3 LOWER_BUTTON = { 0.0090f, 0.0545f, -0.0070f };
+static const Vec3 UPPER_BUTTON = { 0.0110f, 0.0525f, -0.0225f };
 static const Vec3 HANDLE_DOWN = { 0.0f, -0.885f, 0.466f };
 #define HANDLE_RADIUS 0.0165f
 
@@ -518,19 +722,50 @@ static void testPlacement(void) {
     CHECK(along.z < -0.9f);
 
     // Held: the index's pad on the trigger's face, the thumb's on the stick
-    HandInput holding = { 0.0f, 0.0f, 1, 1, 0 };
+    HandInput holding = inputOf(0.0f, 0.0f, 1, 1, 0);
     HandPose pose;
     settle(&holding, &pose);
     float world[HAND_BONE_COUNT][16];
     posed(&pose, world);
     CHECK(dist(point(right, pad(world, HAND_INDEX)), TRIGGER_FACE) < 0.012f);
-    CHECK(dist(point(right, pad(world, HAND_THUMB)), STICK) < 0.015f);
+    Vec3 spotPad[HAND_SPOTS];
+    spotPad[HAND_SPOT_STICK] = point(right, pad(world, HAND_THUMB));
+    CHECK(dist(spotPad[HAND_SPOT_STICK], STICK) < 0.015f);
+    // On a button, its pad on that button, the index staying on the trigger
+    const Vec3 buttons[HAND_SPOTS] = { STICK, LOWER_BUTTON, UPPER_BUTTON };
+    for (int s = HAND_SPOT_LOWER; s <= HAND_SPOT_UPPER; s++) {
+        HandInput on = onSpot(0.0f, 0.0f, s);
+        settle(&on, &pose);
+        posed(&pose, world);
+        spotPad[s] = point(right, pad(world, HAND_THUMB));
+        CHECK(dist(spotPad[s], buttons[s]) < 0.004f);
+        CHECK(dist(point(right, pad(world, HAND_INDEX)), TRIGGER_FACE) < 0.012f);
+    }
+    // Each spot reads apart from the others
+    for (int a = 0; a < HAND_SPOTS; a++) {
+        for (int b = a + 1; b < HAND_SPOTS; b++) {
+            CHECK(dist(spotPad[a], spotPad[b]) > 0.012f);
+        }
+    }
+    CHECK(spotPad[HAND_SPOT_LOWER].x > spotPad[HAND_SPOT_STICK].x + 0.008f);
+    CHECK(spotPad[HAND_SPOT_UPPER].x > spotPad[HAND_SPOT_STICK].x + 0.008f);
+    CHECK(spotPad[HAND_SPOT_LOWER].z > spotPad[HAND_SPOT_UPPER].z + 0.01f);
 
-    // The thumb lifted stands clear above the top of the controller
-    HandInput lifted = { 0.0f, 0.0f, 1, 0, 0 };
-    settle(&lifted, &pose);
+    // Off the face with the hand closed, the thumb stands up clear above the
+    // top of the controller, a thumb up; with the hand open it leans forward
+    // over the index, lower and further ahead
+    HandInput thumbUp = inputOf(0.0f, 1.0f, 1, 0, 0);
+    settle(&thumbUp, &pose);
     posed(&pose, world);
-    CHECK(point(right, handFingerTip(world, HAND_THUMB)).y > 0.075f);
+    Vec3 upTip = point(right, handFingerTip(world, HAND_THUMB));
+    CHECK(upTip.y > 0.075f);
+    HandInput loose = inputOf(0.0f, 0.0f, 1, 0, 0);
+    settle(&loose, &pose);
+    posed(&pose, world);
+    Vec3 looseTip = point(right, handFingerTip(world, HAND_THUMB));
+    CHECK(looseTip.y < upTip.y - 0.01f);
+    CHECK(looseTip.z < upTip.z - 0.015f);
+    CHECK(looseTip.y > STICK.y + 0.02f);
 
     // The palm never sinks into the handle, at rest or in a fist
     int nv = 0, ni = 0;
@@ -554,10 +789,9 @@ static void testPlacement(void) {
     CHECK(nearest < HANDLE_RADIUS + 0.01f);
 
     // Gripped, the middle, ring and little fingers come round the front of
-    // the handle and close on it; at rest they lie round it already, the
-    // middle's tip a little forward of it under the trigger, where the
-    // handle is deepest. Gripped every one of them is bent further.
-    HandInput gripped = { 0.0f, 1.0f, 1, 1, 0 };
+    // the handle and close on it; let go they are out loose in front of it,
+    // only a little bent. Gripped every one of them is bent a good deal more.
+    HandInput gripped = inputOf(0.0f, 1.0f, 1, 1, 0);
     float restBend[HAND_FINGERS] = { 0 };
     for (int g = 0; g <= 1; g++) {
         settle(g ? &gripped : &holding, &pose);
@@ -568,14 +802,21 @@ static void testPlacement(void) {
             Vec3 tip = point(right, handFingerTip(world, f));
             float s = vecDot(tip, down);
             Vec3 off = { tip.x - down.x * s, tip.y - down.y * s, tip.z - down.z * s };
-            CHECK(sqrtf(vecDot(off, off)) < (g ? 0.03f : 0.055f));
-            CHECK(s > -0.02f && s < 0.08f);
+            float fromAxis = sqrtf(vecDot(off, off));
+            if (g) {
+                CHECK(fromAxis < 0.03f);
+                CHECK(s > -0.02f && s < 0.08f);
+            }
+            else {
+                CHECK(fromAxis > 0.05f);
+            }
             float bend = a.flex[HAND_BONE(f, 0)] + a.flex[HAND_BONE(f, 1)] + a.flex[HAND_BONE(f, 2)];
             if (g == 0) {
                 restBend[f] = bend;
+                CHECK(bend > 0.6f && bend < 1.6f);
             }
             else {
-                CHECK(bend > restBend[f] + 0.3f);
+                CHECK(bend > restBend[f] + 1.5f);
             }
         }
     }
@@ -612,16 +853,20 @@ static void testPinch(void) {
     posed(&pose, world);
     CHECK(dist(pad(world, HAND_THUMB), pad(world, HAND_INDEX)) > 0.02f);
 
-    // The thumb lifted and the thumb resting are far enough apart to read at
-    // a glance: the lifted tip stands well up over the resting one
+    // The thumb off the face and on it are far enough apart to read at a
+    // glance: loose with the hand open, its tip well off the resting one, and
+    // as a thumb up with the hand closed, standing well up over it
     float up[HAND_BONE_COUNT][16], down[HAND_BONE_COUNT][16];
-    HandPose lifted = target(0.0f, 0.0f, 1, 0, 0), resting = target(0.0f, 0.0f, 1, 1, 0);
-    posed(&lifted, up);
-    posed(&resting, down);
-    Vec3 upTip = point(right, handFingerTip(up, HAND_THUMB));
-    Vec3 downTip = point(right, handFingerTip(down, HAND_THUMB));
-    CHECK(upTip.y > downTip.y + 0.03f);
-    CHECK(dist(upTip, downTip) > 0.04f);
+    for (int closed = 0; closed <= 1; closed++) {
+        HandPose lifted = target(0.0f, (float)closed, 1, 0, 0);
+        HandPose resting = target(0.0f, (float)closed, 1, 1, 0);
+        posed(&lifted, up);
+        posed(&resting, down);
+        Vec3 upTip = point(right, handFingerTip(up, HAND_THUMB));
+        Vec3 downTip = point(right, handFingerTip(down, HAND_THUMB));
+        CHECK(upTip.y > downTip.y + (closed ? 0.03f : 0.015f));
+        CHECK(dist(upTip, downTip) > (closed ? 0.04f : 0.025f));
+    }
 }
 
 // The index's line from the knuckle to the tip, in hand space
@@ -667,6 +912,27 @@ static void testAimSteering(void) {
     CHECK(memcmp(&same, &a, sizeof(same)) == 0);
     handSteerIndex(&same, point.index, aim, 0.0f);
     CHECK(memcmp(&same, &a, sizeof(same)) == 0);
+    // Only a pointing index is steered: off the trigger with the hand open
+    // it is loose, more bent than pointing, and the ray leaves it be
+    HandPose loose = target(0.0f, 0.0f, 0, 1, 0);
+    CHECK_NEAR(handPointing(&loose), 0.0, 1e-6);
+    CHECK_NEAR(handPointing(&point), 1.0, 1e-6);
+    HandAngles la;
+    handPoseAngles(&loose, &la);
+    float looseBend = 0.0f, pointBend = 0.0f;
+    for (int j = 0; j < 3; j++) {
+        looseBend += la.flex[HAND_BONE(HAND_INDEX, j)];
+        pointBend += a.flex[HAND_BONE(HAND_INDEX, j)];
+    }
+    CHECK(looseBend > pointBend + 0.3f);
+    // and closing the hand turns one into the other smoothly, never backward
+    float lastPointing = 0.0f;
+    for (int i = 0; i <= 20; i++) {
+        HandPose g = target(0.0f, (float)i / 20.0f, 0, 1, 0);
+        float w = handPointing(&g);
+        CHECK(w >= lastPointing - 1e-6f && w <= 1.0f);
+        lastPointing = w;
+    }
 
     // The aim pose's -z, as each hand sees it. Straight ahead of the grip it
     // is along the right hand's fingers, give or take the placement's tilt.
@@ -868,27 +1134,62 @@ static Fit fitFor(const HandInput* in, int finger) {
     return fitOf(&a, finger);
 }
 
+// The angles of a pose with the thumb's weights on the stick, lower and
+// upper buttons set by hand, as the filter has them on the way between
+static Fit fitWithThumb(const HandInput* in, const float on[HAND_SPOTS], int finger) {
+    HandPose pose;
+    handPoseTarget(in, &pose);
+    for (int s = 0; s < HAND_SPOTS; s++) {
+        pose.thumbOn[s] = on[s];
+    }
+    HandAngles a;
+    handPoseAngles(&pose, &a);
+    return fitOf(&a, finger);
+}
+
 static void testFitOnTheController(void) {
     if (!loadController()) {
         CHECK(!"the bundled controller model loads");
         return;
     }
-    // Held with nothing pressed, the middle, ring and little fingers lie on
-    // the handle: touching it, not sunk into it
-    HandInput holding = { 0.0f, 0.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
+    // Let go with nothing pressed, the middle, ring and little fingers are
+    // out loose in front of the handle, clear of it
+    HandInput loose = inputOf(0.0f, 0.0f, 0, 0, 0);
+    HandInput holding = inputOf(0.0f, 0.0f, 1, 1, 0);
     for (int f = HAND_MIDDLE; f <= HAND_PINKY; f++) {
-        Fit fit = fitFor(&holding, f);
-        CHECK(fit.in <= 0.0006f);
-        CHECK(fit.off <= 0.0025f);
+        Fit fit = fitFor(&loose, f);
+        CHECK(fit.in <= 0.0f);
+        CHECK(fit.off > 0.002f);
     }
-    // Pressing the grip closes them on it, a step at a time, never sinking
-    // more than a couple of millimetres on the way, and squeezing in a
-    // little more at the end of the travel
-    for (int s = 1; s <= 10; s++) {
-        HandInput in = holding;
-        in.grip = s / 10.0f;
+    // Pressing the grip closes them on it a step at a time, from open, with
+    // the index on the trigger or off it and the thumb anywhere, never
+    // sinking more than a couple of millimetres on the way, and squeezing in
+    // a little more at the end of the travel
+    HandInput starts[4] = { loose, holding, onSpot(0.0f, 0.0f, HAND_SPOT_LOWER),
+                            onSpot(0.0f, 0.0f, HAND_SPOT_UPPER) };
+    for (int k = 0; k < 4; k++) {
+        for (int s = 1; s <= 20; s++) {
+            HandInput in = starts[k];
+            in.grip = s / 20.0f;
+            for (int f = HAND_MIDDLE; f <= HAND_PINKY; f++) {
+                CHECK(fitFor(&in, f).in <= (s < 19 ? 0.002f : 0.003f));
+            }
+            CHECK(fitFor(&in, HAND_INDEX).in <= 0.001f);
+            CHECK(fitFor(&in, HAND_THUMB).in <= 0.001f);
+            CHECK(fitFor(&in, FIT_PALM).in <= 0.0005f);
+        }
+    }
+    // Let go of after a full squeeze, the squeeze lags the fingers opening:
+    // a finger part closed and still squeezing is no deeper in
+    for (int s = 0; s <= 10; s++) {
+        HandPose pose;
+        handPoseTarget(&holding, &pose);
+        pose.middle = pose.ring = pose.pinky = s / 10.0f;
+        pose.squeeze = 1.0f;
+        HandAngles a;
+        handPoseAngles(&pose, &a);
         for (int f = HAND_MIDDLE; f <= HAND_PINKY; f++) {
-            CHECK(fitFor(&in, f).in <= (s < 10 ? 0.002f : 0.003f));
+            CHECK(fitOf(&a, f).in <= 0.003f);
         }
     }
     // The index hooked on the trigger and curled round its pull, the thumb on
@@ -896,38 +1197,63 @@ static void testFitOnTheController(void) {
     CHECK(fitFor(&holding, HAND_INDEX).in <= 0.001f);
     CHECK(fitFor(&holding, HAND_THUMB).in <= 0.001f);
     CHECK(fitFor(&holding, FIT_PALM).in <= 0.0005f);
-    HandInput fist = { 1.0f, 1.0f, 1, 1, 0, HAND_TOUCH_UNKNOWN };
+    HandInput fist = inputOf(1.0f, 1.0f, 1, 1, 0);
     CHECK(fitFor(&fist, HAND_INDEX).in <= 0.0025f);
     CHECK(fitFor(&fist, HAND_THUMB).in <= 0.001f);
     CHECK(fitFor(&fist, FIT_PALM).in <= 0.0005f);
-
-    // The thumb on its way from lifted to resting goes round the face and
-    // the ring, never through them, and hovers clear where nothing can feel
-    // it
-    for (int s = 0; s <= 20; s++) {
-        HandPose pose = targetOf(holding);
-        pose.thumbRest = s / 20.0f;
-        HandAngles a;
-        handPoseAngles(&pose, &a);
-        CHECK(fitOf(&a, HAND_THUMB).in <= 0.001f);
+    // Clicking, the thumb down where it is, the index curls round the pull
+    // into the trigger no further than the real one gives
+    for (int spot = 0; spot < HAND_SPOTS; spot++) {
+        for (int s = 1; s <= 8; s++) {
+            HandInput in = onSpot(s / 8.0f, 0.0f, spot);
+            CHECK(fitFor(&in, HAND_INDEX).in <= 0.0025f);
+            CHECK(fitFor(&in, HAND_THUMB).in <= 0.001f);
+        }
     }
-    HandInput unknown = { 0.0f, 0.0f, 1, HAND_TOUCH_UNKNOWN, 0, HAND_TOUCH_UNKNOWN };
-    CHECK(fitFor(&unknown, HAND_THUMB).in <= 0.001f);
 
-    // Coming into a pinch, from lifted or from a thumb rest, over the pull
+    // The thumb on its way down from off the face to each spot, and from one
+    // spot to another, goes round the face, the ring and the stick, never
+    // through them, the hand open, part closed or closed
+    static const float grips[] = { 0.0f, 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 1.0f };
+    for (size_t g = 0; g < sizeof(grips) / sizeof(grips[0]); g++) {
+        HandInput free = inputOf(0.0f, grips[g], 1, 0, 0);
+        for (int a = 0; a < HAND_SPOTS; a++) {
+            for (int s = 0; s <= 20; s++) {
+                float on[HAND_SPOTS] = { 0.0f, 0.0f, 0.0f };
+                on[a] = s / 20.0f;
+                CHECK(fitWithThumb(&free, on, HAND_THUMB).in <= 0.001f);
+            }
+            for (int b = a + 1; b < HAND_SPOTS; b++) {
+                for (int s = 0; s <= 20; s++) {
+                    float on[HAND_SPOTS] = { 0.0f, 0.0f, 0.0f };
+                    on[a] = 1.0f - s / 20.0f;
+                    on[b] = s / 20.0f;
+                    CHECK(fitWithThumb(&free, on, HAND_THUMB).in <= 0.001f);
+                }
+            }
+        }
+    }
+    // and hovers clear where nothing can feel it
+    HandInput unknown = inputOf(0.0f, 0.0f, 1, HAND_TOUCH_UNKNOWN, 0);
+    CHECK(fitFor(&unknown, HAND_THUMB).in <= 0.001f);
+    HandInput unknownClosed = inputOf(0.0f, 1.0f, HAND_TOUCH_UNKNOWN, HAND_TOUCH_UNKNOWN, 0);
+    CHECK(fitFor(&unknownClosed, HAND_THUMB).in <= 0.001f);
+
+    // Coming into a pinch, from loose or from a thumb rest, over the pull
     // and with the grip part closed, the thumb stays out of the controller.
     // The index presses into the trigger the model holds still, as far as
     // the real one gives under it, and no further.
     for (int from = 0; from <= 1; from++) {
         for (int g = 0; g <= 2; g++) {
             for (int s = 1; s <= 8; s++) {
-                HandInput in = { s / 8.0f, g * 0.3f, 1, 0, 0, from };
+                HandInput in = inputOf(s / 8.0f, g * 0.3f, 1, 0, 0);
+                in.thumbrestTouch = from;
                 CHECK(fitFor(&in, HAND_THUMB).in <= PINCH_THUMB_IN_MAX);
                 CHECK(fitFor(&in, HAND_INDEX).in <= 0.008f);
             }
         }
     }
-    HandInput pinch = { 1.0f, 0.0f, 1, 0, 0, HAND_TOUCH_UNKNOWN };
+    HandInput pinch = inputOf(1.0f, 0.0f, 1, 0, 0);
     CHECK(fitFor(&pinch, HAND_INDEX).in <= 0.0025f);
 }
 

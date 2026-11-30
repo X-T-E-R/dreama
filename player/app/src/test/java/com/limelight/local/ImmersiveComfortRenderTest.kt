@@ -87,6 +87,31 @@ class ImmersiveComfortRenderTest {
     }
 
     @Test
+    fun theFirstPageLeadsToTheHandModePageTheScreenTabsOwn() {
+        val c = comfort()
+        val p0 = renderPalette(c, "comfort-page0-link")
+        val x0 = PaletteController.SCREEN_MORE_BTN_X0.toInt()
+        val x1 = PaletteController.SCREEN_MORE_BTN_X1.toInt()
+        // The 「手模式 ›」 link under 更多 on the first page, none on the second
+        val link = brightPixels(p0, x0 + 8, 722, x1 - 8, 758)
+        assertTrue("link drawn: $link", link > 60)
+        c.stepPage(-1)
+        val p1 = renderPalette(c, "comfort-page1-nolink")
+        assertTrue(brightPixels(p1, x0 + 8, 722, x1 - 8, 758) < link / 4)
+        // The third page is the 屏幕 tab's 「手模式」 page, drawn as it is on a flat film
+        c.stepPage(-1)
+        assertEquals(PaletteController.COMFORT_PAGE_HAND_MODE, c.comfortPage)
+        val hand = renderPalette(c, "comfort-hand-mode")
+        val flat = PaletteController()
+        flat.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        flat.stepPage(-1)
+        val flatHand = renderPalette(flat, "screen-hand-mode")
+        val top = XrShared.PALETTE_ROW_Y0
+        assertTrue(rowPixels(hand, 0) > 150)
+        assertEquals(0, diff(hand, flatHand, top, top + 4 * XrShared.PALETTE_ROW_H))
+    }
+
+    @Test
     fun aMonoFilmsEyeRowsAreDrawnDisabled() {
         val stereo = renderPalette(comfort(), "comfort-stereo")
         val mono = renderPalette(comfort(ImmersiveLayout.MONO, StereoSourceFormat.VR360), "comfort-mono")

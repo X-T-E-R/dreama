@@ -234,6 +234,18 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         mutableStateOf(!needsAllFilesCheck || runCatching { Environment.isExternalStorageManager() }.getOrDefault(true))
     }
     val lifecycleOwner = LocalLifecycleOwner.current
+    // Back from VR, the settings read again what the player wrote meanwhile (the palette's
+    // 「手模式」 switches 手柄外观, its pages save the screen and the danmaku)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                snapshot = StreamSettingsMapper.read(store, headset)
+                paletteGlobal = PaletteStore.readGlobal(store, headset)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     DisposableEffect(lifecycleOwner, needsAllFilesCheck) {
         if (!needsAllFilesCheck) {
             onDispose { }
