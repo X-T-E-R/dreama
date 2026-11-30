@@ -1384,6 +1384,16 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
     }
 
     int wasDegraded = ctx->alignRing.degraded;
+    // Dreama Host: hold each frame for its own Mac depth (xr_depthalign.h)
+    int liveGated = atomic_load_explicit(&ctx->depthAlignedLiveGated, memory_order_relaxed);
+    if (liveGated) {
+        depthAlignSetLiveGated(&ctx->alignRing, 1);
+        depthAlignSetGating(&ctx->alignRing,
+                            atomic_load_explicit(&ctx->depthAlignedGatingOn, memory_order_relaxed));
+        depthAlignSetHoldBoundNs(&ctx->alignRing, (int64_t)atomic_load_explicit(
+                &ctx->depthAlignedHoldBoundNs, memory_order_relaxed));
+        isLive = 1;
+    }
     depthAlignConfigure(&ctx->alignRing, eligible && budgetOk, setting, override,
                         stereoActive, isLive, fps, spd);
     depthAlignSetPaused(&ctx->alignRing, paused, now);
@@ -1402,7 +1412,17 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
             continue;
         }
         uint64_t seq = raw & ~(1ULL << 63);
-        if ((raw & (1ULL << 63)) != 0) {
+        if (liveGated) {
+            // Timed, for the exact/held split and the hold bound's lag samples
+            if ((raw & (1ULL << 63)) != 0) {
+                // The map failed here: says nothing about how late the depths are
+                depthAlignMarkDepthSkippedAt(&ctx->alignRing, i, seq, now, 0);
+            }
+            else {
+                depthAlignMarkDepthReadyAt(&ctx->alignRing, i, seq, ctx->alignDepthIsCut[i], now);
+            }
+        }
+        else if ((raw & (1ULL << 63)) != 0) {
             depthAlignMarkDepthSkipped(&ctx->alignRing, i, seq);
         }
         else {
@@ -1423,9 +1443,71 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
     }
 
     int useRing = depthAlignUseRing(&ctx->alignRing) && ctx->alignRingGlReady;
+    if (liveGated && depthAlignGatedNoteInUse(&ctx->alignRing, useRing)) {
+        // Out of use (3D off, on-device depth, drained): the next use starts
+        // from the frame latched then, never a picture from before
+        LOGI("depth align: live depth-gated ring idle, cleared");
+    }
     atomic_store_explicit(&ctx->depthAlignedActiveFlag, useRing, memory_order_release);
     int64_t appliedNs = (useRing && !ctx->alignRing.paused) ? ctx->alignRing.appliedDelayNs : 0;
+    if (liveGated) {
+        // No fixed delay here: what the picture is held by is the smoothed hold
+        appliedNs = useRing ? ctx->alignRing.holdEwmaNs : 0;
+    }
     atomic_store_explicit(&ctx->depthAlignedAppliedDelayNs, appliedNs, memory_order_release);
+
+    if (liveGated) {
+        int gstate = depthAlignGatedState(1, ctx->depthModelGlReady, ctx->alignRingSlots,
+                                          minSlotsNow, ctx->alignRingOverCap,
+                                          ctx->alignRingGlFailed, useRing);
+        atomic_store_explicit(&ctx->gatedRingState, gstate, memory_order_release);
+        atomic_store_explicit(&ctx->gatedRingPresented,
+                              (long long)ctx->alignRing.gatedPresentedTotal, memory_order_relaxed);
+        if (gstate != ctx->gatedRingLoggedState
+                && (gstate == DEPTH_ALIGN_GATED_STATE_ACTIVE
+                    || gstate == DEPTH_ALIGN_GATED_STATE_MISSING
+                    || gstate == DEPTH_ALIGN_GATED_STATE_OVER_CAP
+                    || gstate == DEPTH_ALIGN_GATED_STATE_GL_FAILED)) {
+            // Once per change into a state that matters: on, or asked for and not there
+            int bad = gstate != DEPTH_ALIGN_GATED_STATE_ACTIVE;
+            ctx->gatedRingLoggedState = gstate;
+            xrLog(bad ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
+                  "depth align: live depth-gated ring %s (%d slots of %d needed, %dx%d @ %.0f fps)",
+                  depthAlignGatedStateName(gstate), ctx->alignRingSlots, minSlotsNow,
+                  ctx->videoWidth, ctx->videoHeight, fps);
+        }
+        else if (gstate == DEPTH_ALIGN_GATED_STATE_READY
+                && ctx->gatedRingLoggedState == DEPTH_ALIGN_GATED_STATE_ACTIVE) {
+            ctx->gatedRingLoggedState = gstate;
+        }
+    }
+
+    // Never waits for a Java thread: when it has the lock, the samples stay in
+    // the ring and the window stays open until the next loop
+    if (liveGated && gatedShareTryAcquire(ctx)) {
+        int64_t lags[DEPTH_ALIGN_GATED_LAG_SAMPLES];
+        int n = depthAlignTakeLagSamples(&ctx->alignRing, lags, DEPTH_ALIGN_GATED_LAG_SAMPLES);
+        DepthAlignStats gst;
+        int haveWindow = depthAlignTakeLogWindow(&ctx->alignRing, now, &gst);
+        {
+            for (int k = 0; k < n; k++) {
+                if (ctx->gatedLagShareCount >= DEPTH_ALIGN_GATED_LAG_SAMPLES) {
+                    memmove(&ctx->gatedLagShare[0], &ctx->gatedLagShare[1],
+                            sizeof(ctx->gatedLagShare[0]) * (DEPTH_ALIGN_GATED_LAG_SAMPLES - 1));
+                    ctx->gatedLagShareCount = DEPTH_ALIGN_GATED_LAG_SAMPLES - 1;
+                }
+                ctx->gatedLagShare[ctx->gatedLagShareCount++] = lags[k];
+            }
+            if (haveWindow) {
+                ctx->gatedStatsShare = gst;
+                ctx->gatedStatsShareHoldEwmaNs = ctx->alignRing.holdEwmaNs;
+                ctx->gatedStatsShareBoundNs = ctx->alignRing.holdBoundNs;
+                ctx->gatedStatsShareReady = 1;
+            }
+        }
+        gatedShareRelease(ctx);
+        // Java logs the window (one depth3d: line) and shows it on the overlay
+    }
 
     if (ctx->stereoWaiting && depthAlignActive(&ctx->alignRing) && ctx->alignRingGlReady
             && ctx->alignRing.lastReadyDepthSlot >= 0) {
@@ -1435,7 +1517,7 @@ void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now) {
     }
 
     DepthAlignStats st;
-    if (depthAlignTakeLogWindow(&ctx->alignRing, now, &st)) {
+    if (!liveGated && depthAlignTakeLogWindow(&ctx->alignRing, now, &st)) {
         double n = st.windowPresented > 0 ? (double)st.windowPresented : 1.0;
         LOGI("Depth align (%s, %.1f fps x%.2f, every %d, tau %d ms): "
              "delay %.1f ms (target %.1f ms), "

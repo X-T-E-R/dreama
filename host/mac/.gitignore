@@ -1,0 +1,7 @@
+.build/
+build/
+.swiftpm/
+.model-venv/
+*.mlpackage/
+*.mlmodelc/
+Packages/*/.build/

@@ -57,6 +57,15 @@
 #define DEPTH_ALIGN_DEPTH_READY   2  // Depth map uploaded and fence ready
 #define DEPTH_ALIGN_DEPTH_SKIPPED 3  // Inference skipped because pairs were busy
 
+// Live depth-gated mode (Dreama Host only, off unless depthAlignSetLiveGated):
+// each frame says whether its own depth is coming (the Mac announced one); a
+// frame is presented as soon as that depth is READY (or it needs none) and
+// every earlier frame has been presented, or at arrivalNs + holdBoundNs with
+// the newest READY depth not after it. No fixed delay, no vsync phase lock.
+#define DEPTH_ALIGN_GATED_MAX_HOLD_NS 100000000LL
+#define DEPTH_ALIGN_GATED_HIST_MS 128   // 1 ms hold buckets; the last one holds the overflow
+#define DEPTH_ALIGN_GATED_LAG_SAMPLES 64
+
 typedef struct {
     int occupied;
     uint64_t frameSeq;
@@ -67,6 +76,7 @@ typedef struct {
     int depthState;
     int isSceneCut;
     int presented;
+    int64_t readyNs;      // live gated: when depth turned READY (0 = not yet)
 } DepthAlignSlot;
 
 // What the render thread should display on this frame loop tick.
@@ -93,6 +103,17 @@ typedef struct {
     int64_t windowAgeNsSum;
     int64_t windowAgeNsWorst;
     int64_t windowStartNs;
+    // Live gated mode: windowExact = own depth READY at ingest or within one
+    // display tick, windowFallbacks = own depth announced but not READY in time;
+    // held = own depth after waiting longer than a tick; between = no depth of
+    // its own (the newest earlier one is used); forced = presented early
+    // because the ring was full. The histogram is the held frames' hold
+    // (present - arrival).
+    int windowHeld;
+    int windowBetween;
+    int windowForced;
+    int64_t windowHoldNsSum;
+    int windowHoldHistMs[DEPTH_ALIGN_GATED_HIST_MS];
 } DepthAlignStats;
 
 typedef struct {
@@ -150,6 +171,19 @@ typedef struct {
     int phaseErrValid;
     int phaseDriftStreak;
     int phaseDriftSign;
+
+    // Live depth-gated mode (Dreama Host only)
+    int liveGated;        // 1: the rules of depthAlignSelectGated replace the delayed schedule
+    int gatingOn;         // 0: drain in order without waiting for depth
+    int64_t holdBoundNs;  // longest wait for a frame's own depth, from its arrival
+    int64_t holdEwmaNs;   // smoothed present - arrival over presented frames (audio delay)
+    int holdEwmaValid;
+    // ingest -> READY lag per announced frame (a SKIPPED one counts as at least
+    // the bound), drained by depthAlignTakeLagSamples
+    int64_t lagSamples[DEPTH_ALIGN_GATED_LAG_SAMPLES];
+    int lagCount;
+    int gatedWasInUse;    // depthAlignGatedNoteInUse: the ring was in use last loop
+    uint64_t gatedPresentedTotal; // frames the gated rule presented, whole session
 
     // 5 s telemetry window
     DepthAlignStats stats;
@@ -239,6 +273,83 @@ void depthAlignSelectPresent(DepthAlignRing* r, int64_t nowNs, DepthAlignDecisio
 // Returns 1 if the 5 s telemetry window has elapsed, fills outStats with a
 // snapshot of the window, and resets the window accumulators.
 int depthAlignTakeLogWindow(DepthAlignRing* r, int64_t nowNs, DepthAlignStats* outStats);
+
+// ---- Live depth-gated mode (Dreama Host only) ----
+
+// Turns the mode on or off (off by default; local / VOD / AirPlay never call it).
+// On: no fixed delay, no ExoPlayer lead, isLive and the setting are ignored.
+void depthAlignSetLiveGated(DepthAlignRing* r, int on);
+// Gating off drains the buffered frames in order, one per tick, without
+// waiting for depth (the on-device model took over); on waits again.
+void depthAlignSetGating(DepthAlignRing* r, int on);
+// Longest wait for a frame's own depth, clamped to [0, DEPTH_ALIGN_GATED_MAX_HOLD_NS].
+void depthAlignSetHoldBoundNs(DepthAlignRing* r, int64_t holdNs);
+// Ingests a frame whose own depth is (needsDepth) or is not coming. Same slot
+// choice as depthAlignPushFrame. Returns the slot and its frameSeq.
+int depthAlignPushFrameGated(DepthAlignRing* r, int64_t mediaPtsUs, int64_t nowNs,
+                             int needsDepth, uint64_t* outFrameSeq);
+// depthAlignMarkDepthReady / Skipped that also note when (for the gated stats
+// and lag samples). Idempotent: only the first transition counts.
+void depthAlignMarkDepthReadyAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
+                                int isSceneCut, int64_t nowNs);
+// late: the depth was given up on for lateness (counts as a lag of at least the
+// bound); 0: it will not come at all (dropped by the Mac or failed here), which
+// says nothing about how late depths are and is left out of the lag samples.
+void depthAlignMarkDepthSkippedAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
+                                  int64_t nowNs, int late);
+// The gated present rule (depthAlignSelectPresentAt calls it when liveGated):
+// - the oldest unpresented frame only (strict order), at most one per call;
+// - presented once its own depth is READY or it needs none, or once
+//   arrivalNs + holdBoundNs has passed, or its depth was SKIPPED, or the ring
+//   is full; without its own depth it gets the newest READY depth whose
+//   frameSeq is not after it (never a newer one), else the legacy map;
+// - with gating off every buffered frame presents in turn without waiting.
+// tickNs (display period, 0 = one content frame) decides exact vs held.
+void depthAlignSelectGated(DepthAlignRing* r, int64_t nowNs, int64_t tickNs,
+                           DepthAlignDecision* out);
+// Copies up to max ingest->READY lag samples into out and clears them.
+int depthAlignTakeLagSamples(DepthAlignRing* r, int64_t* out, int max);
+// Render thread, every loop: whether the ring is in use now. When it stops
+// being used (3D off, depth from elsewhere, drained) it forgets its frames, so
+// using it again never shows a picture from before. Returns 1 when it reset.
+int depthAlignGatedNoteInUse(DepthAlignRing* r, int inUse);
+
+// ---- Live depth-gated ring: the session's start order ----
+// The ring's memory is planned once, in initGl (initDepthModel), from what
+// nativeInit decided; nothing later can give a ring memory it was not planned
+// with. So whether the session is eligible, and at what rate, comes in through
+// nativeInit itself, never through a setter called after it.
+
+// nativeInit: 1 when this session plans a ring: local media that asked for
+// frame-exact depth, or Dreama Host's live depth-gated ring (a stream).
+int depthAlignInitEligible(int localMedia, int alignedEligible, int liveDepthGated);
+// nativeInit: the content rate the ring is planned and scheduled for.
+float depthAlignInitFps(int liveDepthGated, float liveGateFps, int streamFps);
+// initDepthModel: the ring's slots (0: not eligible, or over the VRAM cap; then
+// *outOverCap says which). Same plan as depthAlignPlanRingMemory at 1x speed.
+int depthAlignInitRingSlots(int eligible, int videoW, int videoH, int depthW, int depthH,
+                            float fps, int* outW, int* outH, size_t* outBytes,
+                            int* outOverCap);
+
+#define DEPTH_ALIGN_GATED_STATE_OFF      0  // not asked for (every session but Dreama Host)
+#define DEPTH_ALIGN_GATED_STATE_WAITING  1  // asked for, the depth model is not up yet (3D off so far)
+#define DEPTH_ALIGN_GATED_STATE_READY    2  // has its memory, not holding frames now (3D off, depth not flowing)
+#define DEPTH_ALIGN_GATED_STATE_ACTIVE   3  // holding frames for their own depth
+#define DEPTH_ALIGN_GATED_STATE_MISSING  4  // asked for and the model is up, but no memory was planned
+#define DEPTH_ALIGN_GATED_STATE_OVER_CAP 5  // asked for, the source does not fit the VRAM cap
+#define DEPTH_ALIGN_GATED_STATE_GL_FAILED 6 // asked for and planned, its GL objects could not be made
+// What the live depth-gated ring is doing, for the one-time log and the
+// player's on-device check (XrRenderer.getGatedRingStatus). overCap: the plan
+// did not fit the VRAM cap; glFailed: the ring cannot be used (set with
+// overCap too, or alone for a GL or allocation failure).
+int depthAlignGatedState(int liveGated, int depthModelReady, int ringSlots, int minSlots,
+                         int overCap, int glFailed, int inUse);
+// nativeInit: the state before the first render loop (WAITING when asked for,
+// so the player never reads OFF for a ring that is on its way).
+int depthAlignGatedInitState(int liveDepthGated);
+const char* depthAlignGatedStateName(int state);
+// Hold (ms, bucket floor) at the given percentile of a window's held frames, or -1 with none.
+int depthAlignGatedHoldPercentileMs(const DepthAlignStats* st, int percent);
 
 // Look-ahead scene-cut helper for aligned mode: resets BOTH per-texel EMA and
 // range EMA on the very first frame of a new shot (DEPTH_CUT_JUMP), saving the

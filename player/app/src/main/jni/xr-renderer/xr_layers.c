@@ -2870,7 +2870,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     // Reconcile per-frame depth alignment state for eligible local/DLNA/plugin VOD
     // sessions (never PC streaming, AirPlay, or live streams).
-    int stereoModelActive = ctx->localMedia
+    // Dreama Host's live depth-gated ring is the one stream that joins in
+    int stereoModelActive = (ctx->localMedia
+                || atomic_load_explicit(&ctx->depthAlignedLiveGated, memory_order_relaxed))
             && ctx->stereoMode == DEPTH_MODE_MODEL
             && ctx->stereoLive
             && ctx->stereoSourceFormat == STEREO_SRC_AUTO

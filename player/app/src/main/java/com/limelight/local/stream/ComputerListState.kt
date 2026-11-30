@@ -465,3 +465,76 @@ object ComputerListMerger {
         ComputerDetails.State.OFFLINE -> ComputerStatus.OFFLINE
     }
 }
+
+/**
+ * A Mac running Dreama Host, as the cast page shows it. Kept apart from [StreamingComputer]: it has its own
+ * protocol, pairing and player.
+ */
+data class DreamaHostCard(
+    /** hostId when known, else `manual:host:port` / `mdns:host:port`. */
+    val key: String,
+    val name: String,
+    /** Where to connect; null for a paired Mac that is not on the network now. */
+    val address: String?,
+    val port: Int,
+    val hostId: String?,
+    val paired: Boolean,
+    /** Seen over mDNS just now. */
+    val online: Boolean,
+    /** Set when the user added this Mac by address ([com.limelight.local.dreamahost.ManualHost.key]). */
+    val manualKey: String?,
+    /** The Mac speaks another protocol version (TXT `v`). */
+    val versionMismatch: Boolean = false,
+    /** Paired here, but the Mac said it no longer knows this headset: opening the card pairs again. */
+    val needsRepair: Boolean = false,
+)
+
+object DreamaHostCardMerger {
+    /**
+     * One card per Mac: mDNS records (TXT `id`, `name`, `v`), Macs added by address, and paired Macs that are
+     * neither (shown offline so they can be forgotten). A manual entry that resolved to a hostId merges into
+     * that Mac's mDNS card. Order: online paired, online unpaired, by address, offline; then by name.
+     */
+    fun merge(
+        discovered: List<DiscoveredLanService>,
+        manual: List<com.limelight.local.dreamahost.ManualHost>,
+        trusted: List<com.limelight.local.dreamahost.TrustRecord>,
+        protocolVersion: Int = com.limelight.local.dreamahost.DreamaProtocol.VERSION,
+    ): List<DreamaHostCard> {
+        val trust = trusted.associateBy { it.hostId }
+        val out = LinkedHashMap<String, DreamaHostCard>()
+        for (s in discovered) {
+            val id = s.txt["id"]?.takeIf { it.isNotBlank() }
+            val key = id ?: "mdns:${s.address}:${s.port}"
+            if (out.containsKey(key)) continue
+            val name = s.txt["name"]?.takeIf { it.isNotBlank() } ?: s.serviceName
+            val v = s.txt["v"]?.trim()?.toIntOrNull()
+            out[key] = DreamaHostCard(key, name, s.address, s.port, id, id != null && trust.containsKey(id),
+                online = true, manualKey = null, versionMismatch = v != null && v != protocolVersion)
+        }
+        for (m in manual) {
+            val existing = m.hostId?.let { out[it] }
+            if (existing != null) {
+                out[existing.key] = existing.copy(manualKey = m.key)
+                continue
+            }
+            val key = m.hostId ?: "manual:${m.key}"
+            if (out.containsKey(key)) continue
+            out[key] = DreamaHostCard(key, m.name ?: trust[m.hostId]?.hostName ?: m.host, m.host, m.port, m.hostId,
+                m.hostId != null && trust.containsKey(m.hostId), online = false, manualKey = m.key)
+        }
+        for (r in trusted) {
+            if (out.containsKey(r.hostId)) continue
+            out[r.hostId] = DreamaHostCard(r.hostId, r.hostName.ifEmpty { r.hostId }, null,
+                com.limelight.local.dreamahost.DreamaProtocol.DEFAULT_CONTROL_PORT, r.hostId, paired = true,
+                online = false, manualKey = null)
+        }
+        fun rank(c: DreamaHostCard) = when {
+            c.online && c.paired -> 0
+            c.online -> 1
+            c.address != null -> 2
+            else -> 3
+        }
+        return out.values.sortedWith(compareBy<DreamaHostCard>({ rank(it) }, { it.name.lowercase() }))
+    }
+}

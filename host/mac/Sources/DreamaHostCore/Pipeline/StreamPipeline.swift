@@ -1,0 +1,489 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+
+/// Depth settings of a stream (from `START_STREAM`).
+public struct DepthSettings: Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+    /// 0 = every frame the model can keep up with.
+    public var fps: Int
+    public var codec: DepthCodec
+    /// Frames allowed to wait while an inference runs (spec: keep only the latest one queued).
+    public var maxPending: Int
+
+    public init(width: Int, height: Int, fps: Int = 0, codec: DepthCodec = .deflateUp, maxPending: Int = 1) {
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.codec = codec
+        self.maxPending = maxPending
+    }
+}
+
+public struct StreamConfiguration: Sendable {
+    public var displayID: CGDirectDisplayID
+    public var width: Int
+    public var height: Int
+    public var fps: Int
+    public var pixelFormat: OSType
+    public var videoCodecs: [VideoCodec]
+    public var bitrateKbps: UInt32
+    public var requireHardwareEncoder: Bool
+    /// nil = no depth for this stream.
+    public var depth: DepthSettings?
+    public var aligned: Bool
+    /// nil = no audio.
+    public var audioCodec: AudioCodec?
+
+    public init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int,
+                pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                videoCodecs: [VideoCodec] = [.hevc, .h264], bitrateKbps: UInt32, requireHardwareEncoder: Bool = true,
+                depth: DepthSettings? = nil, aligned: Bool = false, audioCodec: AudioCodec? = nil) {
+        self.displayID = displayID
+        self.width = width
+        self.height = height
+        self.fps = max(1, fps)
+        self.pixelFormat = pixelFormat
+        self.videoCodecs = videoCodecs
+        self.bitrateKbps = bitrateKbps
+        self.requireHardwareEncoder = requireHardwareEncoder
+        self.depth = depth
+        self.aligned = aligned
+        self.audioCodec = audioCodec
+    }
+}
+
+public enum StreamFailure: Error, Equatable, Sendable {
+    case capture(CaptureFailure)
+    case encoder(String)
+}
+
+/// Counters and medians of a running stream (STATUS, menu, benchmarks).
+public struct PipelineStats: Sendable {
+    public var capturedFrames = 0
+    public var encodedFrames = 0
+    public var keyframes = 0
+    public var sourceDropsBacklog = 0
+    public var sourceDropsEncoderBusy = 0
+    public var pausedDrops = 0
+    public var depthFrames = 0
+    public var audioPackets = 0
+    public var encoderRebuilds = 0
+    public var alignedTimeouts = 0
+    public var videoBytes = 0
+    public var depthBytes = 0
+    public var audioBytes = 0
+    /// Last 1 s.
+    public var encodedFps = 0.0
+    public var depthFps = 0.0
+    public var encodeMsMedian: Double?
+    /// Capture → encoded, ms.
+    public var captureToEncodedMsMedian: Double?
+    /// Capture → depth done, ms.
+    public var depthLatencyMsMedian: Double?
+    public var modelMsMedian: Double?
+    public var scaleMsMedian: Double?
+    public var screenStatic = false
+    public var depthPaused = false
+    public var depthActive = false
+    public var bitrateKbps: UInt32 = 0
+    public var videoCodec: VideoCodec?
+    public var audioCodec: AudioCodec?
+    public var hardwareEncoder = false
+    public var lowLatencyRateControl = false
+    public var sourceDrops: Int { sourceDropsBacklog + sourceDropsEncoderBusy }
+}
+
+/// One stream: capture → (skip?) → depth decision → encode → align → sink; audio alongside.
+///
+/// Threads: capture video queue (skip decision, frameId, depth admission + scale, encode submit),
+/// VideoToolbox output thread, depth queue, audio queue, and one output queue that talks to the
+/// sink in order.
+public final class StreamPipeline {
+    public let configuration: StreamConfiguration
+    public private(set) var videoCodec: VideoCodec
+    public let audioEncoder: AudioEncoder?
+    /// Called once when the stream cannot continue (capture lost, encoder keeps failing).
+    public var onFailure: ((StreamFailure) -> Void)?
+
+    private let source: CaptureSource
+    private weak var sink: MediaSink?
+    private let outputQueue = DispatchQueue(label: "dev.dreama.pipeline.output", qos: .userInteractive)
+    private let lock = NSLock()
+    private var encoder: VideoEncoder?
+    private var depthStage: DepthStage?
+    private var aligner: FrameAligner
+    private var audioDelay = AudioDelayLine()
+    private var audioFramer: AudioFramer?
+    private var outputTimer: DispatchSourceTimer?
+    private var running = false
+    private var paused = false
+    private var failed = false
+    private var nextFrameId: UInt32 = 1
+    private var frameIntervalNs: UInt64
+    private var stats = PipelineStats()
+    private var encodedWindow = RollingWindow()
+    private var encodeTimes = RollingWindow()
+    private var captureToEncoded = RollingWindow()
+    private var depthWindow = RollingWindow()
+    private var rebuildTimes: [UInt64] = []
+    private var bitrateKbps: UInt32
+    private var fps: Int
+
+    public init(configuration: StreamConfiguration, source: CaptureSource, model: DepthModel?, sink: MediaSink) throws {
+        self.configuration = configuration
+        self.source = source
+        self.sink = sink
+        self.bitrateKbps = configuration.bitrateKbps
+        self.fps = configuration.fps
+        self.frameIntervalNs = 1_000_000_000 / UInt64(configuration.fps)
+        self.aligner = FrameAligner(aligned: configuration.aligned)
+        let encoder = try VideoEncoder(VideoEncoderConfiguration(
+            width: configuration.width, height: configuration.height, fps: configuration.fps,
+            bitrateKbps: configuration.bitrateKbps, codecs: configuration.videoCodecs,
+            requireHardware: configuration.requireHardwareEncoder))
+        self.encoder = encoder
+        self.videoCodec = encoder.codec
+        if let codec = configuration.audioCodec {
+            let audio = try AudioEncoder(codec: codec)
+            audioEncoder = audio
+            audioFramer = AudioFramer(frameSamples: audio.frameSamples, channels: audio.channels, sampleRate: audio.sampleRate)
+        } else {
+            audioEncoder = nil
+        }
+        stats.videoCodec = encoder.codec
+        stats.audioCodec = configuration.audioCodec
+        stats.hardwareEncoder = encoder.isHardware
+        stats.lowLatencyRateControl = encoder.lowLatencyRateControl
+        attach(encoder)
+        if let model { try installDepth(model) }
+    }
+
+    private func attach(_ encoder: VideoEncoder) {
+        encoder.onOutput = { [weak self] frame in self?.encoded(frame) }
+        encoder.onFailure = { [weak self] error in self?.encoderFailed(error) }
+    }
+
+    private func installDepth(_ model: DepthModel) throws {
+        guard let depth = configuration.depth else { return }
+        let stage = try DepthStage(model: model, width: depth.width, height: depth.height, codec: depth.codec,
+                                   depthFps: depth.fps, maxPending: depth.maxPending)
+        stage.onDepth = { [weak self] frame in self?.depthDone(frame) }
+        lock.withLock {
+            depthStage = stage
+            stats.depthActive = true
+        }
+    }
+
+    /// Supplies (or removes) the depth model while the stream runs (model finished loading).
+    public func setModel(_ model: DepthModel?) {
+        if let model {
+            guard lock.withLock({ depthStage == nil }) else { return }
+            do { try installDepth(model) } catch {
+                DreamaLog.warning("depth stage unavailable: \(error)", category: "pipeline")
+            }
+        } else {
+            lock.withLock {
+                depthStage?.reset()
+                depthStage = nil
+                stats.depthActive = false
+            }
+        }
+    }
+
+    // MARK: Control
+
+    public func start() {
+        lock.withLock { running = true }
+        let request = CaptureRequest(displayID: configuration.displayID, width: configuration.width,
+                                     height: configuration.height, fps: configuration.fps,
+                                     pixelFormat: configuration.pixelFormat, showsCursor: true,
+                                     captureAudio: audioEncoder != nil)
+        source.start(request, video: { [weak self] event in self?.captured(event) },
+                     audio: { [weak self] audio in self?.capturedAudio(audio) })
+    }
+
+    /// Stops capture and encoding and flushes what is held. Safe to call more than once.
+    public func stop() {
+        let wasRunning: Bool = lock.withLock {
+            defer { running = false }
+            return running
+        }
+        guard wasRunning else { return }
+        source.stop()
+        let (encoder, depth) = lock.withLock { (self.encoder, self.depthStage) }
+        encoder?.flush()
+        depth?.reset()
+        outputQueue.sync {
+            outputTimer?.cancel()
+            outputTimer = nil
+            for item in aligner.flush() { deliver(item) }
+            if let sink { for packet in audioDelay.flush() { sink.submitAudio(packet) } }
+        }
+        encoder?.invalidate()
+    }
+
+    /// Media heartbeat lost / regained: stop feeding the encoder and the model meanwhile.
+    public func setPaused(_ on: Bool) {
+        lock.withLock { paused = on }
+        if !on { requestKeyframe() }
+    }
+
+    public func requestKeyframe() { lock.withLock { encoder }?.requestKeyframe() }
+
+    public func setBitrate(kbps: UInt32) {
+        let encoder: VideoEncoder? = lock.withLock {
+            bitrateKbps = kbps
+            stats.bitrateKbps = kbps
+            return self.encoder
+        }
+        encoder?.setBitrate(kbps: kbps)
+    }
+
+    public func setFrameRate(_ fps: Int) {
+        let fps = max(1, min(fps, configuration.fps))
+        let encoder: VideoEncoder? = lock.withLock {
+            self.fps = fps
+            frameIntervalNs = 1_000_000_000 / UInt64(fps)
+            return self.encoder
+        }
+        source.setFrameRate(fps)
+        encoder?.setFrameRate(fps)
+    }
+
+    public func setDepthPaused(_ on: Bool) {
+        let depth: DepthStage? = lock.withLock {
+            stats.depthPaused = on
+            return depthStage
+        }
+        depth?.setPaused(on)
+    }
+
+    public func setDepthFps(_ fps: Int) { lock.withLock { depthStage }?.setDepthFps(fps) }
+
+    public var currentFps: Int { lock.withLock { fps } }
+    public var currentBitrateKbps: UInt32 { lock.withLock { bitrateKbps } }
+
+    // MARK: Capture (video queue)
+
+    private func captured(_ event: CaptureEvent) {
+        switch event {
+        case .frame(let frame):
+            handle(frame)
+        case .idle:
+            lock.withLock { stats.screenStatic = true }
+        case .failed(let failure):
+            fail(.capture(failure))
+        }
+    }
+
+    private func handle(_ frame: CapturedFrame) {
+        lock.lock()
+        guard running, !failed else { lock.unlock(); return }
+        stats.capturedFrames += 1
+        stats.screenStatic = false
+        if paused {
+            stats.pausedDrops += 1
+            lock.unlock()
+            return
+        }
+        let encoder = self.encoder
+        let interval = frameIntervalNs
+        let depth = depthStage
+        lock.unlock()
+        guard let encoder else { return }
+
+        if let reason = FrameSkipPolicy.skipReason(sendBacklogNs: sink?.sendBacklogNs ?? 0, frameIntervalNs: interval,
+                                                   encoderInFlight: encoder.inFlight) {
+            lock.withLock {
+                if reason == .sendBacklog { stats.sourceDropsBacklog += 1 } else { stats.sourceDropsEncoderBusy += 1 }
+            }
+            return
+        }
+        let frameId: UInt32 = lock.withLock {
+            defer { nextFrameId = nextFrameId == UInt32.max ? 1 : nextFrameId + 1 }
+            return nextFrameId
+        }
+        // the depth decision is made now, so the video frame's hasDepth flag is final
+        let hasDepth = depth?.offer(frame, frameId: frameId) ?? false
+        if !encoder.encode(frame.pixelBuffer, frameId: frameId, captureNs: frame.captureNs, hasDepth: hasDepth) {
+            rebuildEncoder()
+        }
+    }
+
+    private func encoderFailed(_ error: VideoEncoderError) {
+        DreamaLog.warning("rebuilding video encoder after: \(error)", category: "pipeline")
+        rebuildEncoder()
+    }
+
+    /// A new session (its first frame is an IDR). Gives up after 3 rebuilds within 5 s.
+    private func rebuildEncoder() {
+        let now = HostClock.nowNs()
+        let (giveUp, old): (Bool, VideoEncoder?) = lock.withLock {
+            rebuildTimes = rebuildTimes.filter { now - $0 < 5_000_000_000 } + [now]
+            stats.encoderRebuilds += 1
+            let old = encoder
+            encoder = nil
+            return (rebuildTimes.count > 3, old)
+        }
+        old?.onOutput = nil
+        old?.onFailure = nil
+        DispatchQueue.global(qos: .userInitiated).async { old?.invalidate() }
+        guard !giveUp else {
+            fail(.encoder("video encoder keeps failing"))
+            return
+        }
+        do {
+            let (kbps, fps) = lock.withLock { (bitrateKbps, self.fps) }
+            let fresh = try VideoEncoder(VideoEncoderConfiguration(
+                width: configuration.width, height: configuration.height, fps: fps, bitrateKbps: kbps,
+                codecs: [videoCodec], requireHardware: configuration.requireHardwareEncoder))
+            attach(fresh)
+            lock.withLock { encoder = fresh }
+        } catch {
+            fail(.encoder("\(error)"))
+        }
+    }
+
+    private func fail(_ failure: StreamFailure) {
+        let first: Bool = lock.withLock {
+            defer { failed = true }
+            return !failed && running
+        }
+        guard first else { return }
+        DreamaLog.warning("stream failed: \(failure)", category: "pipeline")
+        // off the capture / encoder thread: the handler stops the pipeline, which waits on those
+        let handler = onFailure
+        DispatchQueue.global(qos: .userInitiated).async { handler?(failure) }
+    }
+
+    // MARK: Encoded / depth / audio → output queue
+
+    private func encoded(_ frame: EncodedVideoFrame) {
+        let now = frame.encodedNs
+        lock.withLock {
+            stats.encodedFrames += 1
+            if frame.isKeyframe { stats.keyframes += 1 }
+            stats.videoBytes += frame.data.count
+            encodedWindow.add(1, at: now)
+            encodeTimes.add(Double(frame.encodeNs) / 1e6, at: now)
+            captureToEncoded.add(Double(now &- frame.captureNs) / 1e6, at: now)
+        }
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            for item in self.aligner.addVideo(frame, now: HostClock.nowNs()) { self.deliver(item) }
+            self.rescheduleOutputTimer()
+        }
+    }
+
+    private func depthDone(_ frame: DepthFrameOutput) {
+        lock.withLock {
+            stats.depthFrames += 1
+            stats.depthBytes += frame.payload.count
+            depthWindow.add(1, at: frame.doneNs)
+        }
+        outputQueue.async { [weak self] in
+            guard let self else { return }
+            if self.configuration.aligned, let model = self.lock.withLock({ self.depthStage })?.stats().modelMsMedian {
+                // hold at most max(50 ms, 2 × inference median)
+                self.aligner.timeoutNs = max(50_000_000, UInt64(2 * model * 1e6))
+            }
+            for item in self.aligner.addDepth(frame, now: HostClock.nowNs()) { self.deliver(item) }
+            self.rescheduleOutputTimer()
+        }
+    }
+
+    private func capturedAudio(_ audio: CapturedAudio) {
+        guard lock.withLock({ running && !failed && !paused }), let encoder = audioEncoder else { return }
+        guard var framer = audioFramer else { return }
+        let frames = framer.push(audio.samples, frameCount: audio.frameCount, captureNs: audio.captureNs)
+        audioFramer = framer
+        var packets: [AudioPacketOutput] = []
+        for frame in frames {
+            do { packets += try encoder.encode(frame.samples, captureNs: frame.captureNs) } catch {
+                DreamaLog.warning("\(error)", category: "audio")
+            }
+        }
+        guard !packets.isEmpty else { return }
+        lock.withLock {
+            stats.audioPackets += packets.count
+            stats.audioBytes += packets.reduce(0) { $0 + $1.data.count }
+        }
+        outputQueue.async { [weak self] in
+            guard let self, let sink = self.sink else { return }
+            if self.configuration.aligned {
+                var due: [AudioPacketOutput] = []
+                let now = HostClock.nowNs()
+                for p in packets { due += self.audioDelay.add(p, now: now) }
+                for p in due { sink.submitAudio(p) }
+                self.rescheduleOutputTimer()
+            } else {
+                for p in packets { sink.submitAudio(p) }
+            }
+        }
+    }
+
+    /// On the output queue.
+    private func deliver(_ item: FrameAligner.Output) {
+        guard let sink else { return }
+        switch item {
+        case .video(let frame):
+            if configuration.aligned { audioDelay.recordVideo(captureNs: frame.captureNs, releasedNs: HostClock.nowNs()) }
+            sink.submitVideo(frame)
+        case .depth(let depth):
+            sink.submitDepth(depth)
+        }
+    }
+
+    /// On the output queue: wake up for the next aligned-mode deadline (video timeout or audio).
+    private func rescheduleOutputTimer() {
+        guard configuration.aligned else { return }
+        let deadlines = [aligner.nextDeadlineNs, audioDelay.nextDeadlineNs].compactMap { $0 }
+        guard let next = deadlines.min() else {
+            outputTimer?.cancel()
+            outputTimer = nil
+            return
+        }
+        if outputTimer == nil {
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: outputQueue)
+            t.setEventHandler { [weak self] in self?.outputTimerFired() }
+            t.resume()
+            outputTimer = t
+        }
+        let now = HostClock.nowNs()
+        let delay = next > now ? next - now : 0
+        outputTimer?.schedule(deadline: .now() + .nanoseconds(Int(delay)), leeway: .microseconds(200))
+    }
+
+    private func outputTimerFired() {
+        let now = HostClock.nowNs()
+        for item in aligner.poll(now: now) { deliver(item) }
+        if let sink { for p in audioDelay.poll(now: now) { sink.submitAudio(p) } }
+        lock.withLock { stats.alignedTimeouts = aligner.timeouts }
+        rescheduleOutputTimer()
+    }
+
+    // MARK: Stats
+
+    public func snapshot(now: UInt64 = HostClock.nowNs()) -> PipelineStats {
+        let depth = lock.withLock { depthStage }?.stats(now: now)
+        return lock.withLock {
+            encodedWindow.trim(now: now)
+            encodeTimes.trim(now: now)
+            captureToEncoded.trim(now: now)
+            depthWindow.trim(now: now)
+            var s = stats
+            s.bitrateKbps = bitrateKbps
+            s.encodedFps = encodedWindow.rate(now: now)
+            s.depthFps = depthWindow.rate(now: now)
+            s.encodeMsMedian = encodeTimes.median()
+            s.captureToEncodedMsMedian = captureToEncoded.median()
+            s.depthLatencyMsMedian = depth?.latencyMsMedian
+            s.modelMsMedian = depth?.modelMsMedian
+            s.scaleMsMedian = depth?.scaleMsMedian
+            s.depthActive = depthStage != nil
+            return s
+        }
+    }
+}

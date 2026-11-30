@@ -64,6 +64,8 @@ import com.limelight.local.airplay.takesPage
 import com.limelight.local.dlna.CastReceiver
 import com.limelight.local.dlna.ReceiverStatus
 import com.limelight.local.stream.ComputerStatus
+import com.limelight.local.stream.DreamaHostCard
+import com.limelight.local.dreamahost.app.DreamaHostDirectory
 import com.limelight.local.stream.CrashRecoveryPrompt
 import com.limelight.local.stream.HttpHostProtocolClient
 import com.limelight.local.stream.PhoneInputServer
@@ -93,6 +95,19 @@ fun CastScreen(model: WallModel, nav: WallNav) {
 
     var showAddSheet by remember { mutableStateOf(false) }
     var actionTarget by remember { mutableStateOf<StreamingComputer?>(null) }
+
+    // Dreama Host (Mac): its own discovery, cards and pairing, alongside the PC section
+    val dreamaCards by DreamaHostDirectory.cards.collectAsState()
+    val dreamaPair by DreamaHostDirectory.pair.collectAsState()
+    var showDreamaAdd by remember { mutableStateOf(false) }
+    var dreamaMenu by remember { mutableStateOf<DreamaHostCard?>(null) }
+    DisposableEffect(Unit) {
+        DreamaHostDirectory.start(context)
+        onDispose {
+            DreamaHostDirectory.cancelPairing()
+            DreamaHostDirectory.stop()
+        }
+    }
 
     // Cancel any in-flight connect/pair if the user navigates away from CastScreen
     // so returning to the page can never remain stuck on "正在连接".
@@ -307,6 +322,16 @@ fun CastScreen(model: WallModel, nav: WallNav) {
                     }
                 }
             }
+
+            dreamaHostSection(
+                cards = dreamaCards,
+                onOpen = { card ->
+                    if (card.address == null || card.versionMismatch) dreamaMenu = card
+                    else DreamaHostDirectory.open(context, card)
+                },
+                onMore = { dreamaMenu = it },
+                onAdd = { showDreamaAdd = true },
+            )
         }
 
         NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch)
@@ -350,6 +375,15 @@ fun CastScreen(model: WallModel, nav: WallNav) {
                 onDismiss = { actionTarget = null },
             )
         }
+
+        DreamaHostOverlays(
+            pair = dreamaPair,
+            showAdd = showDreamaAdd,
+            onAddDismiss = { showDreamaAdd = false },
+            lanIp = streaming.localLanIp(),
+            menuFor = dreamaMenu,
+            onMenuDismiss = { dreamaMenu = null },
+        )
     }
 }
 

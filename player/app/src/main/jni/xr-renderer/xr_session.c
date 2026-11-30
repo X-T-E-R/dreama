@@ -1188,7 +1188,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
                                                        jboolean startStereoLive,
                                                        jint initialSourceFormat,
                                                        jboolean depthAlignedEligible,
-                                                       jboolean depthAlignedSetting) {
+                                                       jboolean depthAlignedSetting,
+                                                       jboolean liveDepthGated,
+                                                       jfloat liveGateFps) {
     XrCtx* ctx = calloc(1, sizeof(XrCtx));
     pthread_mutex_init(&ctx->localCmdLock, NULL);
     ctx->localCmdLockReady = 1;
@@ -1283,13 +1285,16 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     depthAutoConvSnapTrackerInit(&ctx->depthStageSnapTracker);
     atomic_init(&ctx->depthPlaybackPaused, 0);
     atomic_init(&ctx->depthSeekSeq, 0);
-    atomic_init(&ctx->depthAlignedEligible, (localMedia && depthAlignedEligible) ? 1 : 0);
+    // Dreama Host's live depth-gated ring is decided here, before initGl plans the depth
+    // staging and the ring's memory with it (xr_depth.c initDepthModel)
+    atomic_init(&ctx->depthAlignedEligible,
+                depthAlignInitEligible(localMedia, depthAlignedEligible, liveDepthGated));
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);
     atomic_init(&ctx->depthAlignedPaused, 0);
     atomic_init(&ctx->depthAlignedLive, 0);
     {
-        float initFps = fps > 0 ? (float)fps : 30.0f;
+        float initFps = depthAlignInitFps(liveDepthGated, liveGateFps, fps);
         float initSpd = 1.0f;
         uint32_t fpsBits = 0, spdBits = 0;
         memcpy(&fpsBits, &initFps, sizeof(fpsBits));
@@ -1299,6 +1304,24 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     }
     atomic_init(&ctx->depthAlignedAppliedDelayNs, 0);
     atomic_init(&ctx->depthAlignedActiveFlag, 0);
+    atomic_init(&ctx->depthAlignedLiveGated, liveDepthGated ? 1 : 0);
+    // Off until the player says the Mac's depth is flowing (XrRenderer.setDepthGating)
+    atomic_init(&ctx->depthAlignedGatingOn, liveDepthGated ? 0 : 1);
+    atomic_init(&ctx->gatedRingPresented, 0);
+    // WAITING from the start when asked for: the player never reads OFF for a ring on its way
+    atomic_init(&ctx->gatedRingState, depthAlignGatedInitState(liveDepthGated));
+    ctx->gatedRingLoggedState = DEPTH_ALIGN_GATED_STATE_OFF;
+    if (liveDepthGated) {
+        LOGI("depth align: live depth-gated ring asked for at init (%.0f fps, %dx%d)",
+             depthAlignInitFps(1, liveGateFps, fps), width, height);
+    }
+    atomic_init(&ctx->depthAlignedHoldBoundNs, 33000000LL);
+    atomic_init(&ctx->gatedShareLock, 0);
+    ctx->gatedLagShareCount = 0;
+    ctx->gatedStatsShareReady = 0;
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        atomic_init(&ctx->alignSlotOwnerSeq[i], 0);
+    }
     atomic_init(&ctx->depthAlignResetSeq, 0);
     atomic_init(&ctx->depthLastInferNs, 0);
     atomic_init(&ctx->depthInferSeq, 0);
