@@ -217,13 +217,41 @@ public class LocalPlayerXR extends Activity
     private String activeSubtitleTrackIdOnWorker;
     private boolean activeSubtitleIsExternalOnWorker;
     private boolean activeSubtitleIsUnsupportedOnWorker;
-    private boolean barScrubbing;
-    private float barScrubFraction = Float.NaN;
-    // ---- round the viewer the bar's controls on the palette's dock (TransportDock) ----
-    // Main thread: the art, a drag of its track, and what was last posted
+    private final TransportScrubCoordinator scrubCoordinator = new TransportScrubCoordinator();
+    private final TransportScrubCoordinator.Listener scrubListener =
+            new TransportScrubCoordinator.Listener() {
+                @Override
+                public void onScrubStart() {
+                    if (danmakuBridge != null) {
+                        danmakuBridge.onScrubStart();
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onScrubStart();
+                    }
+                }
+
+                @Override
+                public void onScrubCommitSeek(long targetMs) {
+                    ExoPlayer p = player;
+                    if (p != null) {
+                        lastKnownPositionMs = targetMs;
+                        p.seekTo(targetMs);
+                    }
+                }
+
+                @Override
+                public void onScrubEnd(Long commitTargetMs) {
+                    if (danmakuBridge != null) {
+                        danmakuBridge.onScrubEnd(commitTargetMs);
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onScrubEnd(commitTargetMs);
+                    }
+                }
+            };
+    // ---- transport dock on the palette's top edge (flat & immersive local playback) ----
+    // Main thread: the art and what was last posted
     private TransportDock dock;
-    private boolean dockScrubbing;
-    private float dockScrubFraction = Float.NaN;
     private boolean dockPrimed;
     private boolean dockForce;
     private long dockDrawKey;
@@ -2277,6 +2305,7 @@ public class LocalPlayerXR extends Activity
         final float u = pointerU, v = pointerV;
         if (down) {
             main.post(() -> {
+                scrubCoordinator.onBarPressStart();
                 ExoPlayer p = player;
                 TransportBar b = bar;
                 if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()
@@ -2291,18 +2320,7 @@ public class LocalPlayerXR extends Activity
                         && !TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
                     float f = TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
                     if (!Float.isNaN(f)) {
-                        if (dockScrubbing) {
-                            dockScrubbing = false;
-                            dockScrubFraction = Float.NaN;
-                        }
-                        barScrubbing = true;
-                        barScrubFraction = f;
-                        if (danmakuBridge != null) {
-                            danmakuBridge.onScrubStart();
-                        }
-                        if (subtitleBridge != null) {
-                            subtitleBridge.onScrubStart();
-                        }
+                        scrubCoordinator.startBarScrub(f, scrubListener);
                         tickBar();
                     }
                 }
@@ -2313,47 +2331,21 @@ public class LocalPlayerXR extends Activity
             ExoPlayer p = player;
             TransportBar b = bar;
             if (p == null || b == null) {
-                if (barScrubbing) {
-                    barScrubbing = false;
-                    barScrubFraction = Float.NaN;
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onScrubEnd(null);
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onScrubEnd(null);
-                    }
-                }
+                scrubCoordinator.releaseBar(Float.NaN, 0L, false, scrubListener);
                 return;
             }
             pointerMovedMs = System.currentTimeMillis();
             float x = b.texX(u, v);
             boolean showAdj = handTrackingModeUi;
-            if (barScrubbing) {
-                float f = !Float.isNaN(x) ? TransportBar.trackFraction(x, showAdj, danmakuSupportedUi) : barScrubFraction;
-                if (Float.isNaN(f)) {
-                    f = barScrubFraction;
-                }
-                barScrubbing = false;
-                barScrubFraction = Float.NaN;
-                long d = duration();
-                if (!Float.isNaN(f) && d > 0 && p.isCurrentMediaItemSeekable()) {
-                    long targetMs = (long) (f * d);
-                    lastKnownPositionMs = targetMs;
-                    p.seekTo(targetMs);
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onScrubEnd(targetMs);
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onScrubEnd(targetMs);
-                    }
-                } else {
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onScrubEnd(null);
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onScrubEnd(null);
-                    }
-                }
+            float releaseFrac = Float.isNaN(x)
+                    ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
+            TransportScrubCoordinator.ReleaseAction action = scrubCoordinator.releaseBar(
+                    releaseFrac, duration(), !errored && p.isCurrentMediaItemSeekable(),
+                    scrubListener);
+            if (action == TransportScrubCoordinator.ReleaseAction.SWALLOW_CANCELLED) {
+                return;
+            }
+            if (action == TransportScrubCoordinator.ReleaseAction.END_SCRUB) {
                 tickBar();
                 return;
             }
@@ -2451,14 +2443,12 @@ public class LocalPlayerXR extends Activity
         // in flat local playback both the screen-attached bar and the palette dock are active.
         boolean immersiveDock = r != null && r.isImmersiveDock();
         boolean paletteDock = r != null && r.isPaletteDock();
-        if (r != null && b != null && barScrubbing) {
+        if (r != null && b != null && scrubCoordinator.isBarScrubbing()) {
             boolean showAdj = handTrackingModeUi;
             float sx = b.texX(pointerU, pointerV);
             if (!Float.isNaN(sx)) {
-                float sf = TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi);
-                if (!Float.isNaN(sf)) {
-                    barScrubFraction = sf;
-                }
+                scrubCoordinator.updateBarScrub(
+                        TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi));
             }
         }
         if (r != null) {
@@ -2496,9 +2486,7 @@ public class LocalPlayerXR extends Activity
                     float hover = Float.isNaN(x) || onBtn || onAdj || onDm
                             ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
                     long dur = duration();
-                    long barPosMs = TransportDock.effectivePositionMs(
-                            position(), dur, dockScrubbing, dockScrubFraction,
-                            barScrubbing, barScrubFraction);
+                    long barPosMs = scrubCoordinator.effectivePositionMs(position(), dur);
                     r.postTransport(b.draw(
                             on, (int) barPosMs, (int) dur, hover, onBtn, title(),
                             getString(R.string.vr_bar_adjust),
@@ -2542,7 +2530,7 @@ public class LocalPlayerXR extends Activity
             // A new dock (a new session, or swapchain unavailable) is drawn afresh
             dockPrimed = false;
             dockLastPlayWhenReady = pwr;
-            if (dockScrubbing) {
+            if (scrubCoordinator.isDockScrubbing()) {
                 endDockScrub(Float.NaN);
             }
             return;
@@ -2583,7 +2571,7 @@ public class LocalPlayerXR extends Activity
             dockForce = true;
         }
         dockLastOpen = open;
-        if (dockPrimed && !open && !dockScrubbing && !barScrubbing && !dockForce) {
+        if (dockPrimed && !open && !scrubCoordinator.isAnyScrubbing() && !dockForce) {
             return;
         }
         TransportDock d = dock;
@@ -2598,12 +2586,11 @@ public class LocalPlayerXR extends Activity
         int hot = TransportDock.hotAt(hx, hy, errored, primary);
         long dur = duration();
         boolean seekable = !errored && p.isCurrentMediaItemSeekable() && dur > 0;
-        if (dockScrubbing && !Float.isNaN(hx)) {
-            dockScrubFraction = TransportDock.scrubFraction(hx);
+        if (scrubCoordinator.isDockScrubbing() && !Float.isNaN(hx)) {
+            scrubCoordinator.updateDockScrub(TransportDock.scrubFraction(hx));
         }
-        float scrub = TransportDock.effectiveScrubFraction(
-                dockScrubbing, dockScrubFraction, barScrubbing, barScrubFraction);
-        float hover = !dockScrubbing && !barScrubbing && seekable && hot == TransportDock.HOT_TRACK
+        float scrub = scrubCoordinator.effectiveFraction();
+        float hover = !scrubCoordinator.isAnyScrubbing() && seekable && hot == TransportDock.HOT_TRACK
                 ? TransportDock.scrubFraction(hx) : Float.NaN;
         boolean on = playing();
         long pos = position();
@@ -2678,6 +2665,7 @@ public class LocalPlayerXR extends Activity
 
     // A press on the dock, in its texels (main thread)
     private void onDockPress(float x, float y) {
+        scrubCoordinator.onDockPressStart();
         ExoPlayer p = player;
         XrRenderer r = renderer;
         if (p == null || r == null || !r.isPaletteDock()) {
@@ -2706,18 +2694,7 @@ public class LocalPlayerXR extends Activity
             dockFeedback(r, moved);
         } else if (TransportDock.onTrackBand(x, y) && p.isCurrentMediaItemSeekable() && duration() > 0) {
             // Held, it follows the pointer (drawDock); let go, it lands (endDockScrub)
-            if (barScrubbing) {
-                barScrubbing = false;
-                barScrubFraction = Float.NaN;
-            }
-            dockScrubbing = true;
-            dockScrubFraction = TransportDock.scrubFraction(x);
-            if (danmakuBridge != null) {
-                danmakuBridge.onScrubStart();
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onScrubStart();
-            }
+            scrubCoordinator.startDockScrub(TransportDock.scrubFraction(x), scrubListener);
             r.triggerPaletteHaptic(XrShared.PALETTE_HAPTIC_TICK);
         }
         tickBar();
@@ -2725,31 +2702,13 @@ public class LocalPlayerXR extends Activity
 
     // A drag of the dock's track let go at dock x (NaN: where it last was), or called off
     private void endDockScrub(float x) {
-        if (!dockScrubbing) {
-            return;
-        }
-        float f = Float.isNaN(x) ? dockScrubFraction : TransportDock.scrubFraction(x);
-        dockScrubbing = false;
-        dockScrubFraction = Float.NaN;
         ExoPlayer p = player;
-        long d = duration();
-        if (p != null && !errored && !Float.isNaN(f) && d > 0 && p.isCurrentMediaItemSeekable()) {
-            long targetMs = (long) (f * d);
-            lastKnownPositionMs = targetMs;
-            p.seekTo(targetMs);
-            if (danmakuBridge != null) {
-                danmakuBridge.onScrubEnd(targetMs);
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onScrubEnd(targetMs);
-            }
-        } else {
-            if (danmakuBridge != null) {
-                danmakuBridge.onScrubEnd(null);
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onScrubEnd(null);
-            }
+        float releaseFrac = Float.isNaN(x) ? Float.NaN : TransportDock.scrubFraction(x);
+        boolean canCommit = p != null && !errored && p.isCurrentMediaItemSeekable();
+        TransportScrubCoordinator.ReleaseAction action = scrubCoordinator.releaseDock(
+                releaseFrac, duration(), canCommit, scrubListener);
+        if (action != TransportScrubCoordinator.ReleaseAction.END_SCRUB) {
+            return;
         }
         if (p != null) {
             tickBar();

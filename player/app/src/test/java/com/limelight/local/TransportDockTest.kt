@@ -135,4 +135,121 @@ class TransportDockTest {
             TransportDock.effectivePositionMs(playerPosMs, 0L, true, 0.5f, false, Float.NaN)
         )
     }
+
+    @Test
+    fun barPressCancelsActiveDockScrubNotifiesBridgeAndSwallowsDockRelease() {
+        val events = mutableListOf<String>()
+        val listener = object : TransportScrubCoordinator.Listener {
+            override fun onScrubStart() { events += "start" }
+            override fun onScrubCommitSeek(targetMs: Long) { events += "seek:$targetMs" }
+            override fun onScrubEnd(commitTargetMs: Long?) { events += "end:$commitTargetMs" }
+        }
+        val coord = TransportScrubCoordinator()
+        val durMs = 100_000L
+
+        // 1. Start dock scrub
+        coord.onDockPressStart()
+        coord.startDockScrub(0.25f, listener)
+        assertTrue(coord.isDockScrubbing)
+        assertFalse(coord.isBarScrubbing)
+        assertEquals(listOf("start"), events)
+
+        // 2. TransportBar press cancels dock scrub -> bridge gets onScrubEnd(null) BEFORE onScrubStart()
+        coord.onBarPressStart()
+        coord.startBarScrub(0.60f, listener)
+        assertFalse(coord.isDockScrubbing)
+        assertTrue(coord.isBarScrubbing)
+        assertEquals(0.60f, coord.effectiveFraction(), 1e-6f)
+        assertEquals(listOf("start", "end:null", "start"), events)
+
+        // 3. Cancelled dock scrub releases -> swallowed cleanly (no seek, no click/toggle, no extra onScrubEnd)
+        val dockRel = coord.releaseDock(0.30f, durMs, true, listener)
+        assertEquals(TransportScrubCoordinator.ReleaseAction.SWALLOW_CANCELLED, dockRel)
+        assertTrue(coord.isBarScrubbing)
+        assertEquals(listOf("start", "end:null", "start"), events)
+
+        // 4. Active bar scrub releases -> commits seek and ends bar scrub
+        val barRel = coord.releaseBar(0.75f, durMs, true, listener)
+        assertEquals(TransportScrubCoordinator.ReleaseAction.END_SCRUB, barRel)
+        assertFalse(coord.isAnyScrubbing)
+        assertEquals(listOf("start", "end:null", "start", "seek:75000", "end:75000"), events)
+
+        // 5. Subsequent normal bar click without scrub passes through
+        assertEquals(
+            TransportScrubCoordinator.ReleaseAction.PASS_THROUGH,
+            coord.releaseBar(Float.NaN, durMs, true, listener)
+        )
+    }
+
+    @Test
+    fun dockPressCancelsActiveBarScrubNotifiesBridgeAndSwallowsBarRelease() {
+        val events = mutableListOf<String>()
+        val listener = object : TransportScrubCoordinator.Listener {
+            override fun onScrubStart() { events += "start" }
+            override fun onScrubCommitSeek(targetMs: Long) { events += "seek:$targetMs" }
+            override fun onScrubEnd(commitTargetMs: Long?) { events += "end:$commitTargetMs" }
+        }
+        val coord = TransportScrubCoordinator()
+        val durMs = 200_000L
+
+        // 1. Start bar scrub
+        coord.onBarPressStart()
+        coord.startBarScrub(0.20f, listener)
+        assertTrue(coord.isBarScrubbing)
+        assertFalse(coord.isDockScrubbing)
+        assertEquals(listOf("start"), events)
+
+        // 2. Dock press cancels bar scrub -> bridge gets onScrubEnd(null) BEFORE onScrubStart()
+        coord.onDockPressStart()
+        coord.startDockScrub(0.50f, listener)
+        assertFalse(coord.isBarScrubbing)
+        assertTrue(coord.isDockScrubbing)
+        assertEquals(0.50f, coord.effectiveFraction(), 1e-6f)
+        assertEquals(listOf("start", "end:null", "start"), events)
+
+        // 3. Cancelled bar scrub releases (even over play/track/button) -> swallowed cleanly
+        //    (early return in onVrButton: NO click, NO seek, NO play/pause toggle)
+        val barRel = coord.releaseBar(0.80f, durMs, true, listener)
+        assertEquals(TransportScrubCoordinator.ReleaseAction.SWALLOW_CANCELLED, barRel)
+        assertTrue(coord.isDockScrubbing)
+        assertEquals(listOf("start", "end:null", "start"), events)
+
+        // 4. Active dock scrub releases -> commits seek and ends dock scrub
+        val dockRel = coord.releaseDock(0.45f, durMs, true, listener)
+        assertEquals(TransportScrubCoordinator.ReleaseAction.END_SCRUB, dockRel)
+        assertFalse(coord.isAnyScrubbing)
+        assertEquals(listOf("start", "end:null", "start", "seek:90000", "end:90000"), events)
+
+        // 5. Subsequent normal bar tap passes through (cancelled latch was consumed once)
+        assertEquals(
+            TransportScrubCoordinator.ReleaseAction.PASS_THROUGH,
+            coord.releaseBar(Float.NaN, durMs, true, listener)
+        )
+    }
+
+    @Test
+    fun freshPressClearsStaleCancelledLatchAndUnseekableEndNotifiesNull() {
+        val events = mutableListOf<String>()
+        val listener = object : TransportScrubCoordinator.Listener {
+            override fun onScrubStart() { events += "start" }
+            override fun onScrubCommitSeek(targetMs: Long) { events += "seek:$targetMs" }
+            override fun onScrubEnd(commitTargetMs: Long?) { events += "end:$commitTargetMs" }
+        }
+        val coord = TransportScrubCoordinator()
+
+        // Bar scrub cancelled by dock press, then suppose bar release was lost before a fresh tap
+        coord.onBarPressStart()
+        coord.startBarScrub(0.30f, listener)
+        coord.onDockPressStart()
+        coord.startDockScrub(0.40f, listener)
+        coord.releaseDock(0.40f, 100_000L, false, listener) // unseekable -> onScrubEnd(null)
+        assertEquals(listOf("start", "end:null", "start", "end:null"), events)
+
+        // Fresh bar press clears stale cancelled latch so its release is a normal click
+        coord.onBarPressStart()
+        assertEquals(
+            TransportScrubCoordinator.ReleaseAction.PASS_THROUGH,
+            coord.releaseBar(Float.NaN, 100_000L, true, listener)
+        )
+    }
 }
