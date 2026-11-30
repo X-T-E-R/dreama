@@ -1008,7 +1008,7 @@ void depthAlignMarkDepthReadyAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
 }
 
 void depthAlignMarkDepthSkippedAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
-                                  int64_t nowNs) {
+                                  int64_t nowNs, int late) {
     if (r == NULL || slot < 0 || slot >= activeCap(r)) {
         return;
     }
@@ -1018,7 +1018,7 @@ void depthAlignMarkDepthSkippedAt(DepthAlignRing* r, int slot, uint64_t frameSeq
     }
     int transition = s->depthState == DEPTH_ALIGN_DEPTH_PENDING;
     depthAlignMarkDepthSkipped(r, slot, frameSeq);
-    if (transition && r->liveGated && s->needsDepth && nowNs > 0) {
+    if (transition && late && r->liveGated && s->needsDepth && nowNs > 0) {
         // Censored: the depth was at least this late (it never made it)
         int64_t lag = nowNs - s->arrivalNs;
         pushLagSample(r, lag > r->holdBoundNs ? lag : r->holdBoundNs);
@@ -1144,6 +1144,86 @@ void depthAlignSelectGated(DepthAlignRing* r, int64_t nowNs, int64_t tickNs,
     }
     s->presented = 1;
     r->presentedSlot = next;
+    r->gatedPresentedTotal++;
+}
+
+int depthAlignGatedNoteInUse(DepthAlignRing* r, int inUse) {
+    if (r == NULL) {
+        return 0;
+    }
+    int was = r->gatedWasInUse;
+    r->gatedWasInUse = inUse ? 1 : 0;
+    if (was && !inUse) {
+        depthAlignReset(r);
+        return 1;
+    }
+    return 0;
+}
+
+int depthAlignInitEligible(int localMedia, int alignedEligible, int liveDepthGated) {
+    if (liveDepthGated) {
+        return 1;
+    }
+    return (localMedia && alignedEligible) ? 1 : 0;
+}
+
+float depthAlignInitFps(int liveDepthGated, float liveGateFps, int streamFps) {
+    if (liveDepthGated && isfinite(liveGateFps) && liveGateFps >= 5.0f && liveGateFps <= 240.0f) {
+        return liveGateFps;
+    }
+    if (liveDepthGated) {
+        return streamFps >= 5 && streamFps <= 240 ? (float)streamFps : 60.0f;
+    }
+    return streamFps > 0 ? (float)streamFps : 30.0f;
+}
+
+int depthAlignInitRingSlots(int eligible, int videoW, int videoH, int depthW, int depthH,
+                            float fps, int* outW, int* outH, size_t* outBytes,
+                            int* outOverCap) {
+    if (outW != NULL) *outW = 0;
+    if (outH != NULL) *outH = 0;
+    if (outBytes != NULL) *outBytes = 0;
+    if (outOverCap != NULL) *outOverCap = 0;
+    if (!eligible) {
+        return 0;
+    }
+    int slots = 0;
+    int ok = depthAlignPlanRingMemory(videoW, videoH, depthW, depthH, fps, 1.0f,
+                                      outW, outH, &slots, outBytes);
+    if (!ok || slots <= 0) {
+        if (outOverCap != NULL) *outOverCap = 1;
+        return 0;
+    }
+    return slots;
+}
+
+int depthAlignGatedState(int liveGated, int depthModelReady, int ringSlots, int minSlots,
+                         int ringFailed, int inUse) {
+    if (!liveGated) {
+        return DEPTH_ALIGN_GATED_STATE_OFF;
+    }
+    if (!depthModelReady) {
+        return DEPTH_ALIGN_GATED_STATE_WAITING;
+    }
+    if (ringSlots <= 0) {
+        return ringFailed ? DEPTH_ALIGN_GATED_STATE_OVER_CAP : DEPTH_ALIGN_GATED_STATE_MISSING;
+    }
+    if (ringSlots < minSlots || ringFailed) {
+        return DEPTH_ALIGN_GATED_STATE_OVER_CAP;
+    }
+    return inUse ? DEPTH_ALIGN_GATED_STATE_ACTIVE : DEPTH_ALIGN_GATED_STATE_READY;
+}
+
+const char* depthAlignGatedStateName(int state) {
+    switch (state) {
+        case DEPTH_ALIGN_GATED_STATE_OFF: return "off";
+        case DEPTH_ALIGN_GATED_STATE_WAITING: return "waiting for the depth model";
+        case DEPTH_ALIGN_GATED_STATE_READY: return "ready";
+        case DEPTH_ALIGN_GATED_STATE_ACTIVE: return "active";
+        case DEPTH_ALIGN_GATED_STATE_MISSING: return "MISSING (no ring memory planned)";
+        case DEPTH_ALIGN_GATED_STATE_OVER_CAP: return "over the VRAM cap";
+        default: return "?";
+    }
 }
 
 int depthAlignTakeLagSamples(DepthAlignRing* r, int64_t* out, int max) {

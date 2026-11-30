@@ -161,17 +161,24 @@ int initDepthModel(XrCtx* ctx) {
 
     // Plan native-resolution ring memory within the ~300 MB VRAM cap (reducing
     // ring length before ever bypassing; never downscaling source resolution).
+    // Eligibility and rate come from nativeInit (xr_depthalign.h, start order).
     ctx->alignRingSlots = 0;
     ctx->alignRingW = 0;
     ctx->alignRingH = 0;
-    if (atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_relaxed)) {
+    int ringEligible = atomic_load_explicit(&ctx->depthAlignedEligible, memory_order_acquire);
+    if (ringEligible) {
         float initFps = ctx->streamFps > 0 ? (float)ctx->streamFps : 30.0f;
+        if (atomic_load_explicit(&ctx->depthAlignedLiveGated, memory_order_relaxed)) {
+            // The stream's own rate, as nativeInit was given it
+            uint32_t fpsBits = atomic_load_explicit(&ctx->depthAlignedFpsBits, memory_order_relaxed);
+            memcpy(&initFps, &fpsBits, sizeof(initFps));
+        }
         size_t plannedBytes = 0;
-        int planOk = depthAlignPlanRingMemory(ctx->videoWidth, ctx->videoHeight, w, h,
-                                              initFps, 1.0f,
-                                              &ctx->alignRingW, &ctx->alignRingH,
-                                              &ctx->alignRingSlots, &plannedBytes);
-        if (!planOk || ctx->alignRingSlots <= 0) {
+        ctx->alignRingSlots = depthAlignInitRingSlots(ringEligible, ctx->videoWidth, ctx->videoHeight,
+                                                      w, h, initFps,
+                                                      &ctx->alignRingW, &ctx->alignRingH,
+                                                      &plannedBytes, NULL);
+        if (ctx->alignRingSlots <= 0) {
             ctx->alignRingSlots = 0;
             ctx->alignRingGlFailed = 1;
             LOGEV("depth align bypassed: source %dx%d @ %.0f fps needs %.1f MiB (> %.0f MiB VRAM cap)",
@@ -1929,23 +1936,27 @@ static void copyOesIntoAlignSlot(XrCtx* ctx, const float* texMatrix, int slot) {
 }
 
 // ---- Live depth-gated ring (Dreama Host only) ----
+// Turned on by nativeInit (liveDepthGated), never by a setter after it: the
+// ring's memory is planned in initGl from what nativeInit decided.
 
-// Before the depth thread starts (the ring's memory is planned with the depth
-// staging): makes this stream eligible for the ring in live gated mode.
-JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeSetDepthLiveGated(
-        JNIEnv* env, jobject thiz, jlong handle, jboolean on, jfloat fps) {
+// Any thread: out (>= 4 longs) = state (DEPTH_ALIGN_GATED_STATE_*), ring slots,
+// ring in use now (0/1), frames the gated rule has presented this session.
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetGatedRingStatus(
+        JNIEnv* env, jobject thiz, jlong handle, jlongArray outArr) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !on) {
-        return;
+    if (ctx == NULL || outArr == NULL || (*env)->GetArrayLength(env, outArr) < 4) {
+        return JNI_FALSE;
     }
-    float f = (isfinite(fps) && fps >= 5.0f && fps <= 240.0f) ? fps : 60.0f;
-    uint32_t bits;
-    memcpy(&bits, &f, sizeof(bits));
-    atomic_store_explicit(&ctx->depthAlignedFpsBits, bits, memory_order_relaxed);
-    atomic_store_explicit(&ctx->depthAlignedLiveGated, 1, memory_order_relaxed);
-    atomic_store_explicit(&ctx->depthAlignedEligible, 1, memory_order_release);
-    LOGI("depth align: live depth-gated ring on (%.0f fps)", f);
+    jlong v[4];
+    v[0] = atomic_load_explicit(&ctx->gatedRingState, memory_order_acquire);
+    // Written once by initDepthModel on the render thread before the state leaves WAITING
+    v[1] = v[0] == DEPTH_ALIGN_GATED_STATE_OFF || v[0] == DEPTH_ALIGN_GATED_STATE_WAITING
+            ? 0 : ctx->alignRingSlots;
+    v[2] = atomic_load_explicit(&ctx->depthAlignedActiveFlag, memory_order_acquire) ? 1 : 0;
+    v[3] = (jlong)atomic_load_explicit(&ctx->gatedRingPresented, memory_order_relaxed);
+    (*env)->SetLongArrayRegion(env, outArr, 0, 4, v);
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
@@ -2078,11 +2089,24 @@ Java_com_limelight_binding_video_XrRenderer_nativeAlignMarkDepthSkipped(
         return;
     }
     if (ctx->alignRing.liveGated) {
-        depthAlignMarkDepthSkippedAt(&ctx->alignRing, slot, (uint64_t)frameSeq, nowNs());
+        // Given up on for lateness: a lag of at least the bound
+        depthAlignMarkDepthSkippedAt(&ctx->alignRing, slot, (uint64_t)frameSeq, nowNs(), 1);
     }
     else {
         depthAlignMarkDepthSkipped(&ctx->alignRing, slot, (uint64_t)frameSeq);
     }
+}
+
+// Render thread: a gated frame's own depth will not come at all (the Mac
+// dropped it, or the depth is coming from elsewhere for now). Not a lag sample.
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeAlignMarkGatedDepthGone(
+        JNIEnv* env, jobject thiz, jlong handle, jint slot, jlong frameSeq) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    depthAlignMarkDepthSkippedAt(&ctx->alignRing, slot, (uint64_t)frameSeq, nowNs(), 0);
 }
 
 // Waits, once, for the fence guarding an aligned depth ring slot before sampling.

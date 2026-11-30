@@ -667,7 +667,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                                    boolean ambilight, int ambiLevel, boolean roomLight,
                                    int envResTier, boolean localMedia,
                                    boolean startStereoLive, int initialSourceFormat,
-                                   boolean depthAlignedEligible, boolean depthAlignedSetting);
+                                   boolean depthAlignedEligible, boolean depthAlignedSetting,
+                                   boolean liveDepthGated, float liveGateFps);
     private native void nativeSetCaptureDir(long ctx, String dir);
     private native int nativeGetTexId(long ctx);
     private native ByteBuffer nativeGetModelInput(long ctx, int pair);
@@ -691,7 +692,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native long nativeAlignIngestFrame(long ctx, float[] texMatrix,
                                                long mediaPtsUs, long releaseTimeNs);
     private native void nativeAlignMarkDepthSkipped(long ctx, int slot, long frameSeq);
-    private native void nativeSetDepthLiveGated(long ctx, boolean on, float fps);
+    private native void nativeAlignMarkGatedDepthGone(long ctx, int slot, long frameSeq);
+    private native boolean nativeGetGatedRingStatus(long ctx, long[] out);
     private native void nativeSetDepthGating(long ctx, boolean on);
     private native void nativeSetDepthHoldBoundNs(long ctx, long holdNs);
     private native long nativeAlignIngestGated(long ctx, float[] texMatrix, long mediaPtsUs,
@@ -993,25 +995,28 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     /** Any thread: hold frames for their own depth (true) or present them as they come (false, drains). */
     public void setDepthGating(boolean on) {
         depthGatingOn = on;
-        long c = nativeCtx;
-        if (c != 0 && liveDepthGate != null) {
-            nativeSetDepthGating(c, on);
+        synchronized (nativeLock) {
+            if (nativeCtx != 0 && liveDepthGate != null) {
+                nativeSetDepthGating(nativeCtx, on);
+            }
         }
     }
 
     /** Any thread: the longest a frame waits for its depth past its arrival. */
     public void setDepthHoldBoundNs(long holdNs) {
         depthHoldBoundNs = holdNs;
-        long c = nativeCtx;
-        if (c != 0 && liveDepthGate != null) {
-            nativeSetDepthHoldBoundNs(c, holdNs);
+        synchronized (nativeLock) {
+            if (nativeCtx != 0 && liveDepthGate != null) {
+                nativeSetDepthHoldBoundNs(nativeCtx, holdNs);
+            }
         }
     }
 
     /** Any thread: depth-ready lags (ns, arrival to ready) since the last call; returns how many. */
     public int takeGatedDepthLags(long[] out) {
-        long c = nativeCtx;
-        return (c != 0 && liveDepthGate != null) ? nativeAlignTakeGatedLags(c, out) : 0;
+        synchronized (nativeLock) {
+            return (nativeCtx != 0 && liveDepthGate != null) ? nativeAlignTakeGatedLags(nativeCtx, out) : 0;
+        }
     }
 
     /**
@@ -1020,15 +1025,57 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * ms, hold p95 ms, mean held us, smoothed hold us, bound us).
      */
     public boolean takeGatedDepthStats(long[] out) {
-        long c = nativeCtx;
-        return c != 0 && liveDepthGate != null && nativeAlignTakeGatedStats(c, out);
+        synchronized (nativeLock) {
+            return nativeCtx != 0 && liveDepthGate != null && nativeAlignTakeGatedStats(nativeCtx, out);
+        }
     }
 
     /** Any thread: how long the gated ring is holding pictures now, smoothed (0 when not in use). */
     public long getGatedHoldNs() {
-        long c = nativeCtx;
-        return (c != 0 && liveDepthGate != null) ? nativeGetAppliedDepthDelayNs(c) : 0L;
+        synchronized (nativeLock) {
+            return (nativeCtx != 0 && liveDepthGate != null) ? nativeGetAppliedDepthDelayNs(nativeCtx) : 0L;
+        }
     }
+
+    /**
+     * Any thread: whether the live depth-gated ring is really in place in the
+     * native renderer. out holds 4: state (GATED_RING_*), ring slots, ring in
+     * use now (0/1), frames the ring has presented this session. Lets the
+     * player check, on the device, that the start order gave the ring its memory.
+     */
+    public boolean getGatedRingStatus(long[] out) {
+        synchronized (nativeLock) {
+            return nativeCtx != 0 && liveDepthGate != null && nativeGetGatedRingStatus(nativeCtx, out);
+        }
+    }
+
+    /** getGatedRingStatus states (xr_depthalign.h DEPTH_ALIGN_GATED_STATE_*). */
+    public static final int GATED_RING_OFF = 0;
+    public static final int GATED_RING_WAITING = 1;
+    public static final int GATED_RING_READY = 2;
+    public static final int GATED_RING_ACTIVE = 3;
+    public static final int GATED_RING_MISSING = 4;
+    public static final int GATED_RING_OVER_CAP = 5;
+
+    /**
+     * Any thread: a new stream on the same session (a reconnect). The gated
+     * ring forgets the frames it holds and the depths it was waiting for, so
+     * nothing from the last stream is shown or matched against the new one.
+     */
+    public void resetLiveDepthGate() {
+        if (liveDepthGate == null) {
+            return;
+        }
+        gatedPendingClear = true;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeResetDepthAlignment(nativeCtx);
+            }
+        }
+    }
+
+    // Set by resetLiveDepthGate, taken by the render thread before it next looks at gatedCount
+    private volatile boolean gatedPendingClear;
 
     // Render thread: gated frames waiting for their depth, oldest first
     private static final int GATED_PENDING_MAX = 16;
@@ -1805,7 +1852,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                         prefs.enablePerfOverlay,
                         prefs.vrAmbilight, prefs.vrAmbilightLevel, prefs.vrRoomLight,
                         prefs.vrEnvResTier, localMedia, initialStereoLive, initialSourceFormat,
-                        depthAlignedEligible, prefs.vrDepthAligned);
+                        depthAlignedEligible, prefs.vrDepthAligned,
+                        // In nativeInit, before initGl plans the depth staging and the ring's memory
+                        liveDepthGate != null, liveDepthGateFps);
                 initActivity = null;
                 if (nativeCtx == 0) {
                     initLatch.countDown();
@@ -1814,8 +1863,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
                 if (liveDepthGate != null) {
-                    // Before the depth thread: the ring's memory is planned with its staging
-                    nativeSetDepthLiveGated(nativeCtx, true, liveDepthGateFps);
+                    // What was asked before the session was up
                     nativeSetDepthGating(nativeCtx, depthGatingOn);
                     nativeSetDepthHoldBoundNs(nativeCtx, depthHoldBoundNs);
                 }
@@ -4923,6 +4971,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * still lands in the slot, as the newest earlier depth for the next ones.
      */
     private void drainGatedDepth(boolean stereoOn) {
+        if (gatedPendingClear) {
+            // The ring was reset: these slots and sequence numbers are gone with it
+            gatedPendingClear = false;
+            gatedCount = 0;
+        }
         if (gatedCount == 0) {
             return;
         }
@@ -4942,7 +4995,11 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     // Both pairs busy: this one and the rest try again next loop
                     return;
                 }
+            } else if (state == LiveDepthGate.GONE) {
+                // Will not come at all: not a sample of how late depths are
+                nativeAlignMarkGatedDepthGone(nativeCtx, gatedSlot[i], gatedSeq[i]);
             } else {
+                // Waited for well past the bound: late, counted as such
                 nativeAlignMarkDepthSkipped(nativeCtx, gatedSlot[i], gatedSeq[i]);
             }
             removeGated(i);

@@ -135,6 +135,8 @@ object DreamaStatsFormatter {
         val audioGaps: Long,
         /** The last 5 s window of the gated depth ring (逐帧), null when it is not in use. */
         val gated: GatedDepthWindow? = null,
+        /** 逐帧 was asked for and the renderer's ring is not in place (GatedRingCheck.failed). */
+        val gatedRingFailed: Boolean = false,
     )
 
     fun format(i: Input, l: Labels, gatedLabels: GatedDepthWindow.Labels? = null): String {
@@ -151,7 +153,9 @@ object DreamaStatsFormatter {
             append(l.depth).append(' ').append(l.sourceName(i.depthSource)).append(lag).append("  ")
                 .append(String.format(Locale.US, "%.0f fps", s.depthFps)).append("  ")
                 .append(ms(s.depthCaptureToCompleteMs)).append('\n')
-            if (i.gated != null && gatedLabels != null && i.gated.presented > 0) {
+            if (i.gatedRingFailed && gatedLabels != null && gatedLabels.notInPlace.isNotEmpty()) {
+                append(l.depth).append(' ').append(gatedLabels.notInPlace).append('\n')
+            } else if (i.gated != null && gatedLabels != null && i.gated.presented > 0) {
                 append(l.depth).append(' ').append(i.gated.overlayLine(gatedLabels)).append('\n')
             }
             append(l.network).append(' ')

@@ -291,4 +291,18 @@ class DreamaHostAppStateTest {
                 gated = GatedDepthWindow(0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0)), labels, gl)
         assertFalse(empty, empty.contains("逐帧"))
     }
+
+    @Test
+    fun statsTextSaysWhenTheGatedRingIsNotInPlace() {
+        val labels = DreamaStatsFormatter.Labels("画面", "延迟", "深度", "网络") { it.name }
+        val gl = GatedDepthWindow.Labels("逐帧", "等过", "回退", "无深度", "等待", notInPlace = "逐帧没有生效")
+        val w = GatedDepthWindow(300, 300, 0, 0, 0, 0, -1, -1, 0, 0, 33_000)
+        val text = DreamaStatsFormatter.format(
+            DreamaStatsFormatter.Input(StreamStats(videoFps = 60.0), 60.0, 1920, 1080, "HEVC",
+                DepthSourceLabel.MAC, 0, 0, 0, 0, gated = w, gatedRingFailed = true),
+            labels, gl,
+        )
+        assertTrue(text, text.contains("深度 逐帧没有生效\n"))
+        assertFalse(text, text.contains("逐帧 100%"))
+    }
 }

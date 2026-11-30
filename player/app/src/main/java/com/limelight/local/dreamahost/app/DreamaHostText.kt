@@ -53,4 +53,5 @@ fun dreamaGatedLabels(context: Context) = GatedDepthWindow.Labels(
     fallback = context.getString(R.string.dreama_stats_gated_fallback),
     between = context.getString(R.string.dreama_stats_gated_between),
     hold = context.getString(R.string.dreama_stats_gated_hold),
+    notInPlace = context.getString(R.string.dreama_stats_gated_not_in_place),
 )

@@ -171,6 +171,7 @@
     <string name="dreama_stats_gated_fallback">回退</string>
     <string name="dreama_stats_gated_between">无深度</string>
     <string name="dreama_stats_gated_hold">等待</string>
+    <string name="dreama_stats_gated_not_in_place">逐帧没有生效：帧环没有分到显存，画面不等深度</string>
     <string name="dreama_settings_mute">串流时把 Mac 静音</string>
     <string name="dreama_settings_mute_sub">声音只在头显里播放</string>
     <string name="dreama_settings_stats">显示串流统计</string>

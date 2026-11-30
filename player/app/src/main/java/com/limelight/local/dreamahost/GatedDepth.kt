@@ -5,9 +5,10 @@ import java.util.Locale
 /**
  * How long the renderer's live depth-gated ring may hold a frame for its own Mac depth (「深度对齐：逐帧」):
  * the usual depth-ready lag (median of the last [samples] lags, frame arrival to depth ready) plus one
- * frame, clamped to [one frame, [capNs]]. Until enough lags are in, two frames. A dropped depth counts as
- * at least the bound it missed (the native side censors it), so a run of drops pushes the bound up only
- * through the median. Not thread-safe: drive it from one thread.
+ * frame, clamped to [one frame, [capNs]]. Until enough lags are in, two frames. A depth given up on for
+ * lateness counts as at least the bound it missed (the native side censors it), so a run of late ones
+ * pushes the bound up only through the median; one that will not come at all (the Mac dropped it) is not
+ * a lag and is left out. Not thread-safe: drive it from one thread.
  */
 class HoldBoundEstimator(
     frameNs: Long,
@@ -136,7 +137,7 @@ data class GatedDepthWindow(
     private fun pct(n: Long) = String.format(Locale.ROOT, "%.0f%%", percent(n))
 
     data class Labels(val exact: String, val held: String, val fallback: String, val between: String,
-                      val hold: String)
+                      val hold: String, val notInPlace: String = "")
 
     companion object {
         const val SIZE = 11
@@ -158,3 +159,58 @@ fun gatingWanted(mode: DreamaDepthAlign, macDepth: Boolean, source: HostDepthHea
                  shown: DepthShown): Boolean =
     mode == DreamaDepthAlign.EXACT && macDepth && source == HostDepthHealth.Source.HOST &&
         shown != DepthShown.CROSSFADE
+
+/**
+ * The on-device check that 逐帧 is really in place, on every gate step: the renderer's gated ring got its
+ * memory at start (the start order: the gate goes into nativeInit, before initGl plans the ring) and is
+ * presenting frames for their own depth. [step] takes XrRenderer.getGatedRingStatus's four numbers (state,
+ * ring slots, in use, frames presented this session) and returns a line to log when the verdict changes:
+ * once when the ring is seen holding frames, once (as an error) when it was asked for and is not there.
+ */
+class GatedRingCheck {
+    enum class Verdict { PENDING, ACTIVE, NOT_IN_PLACE, OVER_CAP }
+
+    class Line(val error: Boolean, val text: String)
+
+    var verdict = Verdict.PENDING
+        private set
+
+    fun step(status: LongArray?): Line? {
+        if (status == null || status.size < STATUS_SIZE) return null
+        val state = status[0].toInt()
+        val slots = status[1]
+        val presented = status[3]
+        val next = when {
+            state == STATE_MISSING -> Verdict.NOT_IN_PLACE
+            state == STATE_OVER_CAP -> Verdict.OVER_CAP
+            state == STATE_ACTIVE && presented > 0 -> Verdict.ACTIVE
+            else -> return null
+        }
+        if (next == verdict) return null
+        verdict = next
+        return when (next) {
+            Verdict.ACTIVE -> Line(false,
+                "depth gated ring active on the headset: $slots slots, $presented frames presented so far")
+            Verdict.NOT_IN_PLACE -> Line(true,
+                "depth gated ring NOT in place: asked for, but the renderer planned no ring memory " +
+                    "(start order); frames are shown without waiting for their depth")
+            Verdict.OVER_CAP -> Line(true,
+                "depth gated ring NOT in place: the stream is too large for the ring's VRAM cap " +
+                    "($slots slots); frames are shown without waiting for their depth")
+            Verdict.PENDING -> null
+        }
+    }
+
+    /** Whether 逐帧 was asked for and cannot be in place (for the stats overlay). */
+    val failed: Boolean
+        get() = verdict == Verdict.NOT_IN_PLACE || verdict == Verdict.OVER_CAP
+
+    companion object {
+        const val STATUS_SIZE = 4
+
+        // XrRenderer.GATED_RING_* (xr_depthalign.h DEPTH_ALIGN_GATED_STATE_*)
+        const val STATE_ACTIVE = 3
+        const val STATE_MISSING = 4
+        const val STATE_OVER_CAP = 5
+    }
+}

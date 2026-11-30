@@ -36,6 +36,7 @@ import com.limelight.local.dreamahost.DreamaStatsFormatter
 import com.limelight.local.dreamahost.EndReason
 import com.limelight.local.dreamahost.FramePtsMap
 import com.limelight.local.dreamahost.GatedDepthWindow
+import com.limelight.local.dreamahost.GatedRingCheck
 import com.limelight.local.dreamahost.HoldBoundEstimator
 import com.limelight.local.dreamahost.HostDepthCore
 import com.limelight.local.dreamahost.HostDepthHealth
@@ -140,6 +141,9 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
     private val gatedLags = LongArray(64)
     private val gatedStats = LongArray(GatedDepthWindow.SIZE)
     private var lastGatedWindow: GatedDepthWindow? = null
+    // On the headset: that 逐帧 really got its ring (main thread, gateStep)
+    private val gatedRingCheck = GatedRingCheck()
+    private val gatedRingStatus = LongArray(GatedRingCheck.STATUS_SIZE)
     private var gatingOn = false
 
     private val input: DreamaInputMapper = DreamaInputMapper(
@@ -248,6 +252,8 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             synchronized(lock) {
                 decoder?.setStreamSize(st.width, st.height)
             }
+            // A new stream: the gated ring forgets the last one's frames and the depths they waited for
+            renderer?.resetLiveDepthGate()
             session?.requestKeyframe()
             renderer?.showNotice(getString(R.string.dreama_connected_to, hostName), null)
         }
@@ -542,6 +548,10 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             lastGatedWindow = w
             LimeLog.info("$TAG ${w.logLine()}")
         }
+        // The start order on the device: the ring got its memory and is presenting frames for their depth
+        gatedRingCheck.step(if (r.getGatedRingStatus(gatedRingStatus)) gatedRingStatus else null)?.let {
+            if (it.error) LimeLog.severe("$TAG ${it.text}") else LimeLog.info("$TAG ${it.text}")
+        }
     }
 
     private fun postStats() {
@@ -575,6 +585,7 @@ class DreamaHostPlayerActivity : Activity(), XrRenderer.InputListener, XrRendere
             audioLate = a?.jitter?.late ?: 0L,
             audioGaps = a?.jitter?.gaps ?: 0L,
             gated = if (gatedMode) lastGatedWindow else null,
+            gatedRingFailed = gatedMode && gatedRingCheck.failed,
         ), dreamaStatsLabels(this), dreamaGatedLabels(this))
         r.setOverlayText(text)
     }

@@ -182,6 +182,8 @@ typedef struct {
     // the bound), drained by depthAlignTakeLagSamples
     int64_t lagSamples[DEPTH_ALIGN_GATED_LAG_SAMPLES];
     int lagCount;
+    int gatedWasInUse;    // depthAlignGatedNoteInUse: the ring was in use last loop
+    uint64_t gatedPresentedTotal; // frames the gated rule presented, whole session
 
     // 5 s telemetry window
     DepthAlignStats stats;
@@ -290,8 +292,11 @@ int depthAlignPushFrameGated(DepthAlignRing* r, int64_t mediaPtsUs, int64_t nowN
 // and lag samples). Idempotent: only the first transition counts.
 void depthAlignMarkDepthReadyAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
                                 int isSceneCut, int64_t nowNs);
+// late: the depth was given up on for lateness (counts as a lag of at least the
+// bound); 0: it will not come at all (dropped by the Mac or failed here), which
+// says nothing about how late depths are and is left out of the lag samples.
 void depthAlignMarkDepthSkippedAt(DepthAlignRing* r, int slot, uint64_t frameSeq,
-                                  int64_t nowNs);
+                                  int64_t nowNs, int late);
 // The gated present rule (depthAlignSelectPresentAt calls it when liveGated):
 // - the oldest unpresented frame only (strict order), at most one per call;
 // - presented once its own depth is READY or it needs none, or once
@@ -304,6 +309,39 @@ void depthAlignSelectGated(DepthAlignRing* r, int64_t nowNs, int64_t tickNs,
                            DepthAlignDecision* out);
 // Copies up to max ingest->READY lag samples into out and clears them.
 int depthAlignTakeLagSamples(DepthAlignRing* r, int64_t* out, int max);
+// Render thread, every loop: whether the ring is in use now. When it stops
+// being used (3D off, depth from elsewhere, drained) it forgets its frames, so
+// using it again never shows a picture from before. Returns 1 when it reset.
+int depthAlignGatedNoteInUse(DepthAlignRing* r, int inUse);
+
+// ---- Live depth-gated ring: the session's start order ----
+// The ring's memory is planned once, in initGl (initDepthModel), from what
+// nativeInit decided; nothing later can give a ring memory it was not planned
+// with. So whether the session is eligible, and at what rate, comes in through
+// nativeInit itself, never through a setter called after it.
+
+// nativeInit: 1 when this session plans a ring: local media that asked for
+// frame-exact depth, or Dreama Host's live depth-gated ring (a stream).
+int depthAlignInitEligible(int localMedia, int alignedEligible, int liveDepthGated);
+// nativeInit: the content rate the ring is planned and scheduled for.
+float depthAlignInitFps(int liveDepthGated, float liveGateFps, int streamFps);
+// initDepthModel: the ring's slots (0: not eligible, or over the VRAM cap; then
+// *outOverCap says which). Same plan as depthAlignPlanRingMemory at 1x speed.
+int depthAlignInitRingSlots(int eligible, int videoW, int videoH, int depthW, int depthH,
+                            float fps, int* outW, int* outH, size_t* outBytes,
+                            int* outOverCap);
+
+#define DEPTH_ALIGN_GATED_STATE_OFF      0  // not asked for (every session but Dreama Host)
+#define DEPTH_ALIGN_GATED_STATE_WAITING  1  // asked for, the depth model is not up yet (3D off so far)
+#define DEPTH_ALIGN_GATED_STATE_READY    2  // has its memory, not holding frames now (3D off, depth not flowing)
+#define DEPTH_ALIGN_GATED_STATE_ACTIVE   3  // holding frames for their own depth
+#define DEPTH_ALIGN_GATED_STATE_MISSING  4  // asked for and the model is up, but no memory was planned
+#define DEPTH_ALIGN_GATED_STATE_OVER_CAP 5  // asked for, the source does not fit the VRAM cap
+// What the live depth-gated ring is doing, for the one-time log and the
+// player's on-device check (XrRenderer.getGatedRingStatus).
+int depthAlignGatedState(int liveGated, int depthModelReady, int ringSlots, int minSlots,
+                         int ringFailed, int inUse);
+const char* depthAlignGatedStateName(int state);
 // Hold (ms, bucket floor) at the given percentile of a window's held frames, or -1 with none.
 int depthAlignGatedHoldPercentileMs(const DepthAlignStats* st, int percent);
 

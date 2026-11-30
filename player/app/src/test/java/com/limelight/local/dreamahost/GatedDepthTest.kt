@@ -152,44 +152,59 @@ class GatedDepthTest {
         assertFalse(gatingWanted(DreamaDepthAlign.EXACT, true, host, DepthShown.CROSSFADE))
     }
 
-    // ---- Gated ring model (also run against a real Mac in DreamaHostAppInteropTest) ----
+    // ---- On-device check of the ring (the ring itself: test_depthalign.c, test_gated_replay.c) ----
 
-    private fun arrivals(n: Int, everyDepth: Int = 1): List<GatedDepthSim.VideoArrival> =
-        (0 until n).map { GatedDepthSim.VideoArrival(it.toLong(), it % everyDepth == 0, it * frame60) }
+    private fun status(state: Int, slots: Long = 8, inUse: Long = 1, presented: Long = 0) =
+        longArrayOf(state.toLong(), slots, inUse, presented)
 
     @Test
-    fun simDepthRightBehindThePictureIsNeverAFallback() {
-        val v = arrivals(300)
-        val r = GatedDepthSim(60).run(v, v.associate { it.frameId to it.arrivalNs + 8 * NS_PER_MS })
-        assertEquals(300, r.presented)
-        assertEquals(0, r.fallback)
-        assertEquals(0, r.between)
-        assertEquals(300, r.exact + r.held)
-        assertTrue(r.toString(), r.holdP95Ms <= 60)
-        assertEquals("depth 2 ms after the decode: no hold past a tick", 300, r.exact)
+    fun ringCheckSaysActiveOnceFramesArePresented() {
+        val c = GatedRingCheck()
+        assertNull(c.step(null))
+        assertNull("before the depth model is up", c.step(status(XrRendererStates.WAITING, slots = 0, inUse = 0)))
+        assertNull("depth not flowing yet", c.step(status(XrRendererStates.READY, inUse = 0)))
+        assertNull("in use, nothing presented yet", c.step(status(XrRendererStates.ACTIVE)))
+        val line = c.step(status(XrRendererStates.ACTIVE, presented = 12))
+        assertNotNull(line)
+        assertFalse(line!!.error)
+        assertTrue(line.text, line.text.contains("8 slots"))
+        assertEquals(GatedRingCheck.Verdict.ACTIVE, c.verdict)
+        assertNull("said once", c.step(status(XrRendererStates.ACTIVE, presented = 400)))
+        assertNull("3D off: still in place", c.step(status(XrRendererStates.READY, inUse = 0, presented = 400)))
+        assertFalse(c.failed)
     }
 
     @Test
-    fun simLateDepthIsHeldForNotSkipped() {
-        val v = arrivals(300)
-        val r = GatedDepthSim(60).run(v, v.associate { it.frameId to it.arrivalNs + 25 * NS_PER_MS })
-        assertEquals(300, r.presented)
-        // The first frames wait under the 2-frame starting bound; after that the bound follows the lag
-        assertTrue(r.toString(), r.fallback <= 5)
-        assertTrue(r.toString(), r.held >= 280)
-        assertTrue(r.toString(), r.holdP50Ms in 15L..40L)
-        assertTrue(r.toString(), r.finalBoundMs in 30.0..50.0)
+    fun ringCheckFlagsARingThatWasNotPlanned() {
+        // What the first device build did: the gate set after nativeInit, the ring planned without it
+        val c = GatedRingCheck()
+        val line = c.step(status(XrRendererStates.MISSING, slots = 0, inUse = 0))
+        assertNotNull(line)
+        assertTrue(line!!.error)
+        assertTrue(line.text, line.text.contains("NOT in place"))
+        assertTrue(c.failed)
+        assertNull("said once", c.step(status(XrRendererStates.MISSING, slots = 0, inUse = 0)))
+
+        val big = GatedRingCheck()
+        val l2 = big.step(status(XrRendererStates.OVER_CAP, slots = 0, inUse = 0))
+        assertTrue(l2!!.error)
+        assertTrue(l2.text, l2.text.contains("VRAM"))
+        assertEquals(GatedRingCheck.Verdict.OVER_CAP, big.verdict)
     }
 
     @Test
-    fun simMissingDepthFallsBackAfterTheBoundAndBetweenFramesCount() {
-        val v = arrivals(300, everyDepth = 2)
-        // Every 10th announced depth never comes
-        val d = v.filter { it.hasDepth && it.frameId % 20 != 0L }.associate { it.frameId to it.arrivalNs + 2 * NS_PER_MS }
-        val r = GatedDepthSim(60).run(v, d)
-        assertEquals(300, r.presented)
-        assertEquals(150, r.between)
-        assertEquals(15, r.fallback)
-        assertEquals(0, r.forced)
+    fun ringCheckStatesMatchTheRenderer() {
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_ACTIVE, GatedRingCheck.STATE_ACTIVE)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_MISSING, GatedRingCheck.STATE_MISSING)
+        assertEquals(com.limelight.binding.video.XrRenderer.GATED_RING_OVER_CAP, GatedRingCheck.STATE_OVER_CAP)
+    }
+
+    /** XrRenderer.GATED_RING_* without loading the renderer's class for every case. */
+    private object XrRendererStates {
+        const val WAITING = 1
+        const val READY = 2
+        const val ACTIVE = 3
+        const val MISSING = 4
+        const val OVER_CAP = 5
     }
 }
