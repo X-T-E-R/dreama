@@ -2799,12 +2799,11 @@ void writeCaptureDepthTexture(XrCtx* ctx, GLuint depthTex, DepthCropRect crop);
 // Moonlight stays strictly isolated on the legacy bar/cog/picker/gamepad path; LOCAL_FILE and
 // DREAMA_HOST share the VR Quick Palette, dimmer, wide screen bounds, and top strip.
 static inline int sessionIsLocalFile(const XrCtx* ctx) {
-    return ctx != NULL && ctx->sessionKind == SESSION_KIND_LOCAL_FILE;
+    return ctx != NULL && overlaySessionIsLocalFile(ctx->sessionKind);
 }
 
 static inline int sessionHasPalette(const XrCtx* ctx) {
-    return ctx != NULL && (ctx->sessionKind == SESSION_KIND_LOCAL_FILE
-            || ctx->sessionKind == SESSION_KIND_DREAMA_HOST);
+    return ctx != NULL && overlaySessionHasPalette(ctx->sessionKind);
 }
 
 static inline int sessionIsRemoteDesktop(const XrCtx* ctx) {
@@ -2813,7 +2812,7 @@ static inline int sessionIsRemoteDesktop(const XrCtx* ctx) {
 }
 
 static inline int sessionHasLegacyBar(const XrCtx* ctx) {
-    return ctx != NULL && ctx->sessionKind == SESSION_KIND_MOONLIGHT;
+    return ctx != NULL && overlaySessionHasLegacyBar(ctx->sessionKind);
 }
 
 #endif

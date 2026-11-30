@@ -541,7 +541,8 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
 static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     // The environment, when it is a room. Passthrough wants the real room
     // instead, so the two never go up together.
-    if (view->roomOn && ctx->roomRendered && ctx->roomViewsValid && !ctx->passthrough) {
+    if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid,
+                             ctx->passthrough)) {
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));
         memset(layers->roomViews, 0, sizeof(layers->roomViews));
@@ -576,8 +577,9 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
 // render pass, zero depth buffer). Floor always stays world-fixed in ctx->localSpace even when
 // the screen is head-locked.
 static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!sessionHasPalette(ctx) || view->roomOn || !ctx->groundRefOut.visible
-            || !ctx->groundArtReady || ctx->groundSwapchain == XR_NULL_HANDLE) {
+    if (!overlayShowGroundRefLayer(ctx->sessionKind, view->roomOn, ctx->groundRefOut.visible,
+                                   ctx->groundArtReady,
+                                   ctx->groundSwapchain != XR_NULL_HANDLE)) {
         return;
     }
     XrPosef headWorld = ctx->headWorldPoseValid ? ctx->headWorldPose : (XrPosef){
@@ -684,9 +686,9 @@ static void addDockLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
 
 // G1: Controller-attached stick badge (9 cm round disc, 256x256, palette sessions only).
 static void addStickBadgeLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!sessionHasPalette(ctx) || !ctx->stickBadgeVisible || !ctx->stickBadgeArtReady
-            || ctx->stickBadgeAlpha <= 0.001f
-            || ctx->stickBadgeSwapchain == XR_NULL_HANDLE) {
+    if (!overlayShowStickBadgeLayer(ctx->sessionKind, ctx->stickBadgeVisible,
+                                    ctx->stickBadgeArtReady, ctx->stickBadgeAlpha,
+                                    ctx->stickBadgeSwapchain != XR_NULL_HANDLE)) {
         return;
     }
     const void* next = fadeNext(ctx, layers, FADE_SLOT_STICK_BADGE, 1, ctx->stickBadgeAlpha);
@@ -1332,8 +1334,8 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     // Visibility is the gate rather than the content: switching them off
     // leaves the last text sitting in the swapchain, since nothing comes
     // along to overwrite it.
-    if (ctx->overlayHasContent && ctx->overlayVisible
-            && ctx->overlaySwapchain != XR_NULL_HANDLE) {
+    if (overlayShowStatsLayer(ctx->overlayHasContent, ctx->overlayVisible,
+                              ctx->overlaySwapchain != XR_NULL_HANDLE)) {
         float overlayW = view->screenWidth * 0.30f;
         float overlayH = overlayW * (float)OVERLAY_HEIGHT / (float)OVERLAY_WIDTH;
         float margin = view->screenWidth * 0.02f;
@@ -1425,9 +1427,11 @@ static void addHandleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     // never goes up in a room, where the wall holds the picture, though the
     // buttons beside it still come up on the same hover; the corners go up
     // in a room that lets its picture be resized, and nowhere else in one.
-    int isBar = view->barArea && !view->roomOn && sessionHasLegacyBar(ctx);
-    int isCorner = !view->barArea && !(sessionHasPalette(ctx) && ctx->screenAdjustActive)
-            && ctx->hoverKind == HOVER_CORNER && cornerSide(ctx) > 0.0f;
+    int isBar = overlayShowHandleBar(ctx->sessionKind, view->barArea, view->roomOn);
+    int isCorner = overlayShowHandleCorner(ctx->sessionKind, view->barArea,
+                                           ctx->screenAdjustActive,
+                                           ctx->hoverKind == HOVER_CORNER,
+                                           cornerSide(ctx) > 0.0f);
     if (ctx->handleArtReady && (isBar || isCorner)) {
         Vec3 local;
         float sizeW, sizeH;
@@ -1948,7 +1952,7 @@ static void addKeyboardLayers(XrCtx* ctx, const FrameView* view, FrameLayers* la
 // locked, with the poses its image was drawn from, the ray and its dot in it
 // where the pass could draw them.
 static void addModelLayer(XrCtx* ctx, FrameLayers* layers) {
-    if (!ctx->modelsShowing || !ctx->modelRendered || ctx->passthrough) {
+    if (!overlayShowModelLayer(ctx->modelsShowing, ctx->modelRendered, ctx->passthrough)) {
         return;
     }
     XrCompositionLayerProjection* models = &layers->models;

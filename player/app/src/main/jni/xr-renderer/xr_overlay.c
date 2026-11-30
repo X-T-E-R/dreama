@@ -4,6 +4,8 @@
 // Shared directly by G4/G5a (danmaku) and G3 (static subtitles).
 
 #include "xr_overlay.h"
+#include "xr_palette.h"
+#include "xr_pointer_geom.h"
 #include <math.h>
 #include <string.h>
 
@@ -6213,6 +6215,237 @@ int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int 
         kept += keepOut[i];
     }
     return kept;
+}
+
+int overlaySessionIsLocalFile(int sessionKind) {
+    return sessionKind == SESSION_KIND_LOCAL_FILE ? 1 : 0;
+}
+
+int overlaySessionHasPalette(int sessionKind) {
+    return (sessionKind == SESSION_KIND_LOCAL_FILE
+            || sessionKind == SESSION_KIND_DREAMA_HOST) ? 1 : 0;
+}
+
+int overlaySessionHasLegacyBar(int sessionKind) {
+    return sessionKind == SESSION_KIND_MOONLIGHT ? 1 : 0;
+}
+
+int overlayShowRoomLayer(int roomOn, int roomRendered, int roomViewsValid, int passthrough) {
+    return (roomOn && roomRendered && roomViewsValid && !passthrough) ? 1 : 0;
+}
+
+int overlayShowGroundRefLayer(int sessionKind, int roomOn, int groundRefVisible,
+                              int groundArtReady, int groundSwapchainReady) {
+    return (overlaySessionHasPalette(sessionKind) && !roomOn && groundRefVisible
+            && groundArtReady && groundSwapchainReady) ? 1 : 0;
+}
+
+int overlayShowStatsLayer(int overlayHasContent, int overlayVisible, int overlaySwapchainReady) {
+    return (overlayHasContent && overlayVisible && overlaySwapchainReady) ? 1 : 0;
+}
+
+int overlayShowHandleBar(int sessionKind, int barArea, int roomOn) {
+    return (barArea && !roomOn && overlaySessionHasLegacyBar(sessionKind)) ? 1 : 0;
+}
+
+int overlayShowHandleCorner(int sessionKind, int barArea, int screenAdjustActive,
+                            int hoverCorner, int cornerSidePositive) {
+    return (!barArea && !(overlaySessionHasPalette(sessionKind) && screenAdjustActive)
+            && hoverCorner && cornerSidePositive) ? 1 : 0;
+}
+
+int overlayShowModelLayer(int modelsShowing, int modelRendered, int passthrough) {
+    return (modelsShowing && modelRendered && !passthrough) ? 1 : 0;
+}
+
+int overlayShowStickBadgeLayer(int sessionKind, int visible, int artReady,
+                               float alpha, int swapchainReady) {
+    return (overlaySessionHasPalette(sessionKind) && visible && artReady
+            && alpha > 0.001f && swapchainReady) ? 1 : 0;
+}
+
+static void flatFramePush(OverlayFlatFrameResult* out, int layerId, int slotKind) {
+    if (out->rawCount >= OVERLAY_FRAME_MAX_LAYERS) {
+        return;
+    }
+    int idx = out->rawCount++;
+    out->rawLayerId[idx] = layerId;
+    out->rawSlotKind[idx] = slotKind;
+    out->rawLayerMask |= (1u << (unsigned)layerId);
+}
+
+int overlayAssembleFlatFrame(const OverlayFlatFrameInput* in, OverlayFlatFrameResult* out) {
+    if (in == NULL || out == NULL) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    int isLocalFile = overlaySessionIsLocalFile(in->sessionKind);
+    int hasPal = overlaySessionHasPalette(in->sessionKind);
+    int hasLegacyBar = overlaySessionHasLegacyBar(in->sessionKind);
+
+    // 1. Background layers (xr_layers.c: addRoomLayer, addDimmerLayer, addGroundRefLayer, addGlowLayer)
+    if (!in->splashUp) {
+        if (overlayShowRoomLayer(in->roomOn, in->roomRendered, in->roomViewsValid,
+                                 in->passthrough)) {
+            flatFramePush(out, OVERLAY_LAYER_ROOM, OVERLAY_SLOT_OTHER);
+        }
+        if (paletteShowDimmerLayer(hasPal, in->roomOn, in->passthrough,
+                                   in->passthroughDim, in->dimmerArtReady)
+                && in->dimmerSwapchainReady) {
+            flatFramePush(out, OVERLAY_LAYER_DIMMER, OVERLAY_SLOT_OTHER);
+        }
+        if (overlayShowGroundRefLayer(in->sessionKind, in->roomOn, in->groundRefVisible,
+                                      in->groundArtReady, in->groundSwapchainReady)) {
+            if (in->groundShowGrid) {
+                flatFramePush(out, OVERLAY_LAYER_GROUND_GRID, OVERLAY_SLOT_GROUND_GRID);
+            }
+            if (in->groundShowLineAndGlow) {
+                flatFramePush(out, OVERLAY_LAYER_GROUND_GLOW, OVERLAY_SLOT_GROUND_GLOW);
+            }
+        }
+        if (!in->pictureHidden && in->glowOn && in->glowRendered
+                && in->everRendered && in->shouldRender) {
+            flatFramePush(out, OVERLAY_LAYER_GLOW, OVERLAY_SLOT_OTHER);
+        }
+    }
+
+    // 2. Picture, overlays, chrome, palette/strip, models, badge & pointer (xr_layers.c order)
+    if (!in->splashUp && in->everRendered && in->shouldRender) {
+        if (!in->pictureHidden) {
+            if (in->swapchainHasFrame) {
+                int eyes = in->videoEyes >= 2 ? 2 : 1;
+                flatFramePush(out, OVERLAY_LAYER_VIDEO_L, OVERLAY_SLOT_OTHER);
+                if (eyes >= 2) {
+                    flatFramePush(out, OVERLAY_LAYER_VIDEO_R, OVERLAY_SLOT_OTHER);
+                }
+            }
+            if (isLocalFile && in->danmakuReady) {
+                if (in->danmakuShadow) {
+                    flatFramePush(out, OVERLAY_LAYER_DANMAKU_SHADOW, OVERLAY_SLOT_DANMAKU_SHADOW);
+                }
+                int dmEyes = in->danmakuEyes;
+                if (dmEyes > 2) dmEyes = 2;
+                for (int e = 0; e < dmEyes; e++) {
+                    flatFramePush(out, OVERLAY_LAYER_DANMAKU_0 + e, OVERLAY_SLOT_DANMAKU);
+                }
+            }
+        }
+        if (isLocalFile && in->subtitleVisible && in->subtitleReady) {
+            flatFramePush(out, OVERLAY_LAYER_SUBTITLE, OVERLAY_SLOT_SUBTITLE);
+        }
+        if (overlayShowStatsLayer(in->overlayHasContent, in->overlayVisible,
+                                  in->overlaySwapchainReady)) {
+            flatFramePush(out, OVERLAY_LAYER_STATS, OVERLAY_SLOT_STATS);
+        }
+        if (screenShowTransportLayerForSession(in->sessionKind,
+                                               in->screenAdjustActive || in->dmZoneDragActive,
+                                               in->transportWanted, in->barArea,
+                                               in->transportHasContent)
+                && in->transportSwapchainReady) {
+            flatFramePush(out, OVERLAY_LAYER_TRANSPORT, OVERLAY_SLOT_OTHER);
+        }
+        int isBar = overlayShowHandleBar(in->sessionKind, in->barArea, in->roomOn);
+        int isCorner = overlayShowHandleCorner(in->sessionKind, in->barArea,
+                                               in->screenAdjustActive, in->hoverCorner,
+                                               in->cornerSidePositive);
+        if (in->handleArtReady && (isBar || isCorner)) {
+            flatFramePush(out, OVERLAY_LAYER_HANDLE, OVERLAY_SLOT_OTHER);
+        }
+        if (hasLegacyBar) {
+            if (in->legacyCogButton) {
+                flatFramePush(out, OVERLAY_LAYER_COG_BUTTON, OVERLAY_SLOT_COG_BUTTON);
+            }
+            int others = in->legacyBarOtherButtons;
+            if (others < 0) others = 0;
+            if (others > 7) others = 7;
+            for (int b = 0; b < others; b++) {
+                flatFramePush(out, OVERLAY_LAYER_BAR_BUTTON, OVERLAY_SLOT_OTHER);
+            }
+            if (in->cogOpen) {
+                flatFramePush(out, OVERLAY_LAYER_COG_PANEL, OVERLAY_SLOT_OTHER);
+                if (in->cogClock) {
+                    flatFramePush(out, OVERLAY_LAYER_COG_CLOCK, OVERLAY_SLOT_COG_CLOCK);
+                }
+                if (in->cogHover) {
+                    flatFramePush(out, OVERLAY_LAYER_COG_HOVER, OVERLAY_SLOT_COG_HOVER);
+                }
+            }
+        }
+        if (in->handHintVisible) {
+            flatFramePush(out, OVERLAY_LAYER_HAND_HINT, OVERLAY_SLOT_OTHER);
+            if (in->handHintHover) {
+                flatFramePush(out, OVERLAY_LAYER_HAND_HINT_MARK, OVERLAY_SLOT_COG_HOVER);
+            }
+        }
+        int paletteUp = (paletteShowLayer(hasPal, in->paletteVisible, in->paletteArtReady,
+                                          in->paletteAlpha)
+                && in->paletteSwapchainReady) ? 1 : 0;
+        if (paletteUp) {
+            flatFramePush(out, OVERLAY_LAYER_PALETTE, OVERLAY_SLOT_OTHER);
+        }
+        if (hasPal && paletteShowDock(paletteUp, in->dockArtReady, in->dockSwapchainReady)) {
+            flatFramePush(out, OVERLAY_LAYER_DOCK, OVERLAY_SLOT_OTHER);
+        }
+        if (overlayShowModelLayer(in->modelsShowing, in->modelRendered, in->passthrough)) {
+            int carryPtr = in->modelImagePointer ? 1 : 0;
+            int before = out->rawCount;
+            flatFramePush(out, OVERLAY_LAYER_MODELS,
+                          carryPtr ? OVERLAY_SLOT_MODELS_POINTER : OVERLAY_SLOT_MODELS);
+            out->modelsUp = out->rawCount > before ? 1 : 0;
+            out->modelsCarryPointer = out->modelsUp ? carryPtr : 0;
+        }
+        if (overlayShowStickBadgeLayer(in->sessionKind, in->stickBadgeVisible,
+                                       in->stickBadgeArtReady, in->stickBadgeAlpha,
+                                       in->stickBadgeSwapchainReady)) {
+            flatFramePush(out, OVERLAY_LAYER_STICK_BADGE, OVERLAY_SLOT_STICK_BADGE);
+        }
+        if (!pointerInModels(out->modelsUp, out->modelsCarryPointer)) {
+            if (in->pointerBeam) {
+                flatFramePush(out, OVERLAY_LAYER_POINTER_BEAM, OVERLAY_SLOT_OTHER);
+            }
+            if (in->pointerDot) {
+                flatFramePush(out, OVERLAY_LAYER_POINTER_DOT, OVERLAY_SLOT_OTHER);
+            }
+        }
+    }
+
+    // 3. Toast / screen-adjust readout (flat mode: pointerModelsOverToast(0) == 0 -> over models)
+    {
+        int anyReadout = in->screenAdjustActive || in->dmZoneDragActive;
+        int readoutUp = screenShowReadoutLayer(hasPal, anyReadout, in->toastArtReady,
+                                               in->toastDrawnKind);
+        if (readoutUp) {
+            if (in->toastFadeLevel > 0.0f) {
+                flatFramePush(out, OVERLAY_LAYER_TOAST, OVERLAY_SLOT_TOAST);
+            }
+        }
+        else {
+            int noticeShown = screenShowNoticeToastLayer(hasPal, anyReadout, in->toastArtReady,
+                                                         in->toastDrawnKind, in->noticeShowing,
+                                                         in->noticeMatch);
+            int toastVisible = (in->toastFadeLevel > 0.0f && in->toastArtReady
+                    && in->toastDrawnKind != TOAST_SCREEN_READOUT
+                    && in->toastDrawnKind != TOAST_DMZONE_READOUT
+                    && (noticeShown || !in->noticeShowing)) ? 1 : 0;
+            if (toastVisible) {
+                flatFramePush(out, OVERLAY_LAYER_TOAST, OVERLAY_SLOT_TOAST);
+            }
+        }
+    }
+
+    // 4. Enforce hard <= 16 composition layer budget with the production drop ladder
+    int effectiveLimit = in->maxLayerCount;
+    if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
+        effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
+    }
+    out->keptCount = overlayApplyLayerBudget(out->rawSlotKind, out->rawCount,
+                                             effectiveLimit, out->keep);
+    for (int i = 0; i < out->rawCount; i++) {
+        if (out->keep[i]) {
+            out->keptLayerMask |= (1u << (unsigned)out->rawLayerId[i]);
+        }
+    }
+    return out->keptCount;
 }
 
 static float median3f(float a, float b, float c) {
