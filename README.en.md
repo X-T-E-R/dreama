@@ -24,6 +24,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 - **DLNA**: cast from phone video apps.
 - **AirPlay** screen mirroring from iPad and iPhone.
 - **PC streaming** based on Moonlight, with the macOS companion app *depth3d Host* (built-in streaming engine, system audio, PIN-less pairing).
+- **Dreama Host**, Dreama's own Mac streaming server (`host/mac/`). While it captures and encodes the screen, the Mac runs Depth Anything V2 Small on the Neural Engine and sends each frame's depth along with the video, so the headset skips its own inference and, by default, shows each frame together with its own depth (about 40 ms of extra delay; a low-latency setting skips the wait). PIN pairing, encrypted end to end, mouse and keyboard sent back to the Mac.
 - **Plugins**: third-party sources run in a QuickJS sandbox (`plugins/`, `tools/plugin-kit/`, [docs/plugin-dev.md](docs/plugin-dev.md)). Plugins in their own repositories: [Bilibili](https://github.com/yexrob/dreama-plugin-bilibili).
 
 **Cinema**
@@ -48,7 +49,7 @@ Dreama runs on VR headsets (currently mainly the PICO 4). Local files, NAS share
 | Quest 2 / Pro / 3 / 3S | Untested; the code has a platform layer, and reports are welcome |
 | Other OpenXR Android headsets | Untested |
 
-The app needs Android 6.0 (API 23) or later. *depth3d Host* needs macOS 14 or later.
+The app needs Android 6.0 (API 23) or later. *depth3d Host* needs macOS 14 or later; *Dreama Host* needs macOS 13 or later and works best on Apple silicon (the depth model runs on the Neural Engine).
 
 ## Building
 
@@ -79,11 +80,24 @@ host/scripts/build.sh --arch arm64 --config Release
 
 See [host/README.md](host/README.md).
 
+### Dreama Host (`host/mac/`)
+
+```bash
+cd host/mac
+scripts/fetch-model.sh        # downloads and converts Depth Anything V2 Small (Small only, Apache-2.0)
+swift build -c release
+scripts/build-app.sh          # produces host/mac/build/Dreama Host.app
+swift test                    # unit and loopback end-to-end tests
+```
+
+On first run, allow Screen Recording, Accessibility (for mouse and keyboard) and Local Network. The first time the headset connects, enter the 6-digit PIN the Mac shows. See [host/mac/README.md](host/mac/README.md) and the [protocol spec](docs/specs/dreama-host-protocol.md).
+
 ## Project layout
 
 ```
 player/   headset app (Android/OpenXR; Kotlin, Java, C)
 host/     macOS companion app depth3d Host (Swift/SwiftUI)
+  mac/    Dreama Host, the Mac streaming server (capture, encode, depth model, encrypted transport)
 plugins/  source plugins (reference, Jellyfin)
 tools/    plugin-kit developer tools
 proto/    desktop prototype (Python)
@@ -102,6 +116,7 @@ docs/     product plan, module specs, plugin docs, technical notes
 - [Moonlight](https://github.com/moonlight-stream/moonlight-android) for the streaming client.
 - [ZipDepth](https://github.com/fabiotosi92/ZipDepth) and [MiDaS](https://github.com/isl-org/MiDaS) for the depth models.
 - [Sunshine](https://github.com/SunshineStream/Sunshine) for the streaming engine.
+- [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) (Small model, Apache-2.0) for the depth model Dreama Host runs on the Mac. The weights are not distributed with the repository; a script downloads them.
 - [UxPlay](https://github.com/FDH2/UxPlay) for AirPlay.
 - [Media3](https://github.com/androidx/media), [FFmpeg](https://ffmpeg.org/), [smbj](https://github.com/hierynomus/smbj) and [QuickJS](https://bellard.org/quickjs/).
 
