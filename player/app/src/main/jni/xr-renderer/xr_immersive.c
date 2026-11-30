@@ -71,7 +71,16 @@ int immersiveTransportShown(const XrCtx* ctx) {
     if (!ctx->localMedia || !immersiveActive(ctx)) {
         return ctx->transportVisible ? 1 : 0;
     }
-    return immersiveBarShown(ctx->transportVisible, ctx->transportForced, &ctx->imm.ui);
+    return immersiveBarShown(ctx->transportVisible, ctx->dockSwapchainFailed);
+}
+
+int immersiveDockShown(const struct XrCtx* ctx) {
+    if (ctx == NULL || !ctx->localMedia || !immersiveActive(ctx)) {
+        return 0;
+    }
+    return paletteShowDock(paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
+                                            ctx->paletteArtReady, ctx->palettePose.alpha),
+                           ctx->dockArtReady, ctx->dockSwapchain != XR_NULL_HANDLE);
 }
 
 int immersiveUsesFlatImage(const XrCtx* ctx) {
@@ -232,20 +241,66 @@ static void switchPath(XrCtx* ctx, int path, const char* why) {
     ctx->warpRedraw = 1;
 }
 
-void immersiveSetUiDist(XrCtx* ctx, float distM) {
+static int toMdeg(float deg) {
+    return (int)lroundf(deg * 1000.0f);
+}
+
+void immersiveSetComfort(XrCtx* ctx, float uiDistM, const ImmersiveComfort* c, int dimPct) {
     if (ctx == NULL) {
         return;
     }
+    XrImmersive* im = &ctx->imm;
     // 0 for the default; anything else held within the range, in millimetres
     int mm = 0;
-    if (isfinite(distM) && distM > 0.0f) {
-        mm = (int)lroundf(immersivePanelDistClamp(distM) * 1000.0f);
+    if (isfinite(uiDistM) && uiDistM > 0.0f) {
+        mm = (int)lroundf(immersivePanelDistClamp(uiDistM) * 1000.0f);
     }
-    int was = atomic_exchange_explicit(&ctx->imm.uiDistMm, mm, memory_order_relaxed);
-    if (mm != was) {
-        LOGI("immersive: the panel and what hangs off the head at %.2f m (debug%s)",
-             immersiveUiDistM(ctx), mm == 0 ? ", the default" : "");
+    ImmersiveComfort k;
+    memset(&k, 0, sizeof(k));
+    if (c != NULL) {
+        k = *c;
     }
+    immersiveComfortClamp(&k);
+    int dim = (dimPct >= 0 && dimPct <= IMMERSIVE_DIM_MAX_PCT) ? dimPct + 1 : 0;
+    int changed = 0;
+    changed |= atomic_exchange_explicit(&im->uiDistMm, mm, memory_order_relaxed) != mm;
+    changed |= atomic_exchange_explicit(&im->parallaxMdeg, toMdeg(k.parallaxDeg),
+                                        memory_order_relaxed) != toMdeg(k.parallaxDeg);
+    changed |= atomic_exchange_explicit(&im->verticalMdeg, toMdeg(k.verticalDeg),
+                                        memory_order_relaxed) != toMdeg(k.verticalDeg);
+    changed |= atomic_exchange_explicit(&im->pitchMdeg, toMdeg(k.pitchDeg),
+                                        memory_order_relaxed) != toMdeg(k.pitchDeg);
+    changed |= atomic_exchange_explicit(&im->rollMdeg, toMdeg(k.rollDeg),
+                                        memory_order_relaxed) != toMdeg(k.rollDeg);
+    changed |= atomic_exchange_explicit(&im->dimPctPlus1, dim, memory_order_relaxed) != dim;
+    if (changed) {
+        LOGI("immersive: comfort ui %.2f m, apart %.2f, right eye up %.2f, raised %.1f, "
+             "turned %.1f deg, dim %.0f pct", immersiveUiDistM(ctx), k.parallaxDeg,
+             k.verticalDeg, k.pitchDeg, k.rollDeg, immersiveDimDepth(ctx) * 100.0f);
+    }
+}
+
+ImmersiveComfort immersiveComfortNow(const XrCtx* ctx) {
+    ImmersiveComfort c;
+    memset(&c, 0, sizeof(c));
+    if (ctx == NULL) {
+        return c;
+    }
+    const XrImmersive* im = &ctx->imm;
+    c.parallaxDeg = (float)atomic_load_explicit(&im->parallaxMdeg, memory_order_relaxed) / 1000.0f;
+    c.verticalDeg = (float)atomic_load_explicit(&im->verticalMdeg, memory_order_relaxed) / 1000.0f;
+    c.pitchDeg = (float)atomic_load_explicit(&im->pitchMdeg, memory_order_relaxed) / 1000.0f;
+    c.rollDeg = (float)atomic_load_explicit(&im->rollMdeg, memory_order_relaxed) / 1000.0f;
+    immersiveComfortClamp(&c);
+    return c;
+}
+
+float immersiveDimDepth(const XrCtx* ctx) {
+    if (ctx == NULL) {
+        return IMMERSIVE_DIM_DEPTH;
+    }
+    int v = atomic_load_explicit(&ctx->imm.dimPctPlus1, memory_order_relaxed);
+    return v > 0 ? immersiveDimDepthFromPct(v - 1) : IMMERSIVE_DIM_DEPTH;
 }
 
 float immersiveUiDistM(const XrCtx* ctx) {
@@ -273,8 +328,11 @@ XrPosef immersivePanelPose(const XrCtx* ctx, int headLocked) {
     float origin[3] = { 0.0f, 0.0f, 0.0f };
     float pos[3];
     float q[4];
-    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, dist, im->yawValid ? im->anchor : origin,
-                        pos, q);
+    // Raised or lowered with the picture, so the subtitles keep their place
+    // under its middle; a roll leaves the lines level
+    ImmersiveComfort c = immersiveComfortNow(ctx);
+    immersivePanelPlacePitched(im->yawValid ? im->yaw : 0.0f, c.pitchDeg * ((float)M_PI / 180.0f),
+                               dist, im->yawValid ? im->anchor : origin, pos, q);
     pose.position.x = pos[0];
     pose.position.y = pos[1];
     pose.position.z = pos[2];
@@ -486,10 +544,13 @@ int immersiveEquirectLayers(XrCtx* ctx, int eyeSwap, XrCompositionLayerEquirect2
     float upper;
     float lower;
     immersiveLayerAngles(im->projection, &central, &upper, &lower);
-    float q[4];
-    immersiveYawQuat(im->yaw, q);
     int count = im->layout == IMMERSIVE_LAYOUT_MONO ? 1 : 2;
+    // The heading, and what the viewer set for their eyes: each eye's own
+    // turn where there are two pictures
+    ImmersiveComfort comfort = immersiveComfortNow(ctx);
     for (int i = 0; i < count; i++) {
+        float q[4];
+        immersiveComfortQuat(im->yaw, &comfort, i, count == 2, q);
         XrCompositionLayerEquirect2KHR* layer = &out[i];
         memset(layer, 0, sizeof(*layer));
         layer->type = XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR;
@@ -824,8 +885,9 @@ static int locateMeshViews(XrCtx* ctx) {
 }
 
 // The eye's view space into the sphere's frame, column major: the eye's
-// orientation, then the turn that puts the picture's middle at the heading
-static void eyeToSphere(XrQuaternionf q, float yaw, float out[9]) {
+// orientation, then back through the turn that puts the picture's middle at
+// the heading with what the viewer set for that eye (immersiveComfortQuat)
+static void eyeToSphere(XrQuaternionf q, const float sphere[4], float out[9]) {
     float x = q.x;
     float y = q.y;
     float z = q.z;
@@ -838,7 +900,7 @@ static void eyeToSphere(XrQuaternionf q, float yaw, float out[9]) {
     for (int col = 0; col < 3; col++) {
         float in[3] = { r[0][col], r[1][col], r[2][col] };
         float turned[3];
-        immersiveWorldToSphere(yaw, in, turned);
+        immersiveQuatRotateInv(sphere, in, turned);
         out[col * 3 + 0] = turned[0];
         out[col * 3 + 1] = turned[1];
         out[col * 3 + 2] = turned[2];
@@ -903,7 +965,7 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     // Dimmed here rather than by a quad over it: the same light as the quad
     // gives the compositor's sphere, faded smoothly whatever the runtime
     // offers, at no layer's cost
-    glUniform1f(im->meshDim, immersiveDimEncodedScale(im->dimLevel));
+    glUniform1f(im->meshDim, immersiveDimEncodedScaleAt(im->dimLevel, immersiveDimDepth(ctx)));
 
     // The decoded frame's own size, which the half texel hold and the
     // footprint are measured in
@@ -920,13 +982,17 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA + 2);
     glEnableVertexAttribArray(1);
 
+    ImmersiveComfort comfort = immersiveComfortNow(ctx);
+    int stereo = im->layout != IMMERSIVE_LAYOUT_MONO;
     for (int eye = 0; eye < 2; eye++) {
         const XrView* v = &im->meshViews[eye];
         glViewport(eye * im->meshEyeW, 0, im->meshEyeW, im->meshEyeH);
         glUniform4f(im->meshTan, tanf(v->fov.angleLeft), tanf(v->fov.angleRight),
                     tanf(v->fov.angleDown), tanf(v->fov.angleUp));
+        float sphere[4];
+        immersiveComfortQuat(im->yaw, &comfort, eye, stereo, sphere);
         float rot[9];
-        eyeToSphere(v->pose.orientation, im->yaw, rot);
+        eyeToSphere(v->pose.orientation, sphere, rot);
         glUniformMatrix3fv(im->meshRot, 1, GL_FALSE, rot);
         ImmersiveRect r = immersiveEyeRect(im->layout, eye, eyeSwap);
         float hs = 0.5f / (float)srcW;
@@ -1026,13 +1092,25 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveOwnPass(JNIEnv* en
     immersiveSetOwnPass((XrCtx*)(intptr_t)handle, on ? 1 : 0);
 }
 
-// A debug build's distance for the panel round the viewer, 0 for the default,
-// any thread
+// What the viewer set round the viewer for their own eyes on the palette's
+// 舒适 tab, any thread (immersiveSetComfort): the panel's distance (0 for the
+// default), the two eyes apart and the right one up, the picture raised and
+// turned, in degrees, and the dim in percent
 JNIEXPORT void JNICALL
-Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveUiDist(JNIEnv* env, jobject thiz,
-                                                                      jlong handle,
-                                                                      jfloat distM) {
+Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveComfort(JNIEnv* env, jobject thiz,
+                                                                       jlong handle,
+                                                                       jfloat uiDistM,
+                                                                       jfloat parallaxDeg,
+                                                                       jfloat verticalDeg,
+                                                                       jfloat pitchDeg,
+                                                                       jfloat rollDeg,
+                                                                       jint dimPct) {
     (void)env;
     (void)thiz;
-    immersiveSetUiDist((XrCtx*)(intptr_t)handle, (float)distM);
+    ImmersiveComfort c;
+    c.parallaxDeg = (float)parallaxDeg;
+    c.verticalDeg = (float)verticalDeg;
+    c.pitchDeg = (float)pitchDeg;
+    c.rollDeg = (float)rollDeg;
+    immersiveSetComfort((XrCtx*)(intptr_t)handle, (float)uiDistM, &c, (int)dimPct);
 }

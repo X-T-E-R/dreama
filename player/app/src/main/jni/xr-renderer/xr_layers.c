@@ -105,6 +105,8 @@ typedef struct {
     XrCompositionLayerQuad transport;
     XrCompositionLayerCylinderKHR transportCylinder;
     XrCompositionLayerQuad palette;
+    // The transport's dock over the palette's top edge round the viewer
+    XrCompositionLayerQuad dock;
     XrCompositionLayerQuad stickBadge;
     XrCompositionLayerQuad handle;
     XrCompositionLayerQuad envButton;
@@ -638,6 +640,26 @@ static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     pushLayer(ctx, layers, &layers->palette);
 }
 
+// Round the viewer the bar's controls are on a strip over the palette's top
+// edge, in its plane, as wide as it and DOCK_TEX_H of its texels tall, so a
+// point on it is the palette's own px and a py above 0 (paletteFaceVMin). It
+// fades and grows with the palette, whose colour scale it shares.
+static void addDockLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
+    if (!immersiveDockShown(ctx)) {
+        return;
+    }
+    float s = ctx->palettePose.scale > 0.5f ? ctx->palettePose.scale : 1.0f;
+    float palW = paletteWidthM(&ctx->palette) * s;
+    float palH = paletteHeightM(&ctx->palette) * s;
+    float dockH = paletteDockHeightM(&ctx->palette) * s;
+    Vec3 up = { 0.0f, 0.5f * (palH + dockH), 0.0f };
+    const void* next = fadeNext(ctx, layers, FADE_SLOT_PALETTE, 1, ctx->palettePose.alpha);
+    quadLayer(&layers->dock, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+              ctx->dockSwapchain, DOCK_TEX_W, DOCK_TEX_H, view->space,
+              poseOffset(ctx->palettePose.pose, up), palW, dockH);
+    pushLayer(ctx, layers, &layers->dock);
+}
+
 // G1: Controller-attached stick badge (9 cm round disc, 256x256, local playback only).
 static void addStickBadgeLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!ctx->localMedia || !ctx->stickBadgeVisible || !ctx->stickBadgeArtReady
@@ -844,7 +866,8 @@ static void addImmersiveDimLayer(XrCtx* ctx, FrameLayers* layers) {
             || ctx->dimmerSwapchain == XR_NULL_HANDLE) {
         return;
     }
-    float scale = immersiveDimQuadScale(im->dimLevel, ctx->colorScaleSupported);
+    float scale = immersiveDimQuadScaleAt(im->dimLevel, immersiveDimDepth(ctx),
+                                          ctx->colorScaleSupported);
     if (scale <= 0.0f) {
         return;
     }
@@ -3224,6 +3247,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         addHandHintLayers(ctx, &view, &layers);
         addKeyboardLayers(ctx, &view, &layers);
         addPaletteLayer(ctx, &view, &layers);
+        addDockLayer(ctx, &view, &layers);
         addModelLayer(ctx, &layers);
         addStickBadgeLayer(ctx, &view, &layers);
         addPointerLayers(ctx, &view, &layers);

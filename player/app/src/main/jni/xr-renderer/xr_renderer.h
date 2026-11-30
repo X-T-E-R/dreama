@@ -661,9 +661,6 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* transportImages;
     int transportHasContent;
     int transportVisible;
-    // Java holds the bar up whatever else is (an error card, a pause), so
-    // round the viewer it does not give way to the palette
-    int transportForced;
     int localMedia;
 
     // 0 off, 1 normal, 2 quality, compositor sharpening on the screen layers
@@ -2030,6 +2027,9 @@ typedef struct XrCtx {
     int palettePageStepOut;
     int palettePendingHaptic;
     int paletteBarOpenRequested;
+    // Round the viewer the summon press brings the palette, which has the bar's
+    // controls there (paletteSummon), and Java asks for it on an error
+    int paletteSummonRequested;
     int palettePinToggleRequested;
     int paletteCloseRequested;
     int paletteDragHand;
@@ -2056,6 +2056,19 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* paletteImages;
     int paletteArtReady;
     unsigned char* paletteFlipBuf;
+    // The transport's dock over the palette's top edge round the viewer
+    // (DOCK_TEX_W x DOCK_TEX_H), drawn by Java's TransportDock
+    XrSwapchain dockSwapchain;
+    uint32_t dockImageCount;
+    XrSwapchainImageOpenGLESKHR* dockImages;
+    int dockArtReady;
+    unsigned char* dockFlipBuf;
+    // Made on the first sheet Java sends, so only a session that goes round
+    // the viewer has it; latched when it cannot be, and the bar is then drawn
+    // round the viewer as before (immersiveTransportShown)
+    int dockSwapchainFailed;
+    // Whether the sheet up now has a seek track a press drags (paletteSetDock)
+    int dockScrub;
 
     // depth3d G2: depth-model GL readiness (pre-warmed behind splash without loading weights)
     int depthModelGlReady;
@@ -2101,6 +2114,8 @@ typedef struct XrCtx {
         int debugHandPoke;
         PalettePlaybackMailbox paletteMailbox;
         int barOpen;
+        // Round the viewer: brought in front, never shut (paletteSummon)
+        int summon;
         int pinToggle;
         int close;
         int hasPassthroughDim;

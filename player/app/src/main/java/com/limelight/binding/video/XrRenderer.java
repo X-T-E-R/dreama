@@ -784,12 +784,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // switch that takes the host-only buttons off the bar
     private native void nativeUploadTransport(long ctx, ByteBuffer pixels);
     private native void nativeSetTransport(long ctx, boolean visible);
-    // Whether the bar is held up (an error card, a pause): round the viewer it
-    // then never gives way to the palette
-    private native void nativeSetTransportForced(long ctx, boolean forced);
     private native void nativeSetLocalMedia(long ctx, boolean on);
     // depth3d G2: VR Quick Palette & passthrough dimmer native controls
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
+    // Round the viewer the bar's controls drawn over the palette's top edge
+    // (DOCK_TEX_W x DOCK_TEX_H, rows top down), and whether its track seeks
+    private native void nativeUploadDock(long ctx, ByteBuffer sheet, boolean scrub);
+    // Round the viewer the first trigger press: the palette up in front, never shut
+    private native void nativeSummonPalette(long ctx);
     private native void nativeSetPaletteHand(long ctx, boolean rightHand);
     private native void nativeSetPaletteRowMask(long ctx, int mask);
     private native void nativeSetPaletteOptions(long ctx, boolean raiseToShow, boolean debugPoke,
@@ -806,7 +808,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
     private native void nativeSetPictureHold(long ctx, boolean on);
     private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
-    private native void nativeSetImmersiveUiDist(long ctx, float distM);
+    // What the viewer set round the viewer for their own eyes (the palette's 舒适 tab)
+    private native void nativeSetImmersiveComfort(long ctx, float uiDistM, float parallaxDeg,
+                                                  float verticalDeg, float pitchDeg,
+                                                  float rollDeg, int dimPct);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature, float nominalW);
     private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
@@ -856,6 +861,12 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private final TransportBufferQueue subtitleQueue =
             new TransportBufferQueue(SUBTITLE_TEX_W * SUBTITLE_TEX_H * 4);
     private final int[] polledSubtitleCueId = new int[1];
+    // The dock's art, its tag whether the track seeks
+    private final TransportBufferQueue dockQueue =
+            new TransportBufferQueue(DOCK_TEX_W * DOCK_TEX_H * 4);
+    private final int[] polledDockScrub = new int[1];
+    // IN_IMMERSIVE_DOCK of the last frame, written by the render thread on a change
+    private volatile boolean immersiveDock;
     private final Object localEnvLock = new Object();
     private int pendingLocalEnvCell = -1;
     private boolean pendingLocalEnvDim;
@@ -882,6 +893,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // picture round the viewer; guarded by nativeLock, sent again as a session starts
     private boolean pictureHold;
     private boolean immersiveOwnPass;
+    // What the viewer set round the viewer for their own eyes, guarded by nativeLock and sent
+    // again as a session starts; a distance of 0 and a dim under 0 are the defaults
+    private float comfortUiDistM;
+    private float comfortParallaxDeg;
+    private float comfortVerticalDeg;
+    private float comfortPitchDeg;
+    private float comfortRollDeg;
+    private int comfortDimPct = -1;
     private final java.util.concurrent.atomic.AtomicBoolean depthUnavailableNotified =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean danmakuUnavailableNotified =
@@ -1040,6 +1059,25 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return paletteQueue.post(pixels);
     }
 
+    /**
+     * Round the viewer the bar's controls over the palette's top edge: DOCK_TEX_W x DOCK_TEX_H
+     * RGBA, rows top down, and whether its track takes a press to scrub (there is something to
+     * seek and no error). Copied, so the caller can reuse {@code pixels} at once.
+     */
+    public boolean postDock(ByteBuffer pixels, boolean scrub) {
+        return dockQueue.post(pixels, scrub ? 1 : 0);
+    }
+
+    /**
+     * Whether the picture is round the viewer with the bar's controls on the palette's dock, as
+     * of the last frame: the bar is not drawn then, so its presses are none of the bar's. False
+     * on a flat screen, and round the viewer where the dock's chain could not be made or the
+     * picture went back on the screen (the bar is up as before).
+     */
+    public boolean isImmersiveDock() {
+        return immersiveDock;
+    }
+
     /** Posts a rasterized 1440x400 RGBA8 subtitle frame with atomic cueId from the worker thread (S2). */
     public boolean postSubtitle(ByteBuffer pixels, int cueId) {
         return subtitleQueue.post(pixels, cueId);
@@ -1141,6 +1179,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         }
     }
 
+    /** Round the viewer: the palette up in front of the eyes, with the dock; never shuts it. */
+    public void summonPalette() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSummonPalette(nativeCtx);
+            }
+        }
+    }
+
     public void togglePalettePin() {
         synchronized (nativeLock) {
             if (nativeCtx != 0) {
@@ -1224,6 +1271,28 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * The palette's 兼容 for a picture round the viewer: our own sphere pass rather than the
      * compositor's equirect layer, for a runtime that takes the layer and shows nothing. Kept.
      */
+    /**
+     * What the viewer set round the viewer for their own eyes, any thread, taken from the next
+     * frame: the panel's distance (0 for the default), the two eyes' pictures apart and the
+     * right one up, the picture raised and turned, in degrees, and the dim in percent (under 0
+     * for the default).
+     */
+    public void setImmersiveComfort(float uiDistM, float parallaxDeg, float verticalDeg,
+                                    float pitchDeg, float rollDeg, int dimPct) {
+        synchronized (nativeLock) {
+            comfortUiDistM = uiDistM;
+            comfortParallaxDeg = parallaxDeg;
+            comfortVerticalDeg = verticalDeg;
+            comfortPitchDeg = pitchDeg;
+            comfortRollDeg = rollDeg;
+            comfortDimPct = dimPct;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveComfort(nativeCtx, uiDistM, parallaxDeg, verticalDeg, pitchDeg,
+                        rollDeg, dimPct);
+            }
+        }
+    }
+
     public void setImmersiveOwnPass(boolean on) {
         synchronized (nativeLock) {
             immersiveOwnPass = on;
@@ -1437,20 +1506,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         return transportQueue.post(pixels);
     }
 
-    public void setTransportVisible(boolean visible) {
-        setTransportVisible(visible, false);
-    }
-
     /**
-     * The bar's visibility, and whether it is held up whatever else is over the picture: an
-     * error, whose retry and back are drawn on the bar, or a pause. Round the viewer a held bar
-     * stays drawn and pointed at even with the ray on the palette; otherwise it gives way while
-     * the ray is on the palette or drags it.
+     * The bar's visibility. Round the viewer the bar is not drawn whatever this says, its
+     * controls being on the palette's dock (postDock), unless the dock could not be made.
      */
-    public void setTransportVisible(boolean visible, boolean forced) {
+    public void setTransportVisible(boolean visible) {
         long c = nativeCtx;
         if (c != 0) {
-            nativeSetTransportForced(c, visible && forced);
             nativeSetTransport(c, visible);
         }
     }
@@ -1581,10 +1643,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
-                // A debug build's panel distance round the viewer, 0 for the default
-                nativeSetImmersiveUiDist(nativeCtx, ImmersiveUiDist.read());
                 synchronized (nativeLock) {
                     // A request made before the session was up
+                    nativeSetImmersiveComfort(nativeCtx, comfortUiDistM, comfortParallaxDeg,
+                            comfortVerticalDeg, comfortPitchDeg, comfortRollDeg, comfortDimPct);
                     nativeSetImmersiveOwnPass(nativeCtx, immersiveOwnPass);
                     nativeSetPictureHold(nativeCtx, pictureHold);
                     nativeSetImmersiveMode(nativeCtx, immersiveProjection, immersiveLayout);
@@ -2509,6 +2571,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (subtitleSheet != null) {
                 nativeUploadSubtitle(nativeCtx, subtitleSheet, polledSubtitleCueId[0]);
             }
+            ByteBuffer dockSheet = dockQueue.pollForUpload(polledDockScrub);
+            if (dockSheet != null) {
+                nativeUploadDock(nativeCtx, dockSheet, polledDockScrub[0] != 0);
+            }
 
             nativeEndFrame(nativeCtx, newFrame, texMatrix, distance, quadWidth, curvature,
                     headLocked, separation, eyeSwap, passthroughOn);
@@ -3413,6 +3479,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
                 if (inputState[IN_LOCAL_SUMMON] != 0.0f) {
                     inputListener.onVrLocalSummonControls();
+                }
+                boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
+                if (dockNow != immersiveDock) {
+                    immersiveDock = dockNow;
                 }
                 if (adjustSavedThisFrame()) {
                     // Ahead of the palette input from the same frame: a palette press that
@@ -4851,6 +4921,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         transportQueue.release();
         paletteQueue.release();
         subtitleQueue.release();
+        dockQueue.release();
+        immersiveDock = false;
 
         synchronized (overlayLock) {
             overlayReleased = true;

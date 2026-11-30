@@ -111,6 +111,39 @@
 #define PALETTE_RESET_OFFSET_X 840
 #define PALETTE_RESET_SIZE 128
 
+// Round the viewer the bar's controls are on the palette instead: a strip
+// over its top edge (the dock), on a quad of its own in the palette's plane,
+// as wide as the palette and DOCK_TEX_H of its texels tall, the bottom
+// DOCK_GAP_H of them clear so the two read as one panel with a seam. It is
+// hit tested as the palette's own py from -DOCK_TEX_H up to 0. Texels below
+// are the dock's own, y down from its top edge.
+#define DOCK_TEX_W 1024
+#define DOCK_TEX_H 240
+#define DOCK_GAP_H 16
+// The top line: play or pause, back ten seconds, on ten seconds, each
+// DOCK_BTN_W wide from its x, DOCK_BTN_Y0 to DOCK_BTN_Y1 down
+#define DOCK_BTN_Y0 16
+#define DOCK_BTN_Y1 112
+#define DOCK_BTN_W 128
+#define DOCK_PLAY_X 24
+#define DOCK_BACK_X 168
+#define DOCK_FWD_X 312
+// The seek track along the bottom line, and the band round it a press on
+// takes hold of to drag (while Java says the picture can be sought)
+#define DOCK_TRACK_X0 64
+#define DOCK_TRACK_X1 960
+#define DOCK_TRACK_Y 176
+#define DOCK_TRACK_BAND_Y0 124
+#define DOCK_TRACK_BAND_Y1 224
+// An error in place of the controls: the reason on the top line, the way on
+// (retry or another quality) and back as two pills on the bottom one
+#define DOCK_ERR_Y0 136
+#define DOCK_ERR_Y1 208
+#define DOCK_ERR_RETRY_X0 24
+#define DOCK_ERR_RETRY_X1 504
+#define DOCK_ERR_BACK_X0 520
+#define DOCK_ERR_BACK_X1 1000
+
 // Palette tab ids
 #define PALETTE_TAB_3D 0
 #define PALETTE_TAB_SCREEN 1
@@ -152,6 +185,24 @@
 #define IMMERSIVE_PATH_AUTO 0
 #define IMMERSIVE_PATH_LAYER 1
 #define IMMERSIVE_PATH_MESH 2
+
+// What a viewer sets round the viewer for their own eyes, on the palette's
+// 舒适 tab (ImmersiveComfort.kt), held to these by Java and by native alike:
+// how far the panel the subtitles hang on is (MIN_M to MAX_M, DEFAULT_M as
+// ever); the two eyes' pictures turned apart or together, in total, and the
+// right eye's up or down against the left's, to undo a rig's misalignment
+// (each within +-MAX_DEG, 0 as filmed); the whole picture raised or lowered,
+// and turned about the line of sight (+-MAX_DEG, 0 level); and how much the
+// picture dims under the controls (0 to MAX_PCT, DEFAULT_PCT as ever).
+#define IMMERSIVE_UI_DIST_MIN_M 2.5f
+#define IMMERSIVE_UI_DIST_MAX_M 12.0f
+#define IMMERSIVE_UI_DIST_DEFAULT_M 8.0f
+#define IMMERSIVE_COMFORT_PARALLAX_MAX_DEG 1.0f
+#define IMMERSIVE_COMFORT_VERTICAL_MAX_DEG 1.0f
+#define IMMERSIVE_COMFORT_PITCH_MAX_DEG 45.0f
+#define IMMERSIVE_COMFORT_ROLL_MAX_DEG 10.0f
+#define IMMERSIVE_DIM_MAX_PCT 60
+#define IMMERSIVE_DIM_DEFAULT_PCT 60
 
 // The sheet the launch splash shows: the logo over the app's name, drawn once
 // per number of the logo's wedges open, none to all six, one under the other,
@@ -408,9 +459,14 @@
 // pushed out past 12 deg comes back to the angle it had
 #define IN_ADJUST_NOMINAL_W_MM (IN_POSE_NEAR + NEAR_VALUES)
 // With a VR180/360 picture round the viewer and nothing up over it, the ray is not drawn and
-// a trigger or pinch asks for the bar instead of pointing (1 the frame it is pressed)
+// a trigger or pinch brings the palette and its dock (the bar where the dock could not be
+// made) instead of pointing (1 the frame it is pressed)
 #define IN_LOCAL_SUMMON (IN_ADJUST_NOMINAL_W_MM + 1)
-#define IN_SLOTS    (IN_LOCAL_SUMMON + 1)
+// 1 every frame the picture is round the viewer with the bar's controls on the palette's dock:
+// the bar is not drawn, so Java draws the dock and takes no press as one on the bar. 0 on a
+// flat screen, and round the viewer where the dock's chain could not be made (the bar is up)
+#define IN_IMMERSIVE_DOCK (IN_LOCAL_SUMMON + 1)
+#define IN_SLOTS    (IN_IMMERSIVE_DOCK + 1)
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1

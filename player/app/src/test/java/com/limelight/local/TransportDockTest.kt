@@ -1,0 +1,87 @@
+package com.limelight.local
+
+import com.limelight.binding.video.XrShared
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Where a point on the dock (the bar's controls over the palette's top edge while the picture
+ * is round the viewer) lands: the palette's points above its edge, the three buttons, the track
+ * native takes as a drag, and the error card's two pills.
+ */
+class TransportDockTest {
+
+    private val btnCy = (XrShared.DOCK_BTN_Y0 + XrShared.DOCK_BTN_Y1) / 2f
+    private fun btnCx(x: Int) = x + XrShared.DOCK_BTN_W / 2f
+    private val errCy = (XrShared.DOCK_ERR_Y0 + XrShared.DOCK_ERR_Y1) / 2f
+
+    @Test
+    fun aDockPointIsThePalettesAboveItsTopEdge() {
+        assertTrue(TransportDock.isPalettePoint(500f, -1f))
+        assertTrue(TransportDock.isPalettePoint(500f, -XrShared.DOCK_TEX_H.toFloat()))
+        assertFalse("on the palette's face", TransportDock.isPalettePoint(500f, 0f))
+        assertFalse(TransportDock.isPalettePoint(500f, 300f))
+        assertFalse("above the dock", TransportDock.isPalettePoint(500f, -XrShared.DOCK_TEX_H - 1f))
+        assertFalse("no hover (-1, -1)", TransportDock.isPalettePoint(-1f, -1f))
+        assertFalse(TransportDock.isPalettePoint(Float.NaN, -10f))
+        assertEquals(0f, TransportDock.dockY(-XrShared.DOCK_TEX_H.toFloat()), 0f)
+        assertEquals(XrShared.DOCK_TEX_H - 1f, TransportDock.dockY(-1f), 0f)
+    }
+
+    @Test
+    fun theThreeButtons() {
+        assertEquals(TransportDock.HOT_PLAY, TransportDock.buttonAt(btnCx(XrShared.DOCK_PLAY_X), btnCy))
+        assertEquals(TransportDock.HOT_BACK, TransportDock.buttonAt(btnCx(XrShared.DOCK_BACK_X), btnCy))
+        assertEquals(TransportDock.HOT_FWD, TransportDock.buttonAt(btnCx(XrShared.DOCK_FWD_X), btnCy))
+        // A little slack round each, none between them past it
+        assertEquals(TransportDock.HOT_PLAY, TransportDock.buttonAt(XrShared.DOCK_PLAY_X - 6f, btnCy))
+        assertEquals(TransportDock.HOT_NONE, TransportDock.buttonAt(XrShared.DOCK_PLAY_X - 12f, btnCy))
+        assertEquals(TransportDock.HOT_NONE, TransportDock.buttonAt(btnCx(XrShared.DOCK_PLAY_X), XrShared.DOCK_BTN_Y1 + 20f))
+        // The title and the time to their right are none
+        assertEquals(TransportDock.HOT_NONE, TransportDock.buttonAt(700f, btnCy))
+        assertEquals(TransportDock.HOT_NONE, TransportDock.buttonAt(Float.NaN, btnCy))
+    }
+
+    @Test
+    fun theTrackIsWhereNativeTakesADrag() {
+        val y = XrShared.DOCK_TRACK_Y.toFloat()
+        assertTrue(TransportDock.onTrackBand(XrShared.DOCK_TRACK_X0.toFloat(), y))
+        assertTrue(TransportDock.onTrackBand(XrShared.DOCK_TRACK_X1 + 20f, y))
+        assertFalse(TransportDock.onTrackBand(XrShared.DOCK_TRACK_X1 + 30f, y))
+        assertTrue(TransportDock.onTrackBand(500f, XrShared.DOCK_TRACK_BAND_Y0.toFloat()))
+        assertFalse(TransportDock.onTrackBand(500f, XrShared.DOCK_TRACK_BAND_Y0 - 1f))
+        assertFalse("the buttons are not the track", TransportDock.onTrackBand(btnCx(XrShared.DOCK_PLAY_X), btnCy))
+        // Along it 0..1, held at its ends
+        assertEquals(0f, TransportDock.scrubFraction(XrShared.DOCK_TRACK_X0.toFloat()), 0f)
+        assertEquals(1f, TransportDock.scrubFraction(XrShared.DOCK_TRACK_X1.toFloat()), 0f)
+        assertEquals(0.5f, TransportDock.scrubFraction((XrShared.DOCK_TRACK_X0 + XrShared.DOCK_TRACK_X1) / 2f), 1e-6f)
+        assertEquals(0f, TransportDock.scrubFraction(0f), 0f)
+        assertEquals(1f, TransportDock.scrubFraction(XrShared.DOCK_TEX_W.toFloat()), 0f)
+        assertTrue(TransportDock.scrubFraction(Float.NaN).isNaN())
+    }
+
+    @Test
+    fun theErrorCardsPills() {
+        val retryX = (XrShared.DOCK_ERR_RETRY_X0 + XrShared.DOCK_ERR_RETRY_X1) / 2f
+        val backX = (XrShared.DOCK_ERR_BACK_X0 + XrShared.DOCK_ERR_BACK_X1) / 2f
+        assertTrue(TransportDock.onErrorRetry(retryX, errCy))
+        assertFalse(TransportDock.onErrorRetry(backX, errCy))
+        assertTrue(TransportDock.onErrorBack(backX, errCy, true))
+        assertFalse(TransportDock.onErrorBack(retryX, errCy, true))
+        // With no retry 返回 is the row's width
+        assertTrue(TransportDock.onErrorBack(retryX, errCy, false))
+        assertFalse(TransportDock.onErrorBack(backX, btnCy, false))
+        // What is hot
+        assertEquals(TransportDock.HOT_RETRY, TransportDock.hotAt(retryX, errCy, true, true))
+        assertEquals(TransportDock.HOT_ERR_BACK, TransportDock.hotAt(retryX, errCy, true, false))
+        assertEquals(TransportDock.HOT_ERR_BACK, TransportDock.hotAt(backX, errCy, true, true))
+        // An error has no buttons or track
+        assertEquals(TransportDock.HOT_NONE, TransportDock.hotAt(btnCx(XrShared.DOCK_PLAY_X), btnCy, true, true))
+        // Playing, the same points are the controls'
+        assertEquals(TransportDock.HOT_PLAY, TransportDock.hotAt(btnCx(XrShared.DOCK_PLAY_X), btnCy, false, false))
+        assertEquals(TransportDock.HOT_TRACK, TransportDock.hotAt(500f, XrShared.DOCK_TRACK_Y.toFloat(), false, false))
+        assertEquals(TransportDock.HOT_NONE, TransportDock.hotAt(Float.NaN, Float.NaN, false, false))
+    }
+}

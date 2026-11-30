@@ -60,7 +60,10 @@ class ImmersivePaletteTest {
         assertEquals(s.screenReason, c.screenDistDisabledMessage)
         assertEquals(s.screenReason, c.curvatureDisabledMessage)
         assertEquals(s.environmentReason, c.environmentDisabledMessage)
-        for (row in 0..3) assertFalse(c.isRowAdjustable(tabScreen, 0, row))
+        // The 屏幕 tab is 舒适 round the viewer (ImmersiveComfortTest): its sliders, then the
+        // way to its second page
+        for (row in 0..2) assertTrue(c.isRowAdjustable(tabScreen, 0, row))
+        assertFalse(c.isRowAdjustable(tabScreen, 0, 3))
         // The depth row is the eyes' packing
         assertEquals(RowControlKind.CHIPS, c.rowKind(tab3d, 0, 2))
         assertEquals(3, c.chipCount(tab3d, 0, 2))

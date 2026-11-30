@@ -337,6 +337,7 @@ object PaletteStore {
                 store.getInt(KEY_GIANT_PREV_NOMINAL_MM, 0) / 1000f, giantPrevFov, giantPrevDist,
             ),
             immersiveOwnPass = store.getBoolean(KEY_IMMERSIVE_OWN_PASS, false),
+            immersiveComfort = readImmersiveComfort(store),
             environment = env,
             danmakuOn = store.getBoolean(KEY_DANMAKU_ON, true),
             danmakuArea = DanmakuArea.fromOrdinal(store.getInt(KEY_DANMAKU_AREA, DanmakuArea.HALF.ordinal)),
@@ -416,6 +417,19 @@ object PaletteStore {
         return if (ok && near[2] != 0.0f) near[0] >= 0.5f else null
     }
 
+    /**
+     * The 舒适 tab's values, each a whole number of steps held to its slider's range; a viewer
+     * who never moved one gets the player's own default.
+     */
+    @JvmStatic
+    fun readImmersiveComfort(store: PrefsStore): ImmersiveComfortSettings {
+        var s = ImmersiveComfortSettings()
+        for (r in ImmersiveComfortRow.entries) {
+            s = s.with(r, store.getInt(r.prefKey, r.defaultSteps))
+        }
+        return s
+    }
+
     @JvmStatic
     fun saveGlobal(store: PrefsStore, settings: GlobalPaletteSettings) {
         // Resolve current environment/room BEFORE opening batch editor so reads see committed state
@@ -450,6 +464,10 @@ object PaletteStore {
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
             b.putBoolean(KEY_SCREEN_GIANT, settings.screenGiant)
             b.putBoolean(KEY_IMMERSIVE_OWN_PASS, settings.immersiveOwnPass)
+            // The 舒适 tab, one whole number of steps a slider (ImmersiveComfortRow.prefKey)
+            for (r in ImmersiveComfortRow.entries) {
+                b.putInt(r.prefKey, settings.immersiveComfort.steps(r))
+            }
             b.putInt(KEY_GIANT_PREV_FOV_TENTHS,
                 (ScreenReadout.clampDistFov(settings.giantPrevFovDeg) * 10f).roundToInt())
             b.putInt(KEY_GIANT_PREV_DIST_CM,

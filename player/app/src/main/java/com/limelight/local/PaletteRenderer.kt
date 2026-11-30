@@ -122,7 +122,8 @@ class PaletteRenderer {
     private fun drawHeader(c: PaletteController) {
         val tabLabels = arrayOf(
             c.strings.tab3d,
-            c.strings.tabScreen,
+            // Round the viewer the 屏幕 tab is the 舒适 tab: there is no screen, only the eyes
+            if (c.immersiveActive) c.immersiveStrings.comfort.tab else c.strings.tabScreen,
             c.strings.tabDanmaku,
             c.strings.tabSubAudio,
         )
@@ -182,7 +183,7 @@ class PaletteRenderer {
     private fun drawBody(c: PaletteController) {
         when (c.activeTab) {
             XrShared.PALETTE_TAB_3D -> drawTab3d(c)
-            XrShared.PALETTE_TAB_SCREEN -> drawTabScreen(c)
+            XrShared.PALETTE_TAB_SCREEN -> if (c.immersiveActive) drawTabComfort(c) else drawTabScreen(c)
             XrShared.PALETTE_TAB_DANMAKU -> drawTabDanmaku(c)
             XrShared.PALETTE_TAB_SUBTITLE -> drawTabSubAudio(c)
         }
@@ -227,6 +228,45 @@ class PaletteRenderer {
                 arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
                 c.global.depthLayer.ordinal, enabled = true,
             )
+        }
+    }
+
+    /**
+     * The 舒适 tab round the viewer (ImmersiveComfort.kt): a page's three sliders, each with its
+     * tick at the player's own default and its reset, and the fourth row the way to the other
+     * page. A 单眼 picture's eye rows say why they cannot be used.
+     */
+    private fun drawTabComfort(c: PaletteController) {
+        val s = c.immersiveStrings.comfort
+        val page = c.activePage
+        for (row in 0 until ImmersiveComfortRow.NAV_ROW) {
+            val r = ImmersiveComfortRow.at(page, row) ?: continue
+            val label = when (r) {
+                ImmersiveComfortRow.UI_DIST -> s.rowUiDist
+                ImmersiveComfortRow.PARALLAX -> s.rowParallax
+                ImmersiveComfortRow.VERTICAL -> s.rowVertical
+                ImmersiveComfortRow.PITCH -> s.rowPitch
+                ImmersiveComfortRow.ROLL -> s.rowRoll
+                ImmersiveComfortRow.DIM -> s.rowDim
+            }
+            val reason = c.comfortDisabledMessage(r)
+            if (reason != null) {
+                drawDisabledRow(c, row, label, reason)
+                continue
+            }
+            drawSliderRow(
+                c, row, label,
+                progress = c.sliderNormalized(XrShared.PALETTE_TAB_SCREEN, page, row),
+                valueText = c.formatComfortValue(r),
+                onDetent = c.global.immersiveComfort.steps(r) == r.defaultSteps,
+                ticks = floatArrayOf(r.fraction(r.defaultSteps)),
+                enabled = true,
+            )
+        }
+        if (page == 0) {
+            drawNavRow(c, ImmersiveComfortRow.NAV_ROW, s.more, forward = true, enabled = true)
+        } else {
+            drawNavRow(c, ImmersiveComfortRow.NAV_ROW, s.back, forward = false, enabled = true)
         }
     }
 

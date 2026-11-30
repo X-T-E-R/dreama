@@ -2503,7 +2503,7 @@ static void testPaletteFarPin(void) {
     paletteOpenFromMenu(&st, head, head, 0, 1, MS(1200));
     CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
 
-    // Kept in front of a panel a debug build brought in to its nearest
+    // Kept in front of a panel the viewer brought in to its nearest
     paletteInit(&st);
     st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
     st.screenViewDistM = IMMERSIVE_PANEL_DIST_MIN_M;
@@ -3017,6 +3017,322 @@ static void testFloatSliderShortTrackAndPressLandsGlide(void) {
     CHECK(screenInputRequestGlideCommit(&ss) == 0);
 }
 
+// Round the viewer the first trigger press brings the palette up in front,
+// with the dock: it opens it, flies one on the hand or pinned away to the
+// eyes, and never shuts one already there, where opening from the bar would
+static void testPaletteSummon(void) {
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    PaletteState st;
+
+    CHECK(paletteSummon(NULL, head, 0, MS(1000)) == 0);
+
+    // Shut: up in front, as from the bar
+    paletteInit(&st);
+    CHECK(paletteSummon(&st, head, 0, MS(1000)) == 1);
+    CHECK(st.open && st.pinned);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    // Again where it is: left as it is
+    XrPosef was = st.pinnedPose;
+    CHECK(paletteSummon(&st, head, 0, MS(1200)) == 0);
+    CHECK(st.open && st.pinned);
+    CHECK_NEAR(st.pinnedPose.position.z, was.position.z, 1e-6f);
+    // ... where the bar's own press shuts it
+    paletteOpenFromBar(&st, head, 0, MS(1300));
+    CHECK(st.open == 0);
+
+    // Pinned away from the eyes: flown back in front
+    paletteInit(&st);
+    paletteSummon(&st, head, 0, MS(1000));
+    XrPosef turned = head;
+    turned.orientation.y = sinf((float)M_PI / 4.0f);
+    turned.orientation.w = cosf((float)M_PI / 4.0f);
+    CHECK(paletteSummon(&st, turned, 0, MS(2000)) == 1);
+    CHECK(st.open && st.pinned && st.animMode == PALETTE_ANIM_TO_PINNED);
+    // Turned 90 degrees left: in front is now -X
+    CHECK(st.pinnedPose.position.x < -0.3f);
+    // Again while on its way: nothing more
+    CHECK(paletteSummon(&st, turned, 0, MS(2050)) == 0);
+    CHECK(st.open && st.pinned);
+
+    // On the hand: off it to in front
+    paletteInit(&st);
+    st.open = 1;
+    st.pinned = 0;
+    st.poseValid = 1;
+    st.currentPose = identityPose(0.0f, -0.2f, -0.35f);
+    CHECK(paletteSummon(&st, head, 0, MS(3000)) == 1);
+    CHECK(st.open && st.pinned);
+
+    // A far pin round the viewer (4 times its size 2 m out): a second press
+    // finds it where it is, the size already grown
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    CHECK(paletteSummon(&st, head, 0, MS(4000)) == 1);
+    CHECK(st.pinFar);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    float w = paletteWidthM(&st);
+    CHECK(paletteSummon(&st, head, 0, MS(4200)) == 0);
+    CHECK(st.open && st.pinFar);
+    CHECK_NEAR(paletteWidthM(&st), w, 1e-6f);
+
+    // The fingers: at half a metre, then left there too
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    CHECK(paletteSummon(&st, head, 1, MS(5000)) == 1);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK(paletteSummon(&st, head, 1, MS(5200)) == 0);
+    CHECK(st.open);
+
+    // Through the pre glue: once, with a tick, and the request is all it takes
+    paletteInit(&st);
+    PaletteSuppressLatch latch;
+    memset(&latch, 0, sizeof(latch));
+    PalettePreGlueIn in;
+    PalettePreGlueOut out;
+    memset(&in, 0, sizeof(in));
+    in.headPose = head;
+    in.dt = 0.016f;
+    in.nowNs = MS(6000);
+    in.pressOff = 0.35f;
+    in.summonRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.open && st.pinned);
+    CHECK(out.hapticKind == PALETTE_HAPTIC_TICK);
+    in.nowNs = MS(6100);
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.open);
+    CHECK(out.hapticKind != PALETTE_HAPTIC_TICK);
+}
+
+// The dock: the bar's controls in a strip over the palette's top edge, in the
+// same plane and the same texels' size, there only while Java has drawn it
+static void testDockGeometryAndHit(void) {
+    PaletteState st;
+    paletteInit(&st);
+    CHECK(st.dockShown == 0 && st.dockScrub == 0);
+    CHECK(paletteFaceVMin(&st) == 0.0f);
+    CHECK(paletteFaceVMin(NULL) == 0.0f);
+    paletteSetDock(&st, 0, 1);
+    CHECK(st.dockShown == 0 && st.dockScrub == 0);
+    paletteSetDock(&st, 1, 0);
+    CHECK(st.dockShown == 1 && st.dockScrub == 0);
+    paletteSetDock(&st, 1, 1);
+    CHECK(st.dockScrub == 1);
+    CHECK_NEAR(paletteFaceVMin(&st), -(float)DOCK_TEX_H / (float)PALETTE_TEX_H, 1e-7f);
+    CHECK_NEAR(paletteDockHeightM(&st) / paletteHeightM(&st),
+               (float)DOCK_TEX_H / (float)PALETTE_TEX_H, 1e-6f);
+    paletteSetDock(NULL, 1, 1);
+    // Its texels are the palette's: as wide, so a dock texel is a palette one
+    CHECK(DOCK_TEX_W == PALETTE_TEX_W);
+    // Its parts inside it
+    CHECK(DOCK_TRACK_BAND_Y0 < DOCK_TRACK_Y && DOCK_TRACK_Y < DOCK_TRACK_BAND_Y1);
+    CHECK(DOCK_TRACK_BAND_Y1 <= DOCK_TEX_H && DOCK_BTN_Y1 <= DOCK_TRACK_BAND_Y0);
+    CHECK(DOCK_FWD_X + DOCK_BTN_W <= DOCK_TEX_W && DOCK_ERR_BACK_X1 <= DOCK_TEX_W);
+
+    // Above the top edge: the dock while it is up, the drag bar's edge else
+    int zone = -1;
+    int idx = -2;
+    paletteSetDock(&st, 0, 0);
+    paletteClassifyPoint(&st, 500.0f, -100.0f, &zone, &idx);
+    CHECK(zone == PALETTE_HIT_DRAGBAR && idx == -1);
+    paletteSetDock(&st, 1, 1);
+    paletteClassifyPoint(&st, 500.0f, -100.0f, &zone, &idx);
+    CHECK(zone == PALETTE_HIT_DOCK && idx == -1);
+    // The face itself as ever
+    paletteClassifyPoint(&st, 500.0f, (float)PALETTE_ROW_Y0 + 10.0f, &zone, &idx);
+    CHECK(zone == PALETTE_HIT_ROW && idx == 0);
+
+    // A press held there lets go on the dock, or just past its edge
+    CHECK(paletteInsideReleaseLock(PALETTE_HIT_DOCK, -1, 500.0f, -100.0f) == 1);
+    CHECK(paletteInsideReleaseLock(PALETTE_HIT_DOCK, -1, 500.0f, 10.0f) == 1);
+    CHECK(paletteInsideReleaseLock(PALETTE_HIT_DOCK, -1, 500.0f, 100.0f) == 0);
+    CHECK(paletteInsideReleaseLock(PALETTE_HIT_DOCK, -1, 500.0f, -(float)DOCK_TEX_H - 60.0f) == 0);
+
+    // Where a press takes hold to scrub: the track's band, while it seeks
+    float trackPy = (float)DOCK_TRACK_Y - (float)DOCK_TEX_H;
+    CHECK(paletteDockTrackPressAt(&st, 500.0f, trackPy) == 1);
+    CHECK(paletteDockTrackPressAt(&st, (float)DOCK_TRACK_X0 - 20.0f, trackPy) == 1);
+    CHECK(paletteDockTrackPressAt(&st, (float)DOCK_TRACK_X0 - 30.0f, trackPy) == 0);
+    CHECK(paletteDockTrackPressAt(&st, (float)DOCK_TRACK_X1 + 20.0f, trackPy) == 1);
+    float btnPy = (float)(DOCK_BTN_Y0 + DOCK_BTN_Y1) * 0.5f - (float)DOCK_TEX_H;
+    CHECK(paletteDockTrackPressAt(&st, 500.0f, btnPy) == 0);
+    paletteSetDock(&st, 1, 0);
+    CHECK(paletteDockTrackPressAt(&st, 500.0f, trackPy) == 0);
+    paletteSetDock(&st, 0, 1);
+    CHECK(paletteDockTrackPressAt(&st, 500.0f, trackPy) == 0);
+    CHECK(paletteDockTrackPressAt(NULL, 500.0f, trackPy) == 0);
+
+    // Pointed at: over the top edge is the dock only while it is up, and no
+    // further than its own height
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    paletteInit(&st);
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    PaletteHit hit;
+    float vDock = -0.5f * (float)DOCK_TEX_H / (float)PALETTE_TEX_H;
+    XrPosef onDock = aimAtPalette(st.pinnedPose, &st, 0.5f, vDock);
+    paletteRayHit(&st, st.pinnedPose, onDock, 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+    paletteSetDock(&st, 1, 1);
+    paletteRayHit(&st, st.pinnedPose, onDock, 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_DOCK);
+    CHECK_NEAR(hit.v, vDock, 2e-3f);
+    CHECK_NEAR(hit.py, vDock * (float)PALETTE_TEX_H, 2.0f);
+    XrPosef past = aimAtPalette(st.pinnedPose, &st, 0.5f, paletteFaceVMin(&st) - 0.03f);
+    paletteRayHit(&st, st.pinnedPose, past, 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+    XrPosef face = aimAtPalette(st.pinnedPose, &st, 0.5f, 0.5f);
+    paletteRayHit(&st, st.pinnedPose, face, 0, &hit);
+    CHECK(hit.zone != PALETTE_HIT_NONE && hit.zone != PALETTE_HIT_DOCK);
+
+    // Drawn only with the palette, and once it has art and a swapchain
+    CHECK(paletteShowDock(1, 1, 1) == 1);
+    CHECK(paletteShowDock(0, 1, 1) == 0);
+    CHECK(paletteShowDock(1, 0, 1) == 0);
+    CHECK(paletteShowDock(1, 1, 0) == 0);
+}
+
+// A press on the dock at texel (px, dock y) through the post glue, the dock up
+static PalettePostGlueOut pressDockAt(PaletteState* st, PalettePostGlueIn* pin, float px,
+                                      float dockY, int handTracking, int scrub) {
+    paletteInit(st);
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
+    paletteOpenFromBar(st, head, handTracking, MS(1000));
+    st->pinnedPose = panel;
+    st->currentPose = panel;
+    st->poseValid = 1;
+    paletteSetDock(st, 1, scrub);
+
+    PaletteRenderPose rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.visible = 1;
+    rp.inputAllowed = 1;
+    rp.pose = panel;
+    rp.alpha = 1.0f;
+
+    float u = px / (float)PALETTE_TEX_W;
+    float v = (dockY - (float)DOCK_TEX_H) / (float)PALETTE_TEX_H;
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    Vec3 dir = { (u - 0.5f) * paletteWidthM(st), (0.5f - v) * paletteHeightM(st), -0.50f };
+
+    memset(pin, 0, sizeof(*pin));
+    pin->headPose = head;
+    pin->handTracking = handTracking;
+    pin->activeRowMask = 0x0F;
+    pin->dt = 0.016f;
+    pin->nowNs = MS(1200);
+    pin->pressOn = 0.65f;
+    pin->pressOff = 0.35f;
+    pin->canPoint[1] = 1;
+    pin->aimValid[1] = 1;
+    pin->aimPoses[1] = aimToward(eye, dir);
+    pin->triggerDown[1] = 1;
+    pin->triggerEdge[1] = 1;
+    pin->dragHand = -1;
+    pin->sliderHand = -1;
+    pin->renderPose = rp;
+
+    PalettePostGlueOut pout;
+    paletteGluePostStep(st, pin, &pout);
+    return pout;
+}
+
+// Pressed with a controller the dock's track takes hold like a slider, the
+// press where the scrub starts, and the drag stays the track's wherever the
+// ray goes until the trigger lets go; a button is a click on release, and a
+// tracked hand's pinch a tap
+static void testDockPressScrubAndTap(void) {
+    PaletteState st;
+    PalettePostGlueIn pin;
+    PalettePostGlueOut pout;
+
+    pout = pressDockAt(&st, &pin, 500.0f, (float)DOCK_TRACK_Y, 0, 1);
+    CHECK(pout.claimed == 1);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 1);
+    CHECK(st.sliderOnDock == 1);
+    CHECK(pout.hit.zone == PALETTE_HIT_DOCK);
+    CHECK_NEAR(pout.clickPx, 500.0f, 3.0f);
+    CHECK_NEAR(pout.clickPy, (float)DOCK_TRACK_Y - (float)DOCK_TEX_H, 3.0f);
+    // Seeking is no edit of a setting
+    CHECK(pout.valueEditHint == 0);
+
+    // Held, and the ray goes down over the rows: still the track, at the dock's bottom
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    Vec3 low = { 0.05f, -0.05f, -0.50f };
+    pin.aimPoses[1] = aimToward(eye, low);
+    pin.triggerEdge[1] = 0;
+    pin.sliderDragging = pout.nextSliderDragging;
+    pin.sliderHand = pout.nextSliderHand;
+    for (int i = 0; i < 20; i++) {
+        pin.nowNs = MS(1216 + i * 16);
+        paletteGluePostStep(&st, &pin, &pout);
+        pin.sliderDragging = pout.nextSliderDragging;
+        pin.sliderHand = pout.nextSliderHand;
+    }
+    CHECK(pout.clickState == 2);
+    CHECK(pout.hit.zone == PALETTE_HIT_DOCK);
+    CHECK(pout.hit.index == -1);
+    CHECK(pout.hit.rowAdjustable == 0);
+    CHECK(pout.hit.py >= -(float)DOCK_TEX_H && pout.hit.py <= -1.0f);
+    CHECK_NEAR(pout.hit.py, -1.0f, 1e-4f);
+    CHECK(pout.valueEditHint == 0);
+    // ... and far up over the top
+    Vec3 high = { -0.05f, 0.4f, -0.50f };
+    pin.aimPoses[1] = aimToward(eye, high);
+    for (int i = 0; i < 20; i++) {
+        pin.nowNs = MS(1600 + i * 16);
+        paletteGluePostStep(&st, &pin, &pout);
+        pin.sliderDragging = pout.nextSliderDragging;
+        pin.sliderHand = pout.nextSliderHand;
+    }
+    CHECK(pout.clickState == 2);
+    CHECK_NEAR(pout.hit.py, -(float)DOCK_TEX_H, 1e-4f);
+    // Let go: the drag ends, the track no longer held
+    pin.triggerDown[1] = 0;
+    pin.nowNs = MS(2000);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.nextSliderDragging == 0);
+    CHECK(st.sliderOnDock == 0);
+
+    // A row slider held after it is a row's again, not clamped to the dock
+    pout = pressPaletteRowAt(&st, &pin, 0x1F, 0, 600.0f);
+    CHECK(pout.nextSliderDragging == 1);
+    CHECK(st.sliderOnDock == 0);
+    CHECK(pout.hit.zone == PALETTE_HIT_ROW);
+
+    // The track with nothing to seek (an error, a live source): a plain press
+    pout = pressDockAt(&st, &pin, 500.0f, (float)DOCK_TRACK_Y, 0, 0);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    CHECK(st.pressLockActive == 1 && st.pressLockZone == PALETTE_HIT_DOCK);
+
+    // A button: held, then a click where it was pressed, on release
+    float btnY = (float)(DOCK_BTN_Y0 + DOCK_BTN_Y1) * 0.5f;
+    float playX = (float)DOCK_PLAY_X + (float)DOCK_BTN_W * 0.5f;
+    pout = pressDockAt(&st, &pin, playX, btnY, 0, 1);
+    CHECK(pout.clickState == 0);
+    CHECK(pout.nextSliderDragging == 0);
+    CHECK(st.pressLockActive == 1 && st.pressLockZone == PALETTE_HIT_DOCK);
+    pin.triggerDown[1] = 0;
+    pin.triggerEdge[1] = 0;
+    pin.nowNs = MS(1220);
+    paletteGluePostStep(&st, &pin, &pout);
+    CHECK(pout.clickState == 1);
+    CHECK_NEAR(pout.clickPx, playX, 3.0f);
+    CHECK_NEAR(pout.clickPy, btnY - (float)DOCK_TEX_H, 3.0f);
+    CHECK(pout.clickPy < 0.0f);
+
+    // A tracked hand's pinch on the track: a tap to seek there, no drag
+    pout = pressDockAt(&st, &pin, 400.0f, (float)DOCK_TRACK_Y, 1, 1);
+    CHECK(pout.clickState == 1);
+    CHECK(pout.nextSliderDragging == 0);
+    CHECK(st.sliderOnDock == 0);
+    CHECK(pout.clickPy < 0.0f);
+}
+
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
     testPaletteFarPin();
@@ -3048,5 +3364,8 @@ int main(void) {
     testF1TrackingLossFadeRestoreAndHandSuppressionSafety();
     testS9NearBeamOrientationIndependent();
     testFloatSliderShortTrackAndPressLandsGlide();
+    testPaletteSummon();
+    testDockGeometryAndHit();
+    testDockPressScrubAndTap();
     return checksDone("xr_palette");
 }

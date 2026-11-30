@@ -83,9 +83,18 @@ typedef struct {
     // for a runtime that takes the sphere and shows nothing)
     _Atomic int holdWanted;
     _Atomic int ownPassWanted;
-    // From Java, a debug build's distance for the panel and what hangs off
-    // the head, in millimetres, 0 for the default (immersiveUiDistM)
+    // From Java on any thread, what the viewer set for their own eyes on the
+    // palette's 舒适 tab (immersiveSetComfort): the distance for the panel
+    // and what hangs off the head in millimetres, 0 for the default
+    // (immersiveUiDistM); the sphere's turns (ImmersiveComfort) in
+    // millidegrees; and the dim's depth as a percentage plus one, 0 for the
+    // default (immersiveDimDepth)
     _Atomic int uiDistMm;
+    _Atomic int parallaxMdeg;
+    _Atomic int verticalMdeg;
+    _Atomic int pitchMdeg;
+    _Atomic int rollMdeg;
+    _Atomic int dimPctPlus1;
     PictureHold hold;
     int hidden;
     int holdSeen;
@@ -166,13 +175,23 @@ void immersiveFrameStep(struct XrCtx* ctx, int newFrame, int64_t nowNs);
 // Whether the picture is held back this frame, round the viewer or flat
 int immersivePictureHidden(const struct XrCtx* ctx);
 
-// A debug build's distance for the panel and for what hangs off the head
-// round the viewer (debug.dreama.immersive.uidist), from Java on any thread:
-// 0 for the default, else held within IMMERSIVE_PANEL_DIST_MIN_M to _MAX_M
-void immersiveSetUiDist(struct XrCtx* ctx, float distM);
+// What the viewer set round the viewer for their own eyes (the palette's
+// 舒适 tab), from Java on any thread and taken from the next frame: the
+// panel's distance (0 for the default, else held within
+// IMMERSIVE_PANEL_DIST_MIN_M to _MAX_M), the sphere's turns (each held to
+// its IMMERSIVE_COMFORT_*_MAX_DEG), and the dim's depth in percent (0 to
+// IMMERSIVE_DIM_MAX_PCT, anything else the default)
+void immersiveSetComfort(struct XrCtx* ctx, float uiDistM, const ImmersiveComfort* c,
+                         int dimPct);
+
+// The turns as set, held to their ranges
+ImmersiveComfort immersiveComfortNow(const struct XrCtx* ctx);
+
+// The dim's depth as set: IMMERSIVE_DIM_DEPTH unless the viewer chose less
+float immersiveDimDepth(const struct XrCtx* ctx);
 
 // Where the panel hangs and what hangs off the head goes out to round the
-// viewer: IMMERSIVE_PANEL_DIST_M unless a debug build moved it; and the
+// viewer: IMMERSIVE_PANEL_DIST_M unless the viewer moved it; and the
 // panel's width there, the same 50 degrees
 float immersiveUiDistM(const struct XrCtx* ctx);
 float immersiveUiPanelWidthM(const struct XrCtx* ctx);
@@ -186,10 +205,14 @@ XrPosef immersivePanelPose(const struct XrCtx* ctx, int headLocked);
 int immersiveActive(const struct XrCtx* ctx);
 
 // Whether the local bar is up to draw and to point at: Java's word, but
-// round the viewer not while the ray is on the palette or drags it, which is
-// nearer, so the eyes are not sent between the two; never when Java holds it
-// up for an error or a pause (immersiveBarShown)
+// round the viewer not at all, its controls being on the palette's dock
+// there, unless the dock could not be made (immersiveBarShown)
 int immersiveTransportShown(const struct XrCtx* ctx);
+
+// Whether the dock over the palette's top edge is drawn and hit tested this
+// frame: round the viewer in local playback, with the palette drawn and the
+// dock's first sheet up
+int immersiveDockShown(const struct XrCtx* ctx);
 
 // Whether the compositor's sphere shows the flat picture's image this frame,
 // which the flat pass then keeps drawing as usual, in 2D

@@ -101,6 +101,98 @@ void immersiveWorldToSphere(float yaw, const float in[3], float out[3]) {
     out[2] = s * x + c * z;
 }
 
+// Hamilton product a x b, (x, y, z, w)
+static void quatMul4(const float a[4], const float b[4], float out[4]) {
+    float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+    out[3] = w;
+}
+
+// A turn of rad about a unit axis
+static void quatAxis4(float ax, float ay, float az, float rad, float out[4]) {
+    float s = sinf(0.5f * rad);
+    out[0] = ax * s;
+    out[1] = ay * s;
+    out[2] = az * s;
+    out[3] = cosf(0.5f * rad);
+}
+
+static float clampComfort(float v, float maxAbs) {
+    if (!isfinite(v)) {
+        return 0.0f;
+    }
+    if (v > maxAbs) {
+        return maxAbs;
+    }
+    return v < -maxAbs ? -maxAbs : v;
+}
+
+void immersiveComfortClamp(ImmersiveComfort* c) {
+    if (c == NULL) {
+        return;
+    }
+    c->parallaxDeg = clampComfort(c->parallaxDeg, IMMERSIVE_COMFORT_PARALLAX_MAX_DEG);
+    c->verticalDeg = clampComfort(c->verticalDeg, IMMERSIVE_COMFORT_VERTICAL_MAX_DEG);
+    c->pitchDeg = clampComfort(c->pitchDeg, IMMERSIVE_COMFORT_PITCH_MAX_DEG);
+    c->rollDeg = clampComfort(c->rollDeg, IMMERSIVE_COMFORT_ROLL_MAX_DEG);
+}
+
+void immersiveComfortQuat(float yaw, const ImmersiveComfort* c, int eye, int stereo,
+                          float out[4]) {
+    immersiveYawQuat(yaw, out);
+    if (c == NULL) {
+        return;
+    }
+    ImmersiveComfort k = *c;
+    immersiveComfortClamp(&k);
+    const float deg = IMM_PI / 180.0f;
+    float q[4];
+    // Raised about +X (the middle goes up), then levelled about the line of
+    // sight: +Z turns it counter-clockwise to a viewer looking down -Z, so
+    // clockwise is the negative turn
+    if (k.pitchDeg != 0.0f) {
+        quatAxis4(1.0f, 0.0f, 0.0f, k.pitchDeg * deg, q);
+        quatMul4(out, q, out);
+    }
+    if (k.rollDeg != 0.0f) {
+        quatAxis4(0.0f, 0.0f, 1.0f, -k.rollDeg * deg, q);
+        quatMul4(out, q, out);
+    }
+    if (!stereo) {
+        return;
+    }
+    // Apart: the left eye's picture to the left (+Y moves the middle left),
+    // the right's to the right. Up: the right eye's up, the left's down.
+    float side = eye == 0 ? 1.0f : -1.0f;
+    if (k.parallaxDeg != 0.0f) {
+        quatAxis4(0.0f, 1.0f, 0.0f, side * 0.5f * k.parallaxDeg * deg, q);
+        quatMul4(out, q, out);
+    }
+    if (k.verticalDeg != 0.0f) {
+        quatAxis4(1.0f, 0.0f, 0.0f, -side * 0.5f * k.verticalDeg * deg, q);
+        quatMul4(out, q, out);
+    }
+}
+
+void immersiveQuatRotateInv(const float q[4], const float in[3], float out[3]) {
+    // v' = q* v q, as t = 2 (u x v), v' = v + w t + u x t with u = -q.xyz
+    float ux = -q[0];
+    float uy = -q[1];
+    float uz = -q[2];
+    float w = q[3];
+    float tx = 2.0f * (uy * in[2] - uz * in[1]);
+    float ty = 2.0f * (uz * in[0] - ux * in[2]);
+    float tz = 2.0f * (ux * in[1] - uy * in[0]);
+    out[0] = in[0] + w * tx + (uy * tz - uz * ty);
+    out[1] = in[1] + w * ty + (uz * tx - ux * tz);
+    out[2] = in[2] + w * tz + (ux * ty - uy * tx);
+}
+
 void immersiveLayerAngles(int projection, float* centralHorizontal, float* upperVertical,
                           float* lowerVertical) {
     if (!immersiveProjectionValid(projection)) {
@@ -189,6 +281,26 @@ void immersivePanelPlace(float yaw, float distM, const float anchor[3], float po
     immersiveYawQuat(yaw, quat);
 }
 
+void immersivePanelPlacePitched(float yaw, float pitchRad, float distM, const float anchor[3],
+                                float pos[3], float quat[4]) {
+    if (!isfinite(pitchRad)) {
+        pitchRad = 0.0f;
+    }
+    float cp = cosf(pitchRad);
+    float sp = sinf(pitchRad);
+    // -Z raised by pitch about +X, then turned by yaw about +Y
+    pos[0] = anchor[0] - sinf(yaw) * cp * distM;
+    pos[1] = anchor[1] + sp * distM;
+    pos[2] = anchor[2] - cosf(yaw) * cp * distM;
+    // Facing back at the anchor: the yaw, then the raise, and never a roll,
+    // so the lines of the subtitles stay level
+    float y[4];
+    float p[4];
+    immersiveYawQuat(yaw, y);
+    quatAxis4(1.0f, 0.0f, 0.0f, pitchRad, p);
+    quatMul4(y, p, quat);
+}
+
 float immersiveHeadUiWidthM(float baseWidthM, float baseDistM, float distM) {
     if (!(baseDistM > 0.0f) || !(distM > 0.0f)) {
         return baseWidthM;
@@ -226,11 +338,8 @@ int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
     return (in->transportShown || in->modalOpen || in->grabbing || st->paletteInUse) ? 1 : 0;
 }
 
-int immersiveBarShown(int transportShown, int transportForced, const ImmersiveUiState* st) {
-    if (!transportShown) {
-        return 0;
-    }
-    return transportForced || !(st != NULL && st->paletteAimed) ? 1 : 0;
+int immersiveBarShown(int transportShown, int dockFailed) {
+    return (transportShown && dockFailed) ? 1 : 0;
 }
 
 int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed) {
@@ -270,30 +379,58 @@ float immersiveDimStep(float level, float target, int64_t dtNs) {
 }
 
 float immersiveDimBrightness(float level) {
+    return immersiveDimBrightnessAt(level, IMMERSIVE_DIM_DEPTH);
+}
+
+float immersiveDimEncodedScale(float level) {
+    return immersiveDimEncodedScaleAt(level, IMMERSIVE_DIM_DEPTH);
+}
+
+float immersiveDimQuadScale(float level, int colorScaleSupported) {
+    return immersiveDimQuadScaleAt(level, IMMERSIVE_DIM_DEPTH, colorScaleSupported);
+}
+
+static float clampDepth(float depth) {
+    if (!(depth > 0.0f)) {
+        return 0.0f;
+    }
+    return depth > IMMERSIVE_DIM_DEPTH ? IMMERSIVE_DIM_DEPTH : depth;
+}
+
+float immersiveDimBrightnessAt(float level, float depth) {
     if (!(level > 0.0f)) {
         return 1.0f;
     }
     if (level > 1.0f) {
         level = 1.0f;
     }
-    return 1.0f - IMMERSIVE_DIM_DEPTH * level;
+    return 1.0f - clampDepth(depth) * level;
 }
 
-float immersiveDimEncodedScale(float level) {
-    return powf(immersiveDimBrightness(level), 1.0f / IMMERSIVE_DIM_GAMMA);
+float immersiveDimEncodedScaleAt(float level, float depth) {
+    return powf(immersiveDimBrightnessAt(level, depth), 1.0f / IMMERSIVE_DIM_GAMMA);
 }
 
-float immersiveDimQuadScale(float level, int colorScaleSupported) {
-    if (!(level > 0.0f)) {
+float immersiveDimQuadScaleAt(float level, float depth, int colorScaleSupported) {
+    float d = clampDepth(depth);
+    if (!(level > 0.0f) || !(d > 0.0f)) {
         return 0.0f;
     }
     if (level > 1.0f) {
         level = 1.0f;
     }
     if (colorScaleSupported) {
-        return level;
+        float s = level * d / IMMERSIVE_DIM_DEPTH;
+        return s > 1.0f ? 1.0f : s;
     }
-    return level >= IMMERSIVE_DIM_CUT_MIN ? 1.0f : 0.0f;
+    return (level >= IMMERSIVE_DIM_CUT_MIN && d >= 0.5f * IMMERSIVE_DIM_DEPTH) ? 1.0f : 0.0f;
+}
+
+float immersiveDimDepthFromPct(int pct) {
+    if (pct < 0 || pct > IMMERSIVE_DIM_MAX_PCT) {
+        pct = IMMERSIVE_DIM_DEFAULT_PCT;
+    }
+    return (float)pct / 100.0f;
 }
 
 float immersiveDimQuadSizeM(void) {

@@ -109,15 +109,15 @@ float immersiveRecentredYaw(float headYaw, float spaceYaw);
 // the camera) is seen nearer than the panel, and the panel is drawn over it
 // all the same, so the subtitles and the bar cover something the eyes put in
 // front of them. That is a known trade, for the far scene the eyes rest on
-// most of the time; the dim under the controls makes it quieter, and a debug
-// build can move the panel (debug.dreama.immersive.uidist, from MIN_M to
-// MAX_M) to set the two against each other on the headset.
-#define IMMERSIVE_PANEL_DIST_M 8.0f
-#define IMMERSIVE_PANEL_DIST_MIN_M 2.5f
-#define IMMERSIVE_PANEL_DIST_MAX_M 12.0f
+// most of the time; the dim under the controls makes it quieter, and the
+// viewer can move the panel on the palette (字幕距离, from MIN_M to MAX_M) to
+// set the two against each other for their own eyes.
+#define IMMERSIVE_PANEL_DIST_M IMMERSIVE_UI_DIST_DEFAULT_M
+#define IMMERSIVE_PANEL_DIST_MIN_M IMMERSIVE_UI_DIST_MIN_M
+#define IMMERSIVE_PANEL_DIST_MAX_M IMMERSIVE_UI_DIST_MAX_M
 #define IMMERSIVE_PANEL_FOV_DEG 50.0f
 
-// The distance to hang it at, from what a debug build asked for: the default
+// The distance to hang it at, from what the viewer asked for: the default
 // for nothing (0), a negative or a non-number, else held within MIN_M to MAX_M
 float immersivePanelDistClamp(float distM);
 
@@ -129,6 +129,48 @@ float immersivePanelWidthM(float distM);
 // pos is x, y, z and quat x, y, z, w.
 void immersivePanelPlace(float yaw, float distM, const float anchor[3], float pos[3],
                          float quat[4]);
+
+// The panel raised or lowered with the picture (pitchRad, + up), still
+// distM from the anchor and facing it, on the line through the picture's
+// middle, so the subtitles keep their place under it
+void immersivePanelPlacePitched(float yaw, float pitchRad, float distM, const float anchor[3],
+                                float pos[3], float quat[4]);
+
+// ---- What the viewer sets for their own eyes (the palette's 舒适 tab) ----
+//
+// Each is a turn of a sphere, so none of them moves anything nearer or
+// farther than the film has it and none bends the picture: the two eyes'
+// pictures turned apart (parallaxDeg > 0, 推远: what is filmed is seen
+// farther off) or together (< 0, 拉近), in total, half to each eye about the
+// vertical; the right eye's turned up (verticalDeg > 0) against the left's,
+// half each about the horizontal, the one thing a rig's misalignment leaves
+// that eyes cannot fuse past a few arcminutes; the whole picture raised
+// (pitchDeg > 0) about the horizontal through the viewer, for a viewer lying
+// back or looking down; and turned clockwise to the viewer (rollDeg > 0)
+// about the line of sight through its middle, for a horizon that is not
+// level. The per eye turns are taken in the picture's own frame, where a rig
+// misaligns, before it is levelled and raised; a mono film has one picture
+// for both eyes and none of them.
+typedef struct {
+    float parallaxDeg;
+    float verticalDeg;
+    float pitchDeg;
+    float rollDeg;
+} ImmersiveComfort;
+
+// Each held within its +-MAX_DEG (IMMERSIVE_COMFORT_*), a non-number 0
+void immersiveComfortClamp(ImmersiveComfort* c);
+
+// The sphere's orientation (x, y, z, w) for one display eye (0 left, 1 right):
+// the heading's turn, the raise, the level, then that eye's share of the two
+// apart and the two up. A null c, or all zero, is the heading alone, as
+// immersiveYawQuat; stereo 0 leaves the per eye shares out.
+void immersiveComfortQuat(float yaw, const ImmersiveComfort* c, int eye, int stereo,
+                          float out[4]);
+
+// A direction turned back by the inverse of q (x, y, z, w): from the world
+// into the frame of a sphere put at q
+void immersiveQuatRotateInv(const float q[4], const float in[3], float out[3]);
 
 // What hangs off the head round the viewer (the notices and the readouts)
 // goes as far as the panel, at the size to the eye it has at its own
@@ -173,10 +215,8 @@ typedef struct {
     // Out: the palette was in use on the last step (the dim and the ray)
     int paletteInUse;
     // Out: the ray was on the palette, or it was being dragged, on the last
-    // step, which the bar stands down for: the two are at 2 m and 8 m, and
-    // what is pointed at is where the eyes are. A look alone does not, as a
-    // palette pinned under the gaze is looked at whenever the viewer looks
-    // ahead, where the bar is.
+    // step. A look alone is not, as a palette pinned under the gaze is looked
+    // at whenever the viewer looks ahead.
     int paletteAimed;
 } ImmersiveUiState;
 
@@ -186,14 +226,15 @@ void immersiveUiReset(ImmersiveUiState* st);
 int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in);
 
 // Whether the bar is drawn and taken as a target this frame round the
-// viewer: Java's word that it is up, but not while the palette is pointed at
-// or dragged, unless Java holds it up (forced: an error, whose retry and back
-// are on the bar, or a pause), when it never gives way
-int immersiveBarShown(int transportShown, int transportForced, const ImmersiveUiState* st);
+// viewer. Its controls are on the palette's dock there (play, seek, the error
+// card's retry and back), so it never is, but for a session the dock's chain
+// could not be made in, where it is Java's word as on a flat picture.
+int immersiveBarShown(int transportShown, int dockFailed);
 
 // With nothing up, a press of the trigger (or a pinch) is not a click on the
-// picture: it brings the controls up, and with them the ray. 1 when this
-// frame's press does that, which the caller then swallows.
+// picture: it brings the controls up (the palette with the dock on it, which
+// paletteSummon never shuts), and with them the ray. 1 when this frame's
+// press does that, which the caller then swallows.
 int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed);
 
 // The dim over the picture while something is up over it, so what is read is
@@ -243,6 +284,19 @@ float immersiveDimEncodedScale(float level);
 // scales colour, else 1 (the whole of the art) from CUT_MIN up and 0 (no
 // quad) under it
 float immersiveDimQuadScale(float level, int colorScaleSupported);
+
+// The three above at the depth a viewer chose (背景变暗) rather than the
+// art's DEPTH: the light kept is 1 - depth x level either way up. The quad's
+// art is DEPTH deep, so where colour scales its scale is level x depth /
+// DEPTH; where it cannot, the quad is all or nothing, and with a depth under
+// half of DEPTH it is nothing. A depth past DEPTH is held to it, under 0 to 0.
+float immersiveDimBrightnessAt(float level, float depth);
+float immersiveDimEncodedScaleAt(float level, float depth);
+float immersiveDimQuadScaleAt(float level, float depth, int colorScaleSupported);
+
+// A viewer's percentage as a depth: 0 to IMMERSIVE_DIM_MAX_PCT, else the
+// default's
+float immersiveDimDepthFromPct(int pct);
 
 // The dim quad's side, square, at its distance
 float immersiveDimQuadSizeM(void);

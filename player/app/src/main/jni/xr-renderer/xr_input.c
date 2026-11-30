@@ -1026,6 +1026,11 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
     if (cmd.close) {
         ctx->paletteCloseRequested = 1;
         ctx->paletteBarOpenRequested = 0;
+        ctx->paletteSummonRequested = 0;
+    }
+    if (cmd.summon) {
+        ctx->paletteSummonRequested = 1;
+        ctx->paletteCloseRequested = 0;
     }
     if (cmd.barOpen) {
         ctx->paletteBarOpenRequested = 1;
@@ -4093,9 +4098,11 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
     in.nowNs = f->now;
     in.closeRequested = ctx->paletteCloseRequested;
     in.barOpenRequested = ctx->paletteBarOpenRequested;
+    in.summonRequested = ctx->paletteSummonRequested;
     in.pinToggleRequested = ctx->palettePinToggleRequested;
     ctx->paletteCloseRequested = 0;
     ctx->paletteBarOpenRequested = 0;
+    ctx->paletteSummonRequested = 0;
     ctx->palettePinToggleRequested = 0;
     for (int h = 0; h < HAND_COUNT; h++) {
         in.rawTriggerDown[h] = ctx->triggerDown[h];
@@ -4126,6 +4133,9 @@ static void updateLocalPalettePre(XrCtx* ctx, InputFrame* f, XrPosef* outGrip,
     }
     if (in.barOpenRequested) {
         LOGEV("depth3d: palette opened from control bar (pinned, hands=%d)", handTracking);
+    }
+    if (in.summonRequested) {
+        LOGEV("depth3d: palette summoned round the viewer (hands=%d)", handTracking);
     }
     if (out.hapticKind > PALETTE_HAPTIC_NONE) {
         ctx->palettePendingHaptic = paletteMergeHaptic(ctx->palettePendingHaptic, out.hapticKind);
@@ -4189,6 +4199,9 @@ static void updateLocalPalettePost(XrCtx* ctx, InputFrame* f, int handTracking) 
     in.sliderDragging = ctx->paletteSliderDragging;
     in.sliderHand = ctx->paletteSliderHand;
     in.renderPose = ctx->palettePose;
+    // The dock over the top edge round the viewer is hit as the palette's own
+    // face, as it is drawn this frame
+    paletteSetDock(&ctx->palette, immersiveDockShown(ctx), ctx->dockScrub);
 
     PalettePostGlueOut out;
     paletteGluePostStep(&ctx->palette, &in, &out);
@@ -5133,7 +5146,9 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
         out[IN_PALETTE_HAND_MODE] = isPaletteHandTracking(ctx) ? 1.0f : 0.0f;
         int palHoverValid = ctx->paletteHit.zone != PALETTE_HIT_NONE
                 && ctx->paletteHit.zone != PALETTE_HIT_DEADZONE;
-        if (ctx->paletteClickState == 1 && ctx->paletteClickPxOut >= 0.0f && ctx->paletteClickPyOut >= 0.0f) {
+        // A click's py is above 0 on the dock over the top edge round the viewer, so only
+        // its px says whether there is one (-1 when not)
+        if (ctx->paletteClickState == 1 && ctx->paletteClickPxOut >= 0.0f) {
             out[IN_PALETTE_HOVER_X] = ctx->paletteClickPxOut;
             out[IN_PALETTE_HOVER_Y] = ctx->paletteClickPyOut;
         }
@@ -5228,8 +5243,9 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
 // the ray and its dot are drawn only then, since a laser across the far
 // scene the eyes rest on pulls them in for nothing, and the dim over the
 // picture follows the same word. With nothing up a trigger or a pinch is
-// spent bringing the bar, not on the picture behind it, and from the bar's
-// first frame the ray is back to point with. f is NULL on a frame the
+// spent bringing the palette in front, the bar's controls on its dock, not
+// on the picture behind it, and from its first frame the ray is back to
+// point with. f is NULL on a frame the
 // controllers are not read on, which goes by what is open alone and asks for
 // nothing. Out of local playback or with the picture flat it is all as ever.
 _Static_assert((int)IMMERSIVE_PALETTE_HELD_LOOK_DEG == (int)PALETTE_CULL_ANGLE_DEG,
@@ -5244,7 +5260,9 @@ static void updateImmersiveUi(XrCtx* ctx, InputFrame* f, int handTracking) {
     }
     ImmersiveUiIn in;
     memset(&in, 0, sizeof(in));
-    in.transportShown = ctx->transportVisible;
+    // The bar is not up round the viewer, its controls being on the palette's
+    // dock, so Java's word that it is brings no ray and no dim
+    in.transportShown = immersiveTransportShown(ctx);
     in.modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->kbOpen || ctx->exitConfirmOpen
             || ctx->reportOpen || ctx->hintOpen;
     in.grabbing = ctx->grabMode != GRAB_NONE;
@@ -5270,7 +5288,14 @@ static void updateImmersiveUi(XrCtx* ctx, InputFrame* f, int handTracking) {
         }
         if (asked) {
             f->out[IN_LOCAL_SUMMON] = 1.0f;
-            LOGI("immersive: a press with nothing up brings the bar");
+            if (ctx->dockSwapchainFailed) {
+                LOGI("immersive: a press with nothing up brings the bar");
+            }
+            else {
+                // The bar's controls are on the palette's dock: it comes in front
+                ctx->paletteSummonRequested = 1;
+                LOGI("immersive: a press with nothing up brings the palette and its dock");
+            }
         }
     }
     int said = im->uiShown ? 2 : 1;
@@ -5320,6 +5345,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         // The same for head aim, which turns the game with the pointer off
         ctx->inputFrames++;
         updateHeadAim(ctx, headLocked, out);
+        // Ahead of the early returns too, so the dock never drops out for a frame
+        out[IN_IMMERSIVE_DOCK] = (ctx->localMedia && immersiveActive(ctx)
+                                  && !ctx->dockSwapchainFailed) ? 1.0f : 0.0f;
     }
     // Zero is a real cell, so "nothing picked" has to be said explicitly. Every
     // early return below would otherwise read as a press on the first one. Same

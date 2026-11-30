@@ -122,6 +122,8 @@ data class ImmersiveStrings(
     val environmentReason: String = "全景片铺满四周，环境先收起",
     val danmakuHidden: String = "全景片不显示弹幕 · 这里的设置对所有片子生效",
     val toastDanmakuHidden: String = "全景片不显示弹幕",
+    // The 舒适 tab in the 屏幕 tab's place (ImmersiveComfort.kt)
+    val comfort: ImmersiveComfortStrings = ImmersiveComfortStrings(),
 )
 
 object SourceShape {

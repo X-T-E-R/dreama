@@ -1380,6 +1380,33 @@ void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, in
     }
 }
 
+int paletteSummon(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
+    if (st == NULL) {
+        return 0;
+    }
+    if (st->open && st->pinned && st->animMode == PALETTE_ANIM_NONE) {
+        // Already up in front, where pinInFront would put it: left as it is,
+        // where opening from the bar would take it away
+        int far = farPinWanted(st, handTracking);
+        float distM = far ? screenHeadUiDistM(st->farPinDistM, st->screenViewDistM)
+                          : palettePinDistM(st);
+        XrPosef target = paletteComputeBarOpenPoseAt(headPose, distM);
+        Vec3 curPos = { st->currentPose.position.x, st->currentPose.position.y,
+                        st->currentPose.position.z };
+        Vec3 tgtPos = { target.position.x, target.position.y, target.position.z };
+        if (vecLen(vecSub(curPos, tgtPos)) <= 0.15f) {
+            return 0;
+        }
+    }
+    else if (st->open && st->pinned) {
+        // On its way in front already
+        return 0;
+    }
+    // Shut, on the hand, or pinned away from the eyes: in front, as from the bar
+    paletteOpenFromBar(st, headPose, handTracking, nowNs);
+    return 1;
+}
+
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs) {
     (void)headPos;
     if (!st->open) {
@@ -1838,6 +1865,12 @@ static void getRowRect(int row, float* x, float* y, float* w, float* h) {
 }
 
 static void classifyPointStrict(float px, float py, int* outZone, int* outIdx) {
+    // Above the top edge is only ever reached with the dock up (paletteFaceVMin)
+    if (py < 0.0f) {
+        *outZone = PALETTE_HIT_DOCK;
+        *outIdx = -1;
+        return;
+    }
     for (int t = 0; t < PALETTE_TAB_COUNT; t++) {
         float x, y, w, h;
         getTabRect(t, &x, &y, &w, &h);
@@ -1886,7 +1919,55 @@ static int insideExpandedRect(int zone, int idx, float px, float py, float pad) 
         getRowRect(idx, &x, &y, &w, &h);
         return pointInRect(px, py, x, y, w, h, pad);
     }
+    if (zone == PALETTE_HIT_DOCK) {
+        return pointInRect(px, py, 0.0f, -(float)DOCK_TEX_H, (float)DOCK_TEX_W,
+                           (float)DOCK_TEX_H, pad);
+    }
     return 0;
+}
+
+void paletteSetDock(PaletteState* st, int shown, int scrub) {
+    if (st == NULL) {
+        return;
+    }
+    st->dockShown = shown ? 1 : 0;
+    st->dockScrub = shown && scrub ? 1 : 0;
+}
+
+float paletteFaceVMin(const PaletteState* st) {
+    return (st != NULL && st->dockShown) ? -(float)DOCK_TEX_H / (float)PALETTE_TEX_H : 0.0f;
+}
+
+float paletteDockHeightM(const PaletteState* st) {
+    return paletteHeightM(st) * (float)DOCK_TEX_H / (float)PALETTE_TEX_H;
+}
+
+void paletteClassifyPoint(const PaletteState* st, float px, float py, int* outZone, int* outIdx) {
+    if (py < 0.0f && !(st != NULL && st->dockShown)) {
+        *outZone = PALETTE_HIT_DRAGBAR;
+        *outIdx = -1;
+        return;
+    }
+    classifyPointStrict(px, py, outZone, outIdx);
+}
+
+int paletteDockTrackPressAt(const PaletteState* st, float px, float py) {
+    if (st == NULL || !st->dockShown || !st->dockScrub) {
+        return 0;
+    }
+    // The track's own length and the thumb's radius past either end, like a row's slider
+    float y = py + (float)DOCK_TEX_H;
+    return (px >= (float)DOCK_TRACK_X0 - 24.0f && px <= (float)DOCK_TRACK_X1 + 24.0f
+            && y >= (float)DOCK_TRACK_BAND_Y0 && y <= (float)DOCK_TRACK_BAND_Y1) ? 1 : 0;
+}
+
+// The face's bounds in v, the dock's height over the top edge while it is up
+static int onFace(const PaletteState* st, float u, float v) {
+    return u >= 0.0f && u <= 1.0f && v >= paletteFaceVMin(st) && v <= 1.0f;
+}
+
+static float faceTopPx(const PaletteState* st) {
+    return paletteFaceVMin(st) * (float)PALETTE_TEX_H;
 }
 
 int paletteInsideReleaseLock(int zone, int idx, float px, float py) {
@@ -1995,7 +2076,7 @@ void paletteRayHit(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
     }
 
     // F2: Strict panel bounds — zero outer deadzone/snap band, zero sticky hover hysteresis.
-    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+    if (!onFace(st, u, v)) {
         st->hoverZone = PALETTE_HIT_NONE;
         st->hoverIndex = -1;
         return;
@@ -2040,8 +2121,9 @@ void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
     float palH = paletteHeightM(st);
     float u = 0.0f, v = 0.0f;
     if (!screenProject(aimPose, palettePose, palW, palH, 0.0f, 0, &u, &v)
-            || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
-        // F2: Strict [0..1] x [0..1] hit test — no 4 cm snap band, no 6 cm exit band, no 1.5 cm deadzone
+            || !onFace(st, u, v)) {
+        // F2: Strict [0..1] x [0..1] hit test (the dock's height over the top while it is up) —
+        // no 4 cm snap band, no 6 cm exit band, no 1.5 cm deadzone
         resetNearRayCursorOnly(st);
         return;
     }
@@ -2072,7 +2154,7 @@ void paletteNearRayStep(PaletteState* st, XrPosef palettePose, XrPosef aimPose,
                           0.0f, (float)PALETTE_TEX_W);
     float filtPy = clampf(euroFilter(&st->nearFilterPy, rawPy, dt,
                                      PALETTE_NEAR_1EURO_MIN_CUTOFF, PALETTE_NEAR_1EURO_BETA),
-                          0.0f, (float)PALETTE_TEX_H);
+                          faceTopPx(st), (float)PALETTE_TEX_H);
 
     float fu = filtPx / (float)PALETTE_TEX_W;
     float fv = filtPy / (float)PALETTE_TEX_H;
@@ -2116,7 +2198,7 @@ int paletteFadeOutBlocksClick(const PaletteState* st, XrPosef aimPose, int64_t n
                        0.0f, 0, &u, &v)) {
         return 0;
     }
-    return (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) ? 1 : 0;
+    return onFace(st, u, v);
 }
 
 int palettePokeStep(PaletteState* st, XrPosef palettePose, Vec3 tipPos, int tipValid,
@@ -2291,6 +2373,10 @@ int paletteShowLayer(int localMedia, int paletteVisible, int paletteArtReady, fl
     return localMedia && paletteVisible && paletteArtReady && alpha > 0.001f ? 1 : 0;
 }
 
+int paletteShowDock(int paletteLayerShown, int dockArtReady, int dockChainMade) {
+    return (paletteLayerShown && dockArtReady && dockChainMade) ? 1 : 0;
+}
+
 int paletteShowDimmerLayer(int localMedia, int roomOn, int passthrough,
                            int passthroughDim, int dimmerArtReady) {
     return (localMedia && !roomOn && passthrough && passthroughDim && dimmerArtReady) ? 1 : 0;
@@ -2391,6 +2477,9 @@ void paletteGluePreStep(PaletteState* st, PaletteSuppressLatch* latch,
         paletteOpenFromBar(st, in->headPose, in->handTracking, in->nowNs);
         out->hapticKind = PALETTE_HAPTIC_TICK;
     }
+    if (in->summonRequested && paletteSummon(st, in->headPose, in->handTracking, in->nowNs)) {
+        out->hapticKind = PALETTE_HAPTIC_TICK;
+    }
     if (in->pinToggleRequested) {
         paletteTogglePin(st, head, in->handTracking, in->nowNs);
         out->hapticKind = PALETTE_HAPTIC_TICK;
@@ -2489,7 +2578,7 @@ static int probeCandidateNearRay(const PaletteState* st, XrPosef palettePose,
     if (!screenProject(aimPose, palettePose, palW, palH, 0.0f, 0, &u, &v)) {
         return 0;
     }
-    return (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) ? 1 : 0;
+    return onFace(st, u, v);
 }
 
 int paletteGlueOutIsEdit(const PalettePostGlueOut* out) {
@@ -2563,12 +2652,16 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
             float filtPy = euroFilter(&st->nearFilterPy, rawPy, in->dt,
                                       PALETTE_NEAR_1EURO_MIN_CUTOFF, PALETTE_NEAR_1EURO_BETA);
             float cPx = clampf(filtPx, 0.0f, (float)PALETTE_TEX_W);
-            float cPy = clampf(filtPy, 0.0f, (float)PALETTE_TEX_H);
+            // The dock's track keeps to the dock, whose points are the ones above the top
+            // edge, so Java goes on reading the drag as the track's wherever the ray goes
+            int onDock = st->sliderOnDock && st->dockShown;
+            float cPy = onDock ? clampf(filtPy, -(float)DOCK_TEX_H, -1.0f)
+                               : clampf(filtPy, 0.0f, (float)PALETTE_TEX_H);
             float cu = cPx / (float)PALETTE_TEX_W;
             float cv = cPy / (float)PALETTE_TEX_H;
-            out->hit.zone = PALETTE_HIT_ROW;
-            out->hit.index = st->hoverIndex;
-            out->hit.rowAdjustable = 1;
+            out->hit.zone = onDock ? PALETTE_HIT_DOCK : PALETTE_HIT_ROW;
+            out->hit.index = onDock ? -1 : st->hoverIndex;
+            out->hit.rowAdjustable = onDock ? 0 : 1;
             out->hit.nearRay = st->nearRayActive;
             out->hit.u = cu;
             out->hit.v = cv;
@@ -2577,7 +2670,8 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
             out->hit.px = cPx;
             out->hit.py = cPy;
             out->clickState = 2;
-            out->valueEditHint = 1;
+            // Seeking is no edit of the palette's settings
+            out->valueEditHint = onDock ? 0 : 1;
             out->claimed = 1;
             out->claimedHand = sh;
             out->claimedHover = HOVER_PALETTE;
@@ -2588,6 +2682,7 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
         }
         out->nextSliderDragging = 0;
         out->nextSliderHand = -1;
+        st->sliderOnDock = 0;
     }
 
     if (!in->renderPose.inputAllowed || in->screenAdjustActive || in->grabMode != 0) {
@@ -2772,7 +2867,8 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
                     if (!st->prevHitOnPanel) {
                         out->hapticKind = paletteMergeHaptic(out->hapticKind, PALETTE_HAPTIC_LAND);
                     }
-                    else if ((hit.zone == PALETTE_HIT_ROW || hit.zone == PALETTE_HIT_TAB || hit.zone == PALETTE_HIT_PIN)
+                    else if ((hit.zone == PALETTE_HIT_ROW || hit.zone == PALETTE_HIT_TAB
+                              || hit.zone == PALETTE_HIT_PIN || hit.zone == PALETTE_HIT_DOCK)
                              && (hit.zone != st->prevTargetZone || hit.index != st->prevTargetIndex)) {
                         out->hapticKind = paletteMergeHaptic(out->hapticKind, PALETTE_HAPTIC_ROW);
                     }
@@ -2817,9 +2913,14 @@ void paletteGluePostStep(PaletteState* st, const PalettePostGlueIn* in, PaletteP
 
                         int isSlider = !in->handTracking && pressZone == PALETTE_HIT_ROW
                                 && isSliderPressAt(in->activeRowMask, pressIdx, pressPx);
+                        // The dock's seek track takes hold like a slider, the press itself
+                        // where the scrub starts; a tracked hand's pinch is a tap to seek
+                        int isDockScrub = !in->handTracking && pressZone == PALETTE_HIT_DOCK
+                                && paletteDockTrackPressAt(st, pressPx, pressPy);
 
-                        if (isSlider) {
+                        if (isSlider || isDockScrub) {
                             st->hoverIndex = pressIdx;
+                            st->sliderOnDock = isDockScrub;
                             out->clickState = 1;
                             out->clickPx = pressPx;
                             out->clickPy = pressPy;

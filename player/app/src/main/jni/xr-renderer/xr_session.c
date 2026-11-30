@@ -933,6 +933,7 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     destroyArtSwapchain(ctx, &ctx->overlaySwapchain, &ctx->overlayImages);
     destroyArtSwapchain(ctx, &ctx->transportSwapchain, &ctx->transportImages);
     destroyArtSwapchain(ctx, &ctx->paletteSwapchain, &ctx->paletteImages);
+    destroyArtSwapchain(ctx, &ctx->dockSwapchain, &ctx->dockImages);
     destroyArtSwapchain(ctx, &ctx->dimmerSwapchain, &ctx->dimmerImages);
     destroyArtSwapchain(ctx, &ctx->groundSwapchain, &ctx->groundImages);
     destroyArtSwapchain(ctx, &ctx->subtitleSwapchain, &ctx->subtitleImages);

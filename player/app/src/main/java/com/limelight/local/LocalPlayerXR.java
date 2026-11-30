@@ -91,6 +91,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
@@ -218,6 +219,30 @@ public class LocalPlayerXR extends Activity
     private boolean activeSubtitleIsUnsupportedOnWorker;
     private boolean barScrubbing;
     private float barScrubFraction = Float.NaN;
+    // ---- round the viewer the bar's controls on the palette's dock (TransportDock) ----
+    // Main thread: the art, a drag of its track, and what was last posted
+    private TransportDock dock;
+    private boolean dockScrubbing;
+    private float dockScrubFraction = Float.NaN;
+    private boolean dockPrimed;
+    private boolean dockForce;
+    private long dockDrawKey;
+    private boolean dockLastOpen;
+    private boolean dockErrorSummoned;
+    private boolean dockLastPlayWhenReady;
+    // The pointer on the dock in its own texels (NaN off it), written by the render thread
+    private volatile float dockHoverX = Float.NaN;
+    private volatile float dockHoverY = Float.NaN;
+    // Render thread only: the last point published, and a track press held
+    private float rtDockHoverX = Float.NaN;
+    private float rtDockHoverY = Float.NaN;
+    private boolean rtDockScrub;
+    private float rtDockLastX = Float.NaN;
+    private final AtomicBoolean dockRedrawPending = new AtomicBoolean();
+    private final Runnable dockRedrawTask = () -> {
+        dockRedrawPending.set(false);
+        drawDock();
+    };
     private int lastPaletteRowMask = -1;
     private int lastPaletteTabOnWorker = -1;
     private Tracks latestTracks = Tracks.EMPTY;
@@ -1833,7 +1858,32 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.imm_palette_screen_reason),
                 getString(R.string.imm_palette_environment_reason),
                 getString(R.string.imm_palette_danmaku_hidden),
-                getString(R.string.imm_toast_danmaku_hidden));
+                getString(R.string.imm_toast_danmaku_hidden),
+                buildComfortStrings());
+    }
+
+    private ImmersiveComfortStrings buildComfortStrings() {
+        return new ImmersiveComfortStrings(
+                getString(R.string.imm_comfort_tab),
+                getString(R.string.imm_comfort_row_ui_dist),
+                getString(R.string.imm_comfort_row_parallax),
+                getString(R.string.imm_comfort_row_vertical),
+                getString(R.string.imm_comfort_row_pitch),
+                getString(R.string.imm_comfort_row_roll),
+                getString(R.string.imm_comfort_row_dim),
+                getString(R.string.imm_comfort_more),
+                getString(R.string.imm_comfort_back),
+                getString(R.string.imm_comfort_mono_reason),
+                getString(R.string.imm_comfort_none),
+                getString(R.string.imm_comfort_parallax_near),
+                getString(R.string.imm_comfort_parallax_far),
+                getString(R.string.imm_comfort_vertical_up),
+                getString(R.string.imm_comfort_vertical_down),
+                getString(R.string.imm_comfort_pitch_up),
+                getString(R.string.imm_comfort_pitch_down),
+                getString(R.string.imm_comfort_roll_cw),
+                getString(R.string.imm_comfort_roll_ccw),
+                getString(R.string.imm_comfort_dim_off));
     }
 
     // A notice now, or once the session is up to show it
@@ -2228,7 +2278,8 @@ public class LocalPlayerXR extends Activity
             main.post(() -> {
                 ExoPlayer p = player;
                 TransportBar b = bar;
-                if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()) {
+                if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()
+                        || docked()) {
                     return;
                 }
                 float x = b.texX(u, v);
@@ -2299,6 +2350,11 @@ public class LocalPlayerXR extends Activity
                     }
                 }
                 tickBar();
+                return;
+            }
+            if (docked()) {
+                // Round the viewer the bar is not drawn, its controls being on the palette's
+                // dock: a press into the picture is none of the bar's
                 return;
             }
             if (errored) {
@@ -2386,6 +2442,11 @@ public class LocalPlayerXR extends Activity
         }
         XrRenderer r = renderer;
         TransportBar b = bar;
+        // Round the viewer the bar's controls are on the palette's dock, the bar not drawn
+        boolean docked = r != null && r.isImmersiveDock();
+        if (r != null) {
+            tickDock(r, p, docked);
+        }
         if (r != null && b != null) {
             long since = System.currentTimeMillis() - pointerMovedMs;
             boolean showAdj = handTrackingModeUi;
@@ -2399,32 +2460,27 @@ public class LocalPlayerXR extends Activity
                 }
             }
             if (errored) {
-                // Held up: its retry and back are the way out, so it never gives way to the
-                // palette round the viewer
-                r.setTransportVisible(true, true);
-                float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
-                boolean primary = errorSwitchQuality || errorCanRetry;
-                boolean retryHot = primary && TransportBar.onErrorRetry(x);
-                boolean backHot = TransportBar.onErrorBack(x);
-                String msg = errorReason != null
-                        ? errorReason
-                        : getString(com.limelight.R.string.plugin_player_error_generic);
-                r.postTransport(b.drawError(
-                        msg,
-                        getString(errorSwitchQuality
-                                ? com.limelight.R.string.plugin_action_switch_quality
-                                : com.limelight.R.string.action_retry),
-                        getString(com.limelight.R.string.player_action_back),
-                        primary,
-                        retryHot,
-                        backHot));
+                // Held up: its retry and back are the way out (round the viewer the dock's)
+                r.setTransportVisible(true);
+                if (!docked) {
+                    float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
+                    boolean primary = errorSwitchQuality || errorCanRetry;
+                    boolean retryHot = primary && TransportBar.onErrorRetry(x);
+                    boolean backHot = TransportBar.onErrorBack(x);
+                    r.postTransport(b.drawError(
+                            errorMessage(),
+                            errorPrimaryLabel(),
+                            getString(com.limelight.R.string.player_action_back),
+                            primary,
+                            retryHot,
+                            backHot));
+                }
             } else if (screenAdjusting || dmZoneDragging) {
                 r.setTransportVisible(false);
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
-                // Paused it is held up, as the way back to playing
-                r.setTransportVisible(show, !on);
-                if (show) {
+                r.setTransportVisible(show);
+                if (show && !docked) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
                     boolean onAdj = !Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj);
@@ -2440,6 +2496,276 @@ public class LocalPlayerXR extends Activity
             }
         }
         main.postDelayed(barTick, BAR_TICK_MS);
+    }
+
+    private String errorMessage() {
+        return errorReason != null
+                ? errorReason
+                : getString(com.limelight.R.string.plugin_player_error_generic);
+    }
+
+    private String errorPrimaryLabel() {
+        return getString(errorSwitchQuality
+                ? com.limelight.R.string.plugin_action_switch_quality
+                : com.limelight.R.string.action_retry);
+    }
+
+    // Whether the bar's controls are on the palette's dock round the viewer (main thread)
+    private boolean docked() {
+        XrRenderer r = renderer;
+        return r != null && r.isImmersiveDock();
+    }
+
+    /**
+     * Round the viewer, each tick: the dock drawn (drawDock), the palette brought up by an
+     * error, whose way out is on the dock, and a pause with the palette away said, there being
+     * no bar to show it.
+     */
+    private void tickDock(XrRenderer r, ExoPlayer p, boolean docked) {
+        boolean pwr = p.getPlayWhenReady();
+        if (!errored) {
+            dockErrorSummoned = false;
+        }
+        if (!docked) {
+            // A new dock (a new session, or round the viewer again) is drawn afresh
+            dockPrimed = false;
+            dockLastPlayWhenReady = pwr;
+            if (dockScrubbing) {
+                endDockScrub(Float.NaN);
+            }
+            return;
+        }
+        if (errored && !dockErrorSummoned) {
+            dockErrorSummoned = true;
+            r.summonPalette();
+        }
+        if (dockLastPlayWhenReady && !pwr && !errored && ready && !paletteOpenUi
+                && p.getPlaybackState() != Player.STATE_ENDED) {
+            r.showNotice(getString(R.string.imm_notice_paused),
+                    getString(R.string.imm_notice_paused_sub));
+        }
+        dockLastPlayWhenReady = pwr;
+        drawDock();
+    }
+
+    /**
+     * Draws the dock and posts it, on the main thread: while the palette is up, once ahead so it
+     * is there the moment the palette comes, and afresh each time it opens. A sheet the same as
+     * the last one posted is not drawn again.
+     */
+    private void drawDock() {
+        XrRenderer r = renderer;
+        ExoPlayer p = player;
+        if (r == null || p == null || !r.isImmersiveDock()) {
+            return;
+        }
+        boolean open = paletteOpenUi;
+        if (open && !dockLastOpen) {
+            dockForce = true;
+        }
+        dockLastOpen = open;
+        if (dockPrimed && !open && !dockScrubbing && !dockForce) {
+            return;
+        }
+        TransportDock d = dock;
+        if (d == null) {
+            d = new TransportDock();
+            dock = d;
+        }
+        float hx = dockHoverX;
+        float hy = dockHoverY;
+        boolean primary = errorSwitchQuality || errorCanRetry;
+        int hot = TransportDock.hotAt(hx, hy, errored, primary);
+        long dur = duration();
+        boolean seekable = !errored && p.isCurrentMediaItemSeekable() && dur > 0;
+        if (dockScrubbing && !Float.isNaN(hx)) {
+            dockScrubFraction = TransportDock.scrubFraction(hx);
+        }
+        float scrub = dockScrubbing ? dockScrubFraction : Float.NaN;
+        float hover = !dockScrubbing && seekable && hot == TransportDock.HOT_TRACK
+                ? TransportDock.scrubFraction(hx) : Float.NaN;
+        boolean on = playing();
+        long pos = position();
+        String t = errored ? null : title();
+        long key = errored ? 1 : 2;
+        key = key * 31 + (on ? 1 : 0);
+        key = key * 31 + pos / 1000;
+        key = key * 31 + (dur > 0 ? pos * 896 / dur : 0);
+        key = key * 31 + dur / 1000;
+        key = key * 31 + (seekable ? 1 : 0);
+        key = key * 31 + hot;
+        key = key * 31 + (Float.isNaN(hover) ? -1 : Math.round(hover * 2000f));
+        key = key * 31 + (Float.isNaN(scrub) ? -1 : Math.round(scrub * 2000f));
+        key = key * 31 + (t != null ? t.hashCode() : 0);
+        key = key * 31 + (errored && errorReason != null ? errorReason.hashCode() : 0);
+        key = key * 31 + (primary ? 1 : 0) + (errorSwitchQuality ? 2 : 0);
+        if (dockPrimed && !dockForce && key == dockDrawKey) {
+            return;
+        }
+        ByteBuffer buf = errored
+                ? d.drawError(errorMessage(), errorPrimaryLabel(),
+                        getString(com.limelight.R.string.player_action_back), primary, hot)
+                : d.draw(on, pos, dur, seekable, hot, hover, scrub, t);
+        if (buf != null && r.postDock(buf, seekable)) {
+            dockPrimed = true;
+            dockForce = false;
+            dockDrawKey = key;
+        }
+    }
+
+    /**
+     * Render thread, each palette frame: a press on the dock (its points the palette's above
+     * the top edge) to the main thread, a track press held as a drag until it lets go, and the
+     * pointer on it for the highlight. A frame with nothing new compares and returns: no
+     * allocation, no post, no volatile write.
+     */
+    private void trackDockOnRenderThread(boolean open, float hoverX, float hoverY, int clickState) {
+        // On a flat screen the strip over the palette is its grab bar, none of the dock's
+        XrRenderer rr = renderer;
+        boolean on = open && rr != null && rr.isImmersiveDock()
+                && TransportDock.isPalettePoint(hoverX, hoverY);
+        float x = on ? hoverX : Float.NaN;
+        float y = on ? TransportDock.dockY(hoverY) : Float.NaN;
+        if (rtDockScrub && clickState != 2) {
+            // Let go (or a pinch, a tap, which is never held): it lands where it was
+            rtDockScrub = false;
+            final float endX = rtDockLastX;
+            main.post(() -> endDockScrub(endX));
+        }
+        if (clickState == 1 && on) {
+            final float px = x;
+            final float py = y;
+            if (TransportDock.onTrackBand(px, py)) {
+                rtDockScrub = true;
+                rtDockLastX = px;
+            }
+            main.post(() -> onDockPress(px, py));
+        } else if (rtDockScrub && on) {
+            rtDockLastX = x;
+        }
+        float step = rtDockScrub ? 2f : 6f;
+        boolean was = !Float.isNaN(rtDockHoverX);
+        if (on != was || (on && (Math.abs(x - rtDockHoverX) >= step
+                || Math.abs(y - rtDockHoverY) >= step))) {
+            rtDockHoverX = x;
+            rtDockHoverY = y;
+            dockHoverX = x;
+            dockHoverY = y;
+            if (dockRedrawPending.compareAndSet(false, true)) {
+                main.post(dockRedrawTask);
+            }
+        }
+    }
+
+    // A press on the dock, in its texels (main thread)
+    private void onDockPress(float x, float y) {
+        ExoPlayer p = player;
+        XrRenderer r = renderer;
+        if (p == null || r == null || !r.isImmersiveDock()) {
+            return;
+        }
+        pointerMovedMs = System.currentTimeMillis();
+        if (errored) {
+            boolean primary = errorSwitchQuality || errorCanRetry;
+            if (primary && TransportDock.onErrorRetry(x, y)) {
+                dockFeedback(r, true);
+                onErrorPrimary();
+            } else if (TransportDock.onErrorBack(x, y, primary)) {
+                dockFeedback(r, true);
+                finish();
+                return;
+            }
+            tickBar();
+            return;
+        }
+        int button = TransportDock.buttonAt(x, y);
+        if (button == TransportDock.HOT_PLAY) {
+            dockFeedback(r, true);
+            setPlaying(!playing());
+        } else if (button == TransportDock.HOT_BACK || button == TransportDock.HOT_FWD) {
+            boolean moved = seekBy(button == TransportDock.HOT_BACK ? -SEEK_STEP_MS : SEEK_STEP_MS);
+            dockFeedback(r, moved);
+        } else if (TransportDock.onTrackBand(x, y) && p.isCurrentMediaItemSeekable() && duration() > 0) {
+            // Held, it follows the pointer (drawDock); let go, it lands (endDockScrub)
+            dockScrubbing = true;
+            dockScrubFraction = TransportDock.scrubFraction(x);
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubStart();
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubStart();
+            }
+            r.triggerPaletteHaptic(XrShared.PALETTE_HAPTIC_TICK);
+        }
+        tickBar();
+    }
+
+    // A drag of the dock's track let go at dock x (NaN: where it last was), or called off
+    private void endDockScrub(float x) {
+        if (!dockScrubbing) {
+            return;
+        }
+        float f = Float.isNaN(x) ? dockScrubFraction : TransportDock.scrubFraction(x);
+        dockScrubbing = false;
+        dockScrubFraction = Float.NaN;
+        ExoPlayer p = player;
+        long d = duration();
+        if (p != null && !errored && !Float.isNaN(f) && d > 0 && p.isCurrentMediaItemSeekable()) {
+            long targetMs = (long) (f * d);
+            lastKnownPositionMs = targetMs;
+            p.seekTo(targetMs);
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubEnd(targetMs);
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubEnd(targetMs);
+            }
+        } else {
+            if (danmakuBridge != null) {
+                danmakuBridge.onScrubEnd(null);
+            }
+            if (subtitleBridge != null) {
+                subtitleBridge.onScrubEnd(null);
+            }
+        }
+        if (p != null) {
+            tickBar();
+        }
+    }
+
+    private static void dockFeedback(XrRenderer r, boolean done) {
+        r.triggerPaletteHaptic(done ? XrShared.PALETTE_HAPTIC_TICK : XrShared.PALETTE_HAPTIC_LIMIT);
+        if (done) {
+            r.playClickSound();
+        }
+    }
+
+    /**
+     * Back or on by deltaMs, held a second short of the end, the danmaku and subtitles told;
+     * false where there is nothing to seek.
+     */
+    private boolean seekBy(long deltaMs) {
+        ExoPlayer p = player;
+        if (p == null || errored || !p.isCurrentMediaItemSeekable()) {
+            return false;
+        }
+        long to = position() + deltaMs;
+        long d = duration();
+        if (d > 1000) {
+            to = Math.min(d - 1000, to);
+        }
+        long clamped = Math.max(0, to);
+        lastKnownPositionMs = clamped;
+        p.seekTo(clamped);
+        if (danmakuBridge != null) {
+            danmakuBridge.onUserSeek(clamped);
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onUserSeek(clamped);
+        }
+        pointerMovedMs = System.currentTimeMillis();
+        tickBar();
+        return true;
     }
 
     @Override
@@ -2506,27 +2832,9 @@ public class LocalPlayerXR extends Activity
             return;
         }
         main.post(() -> {
-            ExoPlayer p = player;
-            XrRenderer r = renderer;
-            if (p == null || r == null || errored || !p.isCurrentMediaItemSeekable()) {
-                return;
+            if (renderer != null) {
+                seekBy((long) deltaSec * 1000L);
             }
-            long to = position() + (long) deltaSec * 1000L;
-            long d = duration();
-            if (d > 1000) {
-                to = Math.min(d - 1000, to);
-            }
-            long clamped = Math.max(0, to);
-            lastKnownPositionMs = clamped;
-            p.seekTo(clamped);
-            if (danmakuBridge != null) {
-                danmakuBridge.onUserSeek(clamped);
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onUserSeek(clamped);
-            }
-            pointerMovedMs = System.currentTimeMillis();
-            tickBar();
         });
     }
 
@@ -2788,6 +3096,7 @@ public class LocalPlayerXR extends Activity
             handTrackingModeUi = handTrackingMode;
             main.post(this::tickBar);
         }
+        trackDockOnRenderThread(open, hoverX, hoverY, clickState);
         if (paletteWorkerClosed) {
             return;
         }
@@ -2898,9 +3207,14 @@ public class LocalPlayerXR extends Activity
         boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
                 || res.getScreenChanged() || res.getEnvironmentChanged()
                 || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
-                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged();
+                || res.getSubtitleTrackChanged() || res.getAudioTrackChanged()
+                || res.getImmersiveComfortChanged();
         if (editedNow) {
             r.markPaletteEdited();
+        }
+        if (res.getImmersiveComfortChanged()) {
+            // Under the slider: the picture moves as it does
+            applyImmersiveComfortOnWorker(r);
         }
 
         if (res.getStereoChanged() || res.getSourceFormatChanged()) {
@@ -3736,6 +4050,7 @@ public class LocalPlayerXR extends Activity
         ImmersiveMode mode = palette.immersiveMode();
         // 显示方式: the headset's sphere or ours, before the mode it is for
         r.setImmersiveOwnPass(palette.getGlobal().getImmersiveOwnPass());
+        applyImmersiveComfortOnWorker(r);
         r.setImmersiveMode(mode.getProjection(), mode.getLayout().getNativeCode());
         if (pictureShapeKnown) {
             // After the mode, so the picture never shows the old way first
@@ -3746,6 +4061,19 @@ public class LocalPlayerXR extends Activity
         if (dm != null) {
             dm.setImmersiveSuspended(mode.isImmersive());
         }
+    }
+
+    /**
+     * The 舒适 tab's values (ImmersiveComfort.kt) to the renderer, taken from its next frame and
+     * kept there for a session that starts later.
+     */
+    private void applyImmersiveComfortOnWorker(XrRenderer r) {
+        if (palette == null) {
+            return;
+        }
+        ImmersiveComfortSettings k = palette.getGlobal().getImmersiveComfort();
+        r.setImmersiveComfort(k.getUiDistM(), k.getParallaxDeg(), k.getVerticalDeg(),
+                k.getPitchDeg(), k.getRollDeg(), k.getDimPct());
     }
 
     private void redrawPaletteOnWorker(XrRenderer r) {
@@ -4161,6 +4489,11 @@ public class LocalPlayerXR extends Activity
         bar = null;
         if (b != null) {
             b.release();
+        }
+        TransportDock dk = dock;
+        dock = null;
+        if (dk != null) {
+            dk.release();
         }
 
         globalPaletteStore = null;

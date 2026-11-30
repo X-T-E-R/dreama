@@ -23,6 +23,34 @@
     <string name="imm_palette_danmaku_hidden">全景片不显示弹幕 · 这里的设置对所有片子生效</string>
     <string name="imm_toast_danmaku_hidden">全景片不显示弹幕</string>
 
+    <!-- Palette, the 舒适 tab in the 屏幕 tab's place while the picture is round the viewer: what
+         each viewer sets for their own eyes (ImmersiveComfort.kt). %s is the amount, with its unit -->
+    <string name="imm_comfort_tab">舒适</string>
+    <string name="imm_comfort_row_ui_dist">字幕距离</string>
+    <string name="imm_comfort_row_parallax">画面远近</string>
+    <string name="imm_comfort_row_vertical">上下对齐</string>
+    <string name="imm_comfort_row_pitch">画面高低</string>
+    <string name="imm_comfort_row_roll">画面倾斜</string>
+    <string name="imm_comfort_row_dim">操作时变暗</string>
+    <string name="imm_comfort_more">更多：高低 · 倾斜 · 变暗</string>
+    <string name="imm_comfort_back">返回</string>
+    <string name="imm_comfort_mono_reason">单眼片源两眼看到同一幅画，无需调整</string>
+    <string name="imm_comfort_none">原样</string>
+    <string name="imm_comfort_parallax_near">拉近 %s</string>
+    <string name="imm_comfort_parallax_far">推远 %s</string>
+    <string name="imm_comfort_vertical_up">右眼上移 %s</string>
+    <string name="imm_comfort_vertical_down">右眼下移 %s</string>
+    <string name="imm_comfort_pitch_up">抬高 %s</string>
+    <string name="imm_comfort_pitch_down">降低 %s</string>
+    <string name="imm_comfort_roll_cw">顺时针 %s</string>
+    <string name="imm_comfort_roll_ccw">逆时针 %s</string>
+    <string name="imm_comfort_dim_off">不变暗</string>
+
+    <!-- Round the viewer the bar's controls are on the palette's dock: a pause with the palette
+         away says so, and how to bring them -->
+    <string name="imm_notice_paused">已暂停</string>
+    <string name="imm_notice_paused_sub">扣扳机或捏合手指，打开播放控制</string>
+
     <!-- Notice as 自动 puts a video round the viewer; the sub line says how to bring it to the front -->
     <string name="imm_notice_title_180">按 180° 全景播放</string>
     <string name="imm_notice_title_360">按 360° 全景播放</string>

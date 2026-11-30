@@ -167,6 +167,9 @@
 #define PALETTE_HIT_DRAGBAR   4
 #define PALETTE_HIT_ROW       5
 #define PALETTE_HIT_OTHER     6
+// The transport's dock over the palette's top edge round the viewer, py
+// from -DOCK_TEX_H to 0 (paletteSetDock)
+#define PALETTE_HIT_DOCK      7
 
 // Palette animation modes
 #define PALETTE_ANIM_NONE          0
@@ -347,6 +350,14 @@ typedef struct {
     float pressLockPx;
     float pressLockPy;
 
+    // The transport's dock over the top edge, this frame (paletteSetDock):
+    // whether it is up, so the face reaches DOCK_TEX_H texels higher, and
+    // whether a press on its track drags it; and whether the slider drag
+    // going on is that track's rather than a row's
+    int dockShown;
+    int dockScrub;
+    int sliderOnDock;
+
     // Fingertip / debug-controller direct poke state & dedicated lookback ring (P2/Q2)
     int pokeActive;
     int pokePressed;
@@ -508,6 +519,12 @@ int paletteTrackMountTrigger(PaletteState* st, int handVisible, int rawMountTrig
 void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
                          int gripValid, int handTracking, int64_t nowNs);
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
+// Round the viewer, where the bar's controls are on the palette: a press with
+// nothing up brings it in front, as from the bar, but never shuts it, the
+// bar's palette button toggling where this only opens. Shut, on the hand, or
+// pinned out of the way it comes in front (1); already there, or flying
+// there, it stays (0).
+int paletteSummon(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t nowNs);
 void paletteClose(PaletteState* st, int64_t nowNs);
 // F1 ≡ short press:
@@ -564,6 +581,23 @@ void paletteLookbackSample(const PaletteState* st, int64_t nowNs, int64_t lookba
 // Checks whether a point (px, py) stays within the pressed target expanded by 32 texel (0.6 cm)
 int paletteInsideReleaseLock(int zone, int idx, float px, float py);
 
+// Round the viewer, each frame ahead of the glue: whether the transport's
+// dock is up over the palette's top edge (its face then reaches up to
+// py = -DOCK_TEX_H, PALETTE_HIT_DOCK), and whether a press on its seek track
+// takes hold and drags like a slider rather than clicking on release
+void paletteSetDock(PaletteState* st, int shown, int scrub);
+// The face's top and bottom in the palette's v (0 at its top edge, 1 at the
+// bottom): above 0 by the dock's height while it is up
+float paletteFaceVMin(const PaletteState* st);
+// The dock's height in the palette's metres at its present size
+float paletteDockHeightM(const PaletteState* st);
+// Where a point lands in texels, zone and index, as every hit test here
+// classifies it (tabs, pin, top bar, rows, the dock above)
+void paletteClassifyPoint(const PaletteState* st, float px, float py, int* outZone, int* outIdx);
+// Whether a press at (px, py) on the dock is on its seek track while it can
+// be dragged
+int paletteDockTrackPressAt(const PaletteState* st, float px, float py);
+
 // Checks whether a trigger click within 300 ms of fade-out start lands over the last palette pose
 int paletteFadeOutBlocksClick(const PaletteState* st, XrPosef aimPose, int64_t nowNs);
 
@@ -579,6 +613,9 @@ int paletteHandRowDragStep(PaletteState* st, int pinchingOnRow, int rowIdx,
 
 // Predicate matching xr_layers.c single-layer submission
 int paletteShowLayer(int localMedia, int paletteVisible, int paletteArtReady, float alpha);
+// The transport's dock over the palette round the viewer goes up with the
+// palette's own layer, once its first sheet is in a chain made for it
+int paletteShowDock(int paletteLayerShown, int dockArtReady, int dockChainMade);
 
 // Predicate matching xr_layers.c passthrough dimmer submission (strictly localMedia only)
 int paletteShowDimmerLayer(int localMedia, int roomOn, int passthrough,
@@ -640,6 +677,8 @@ typedef struct {
     int64_t nowNs;
     int closeRequested;
     int barOpenRequested;
+    // paletteSummon: the immersive summon press, which opens and never shuts
+    int summonRequested;
     int pinToggleRequested;
     int rawTriggerDown[2];
     float rawTriggerVal[2];
