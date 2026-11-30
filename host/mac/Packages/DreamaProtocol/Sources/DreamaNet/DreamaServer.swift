@@ -1,0 +1,619 @@
+import DreamaProtocol
+import Foundation
+import Network
+
+public enum DreamaServerError: Error, LocalizedError {
+    case listenerFailed(String)
+    case alreadyStarted
+
+    public var errorDescription: String? {
+        switch self {
+        case let .listenerFailed(m): return "control listener failed: \(m)"
+        case .alreadyStarted: return "server already started"
+        }
+    }
+}
+
+/// Dreama Host server: TLS control channel, pairing, one stream at a time, UDP media.
+///
+/// Threading: all state lives on a private serial queue (`dreama.server`); the media plane of the
+/// active stream on its own serial queue (`dreama.server.media`); delegate callbacks on
+/// `delegateQueue` (`dreama.server.delegate`). Public methods are thread-safe. `start()` blocks until
+/// the listener is bound (≤ 5 s) and must not be called from a delegate callback.
+public final class DreamaServer: @unchecked Sendable {
+    public weak var delegate: DreamaServerDelegate?
+    public let delegateQueue = DispatchQueue(label: "dreama.server.delegate")
+
+    public let configuration: ServerConfiguration
+    public let identity: HostIdentity
+    public let trustStore: TrustStore
+
+    private let queue = DispatchQueue(label: "dreama.server")
+    private let logger: DreamaLogger
+    private let clock: MonotonicClock
+
+    private var listener: NWListener?
+    private var boundPort: UInt16 = 0
+    private var tickTimer: DispatchSourceTimer?
+    private var running = false
+
+    private var peers: [Int: Peer] = [:]
+    private var nextPeerId = 1
+    private var rejecting = 0
+    private var rateLimiter = PairingRateLimiter()
+    private var stream: ActiveStream?
+    private var pendingStart: (peerId: Int, token: Int)?
+    private var nextToken = 1
+    private var status = HostStatusSnapshot()
+    private var lastStatusSentNs: UInt64 = 0
+
+    // The media session reference is read from any thread by submit*/sendBacklogNs.
+    private let mediaLock = NSLock()
+    private var media: HostMediaSession?
+
+    private final class Peer {
+        let id: Int
+        let conn: ControlConnection
+        let createdNs: UInt64
+        var readyNs: UInt64?
+        var lastRxNs: UInt64
+        var fingerprint = Data()
+        var fingerprintHex = ""
+        var helloDone = false
+        var deviceName = ""
+        var pairing: HostPairingSession?
+        init(id: Int, conn: ControlConnection, now: UInt64) {
+            self.id = id; self.conn = conn; createdNs = now; lastRxNs = now
+        }
+    }
+
+    private struct ActiveStream {
+        var peerId: Int
+        var sessionId: UInt32
+        var request: StartStreamRequest
+        var media: HostMediaSession
+    }
+
+    public init(configuration: ServerConfiguration) throws {
+        self.configuration = configuration
+        logger = configuration.logger
+        clock = configuration.clock
+        identity = try HostIdentity.loadOrCreate(stateDirectory: configuration.stateDirectory,
+                                                 commonName: configuration.hostName, logger: logger)
+        trustStore = try TrustStore(stateDirectory: configuration.stateDirectory)
+        logger.log(.info, "server", "host fp=\(identity.tls.shortFingerprint)")
+    }
+
+    deinit {
+        listener?.cancel()
+        tickTimer?.cancel()
+        media?.stop()
+    }
+
+    public var hostFingerprintHex: String { identity.tls.fingerprintHex }
+    public var hostId: String { identity.hostId }
+
+    /// The bound control port (valid after `start()`).
+    public var controlPort: UInt16 { queue.sync { boundPort } }
+
+    public func pairedDevices() -> [PairedDevice] { trustStore.list() }
+
+    /// Removes a paired headset; its open connections end with BYE(2) right away.
+    public func removePairedDevice(fingerprintHex: String) {
+        let fp = fingerprintHex.lowercased()
+        do { try trustStore.remove(fingerprintHex: fp) } catch {
+            logger.log(.error, "server", "cannot update paired devices: \(error.localizedDescription)")
+        }
+        queue.async { [self] in
+            for p in peers.values where p.fingerprintHex == fp {
+                logger.log(.info, "server", "dropping removed device fp=\(Fingerprint.short(fp))")
+                disconnect(p, .notPaired, "device removed")
+            }
+        }
+    }
+
+    /// Media counters of the active stream (nil when not streaming).
+    public func mediaStats() -> MediaStats? {
+        mediaLock.lock(); let m = media; mediaLock.unlock()
+        return m?.snapshot()
+    }
+
+    // MARK: Lifecycle
+
+    public func start() throws {
+        let result: Result<UInt16, Error> = queue.sync {
+            guard !running else { return .failure(DreamaServerError.alreadyStarted) }
+            return .success(0)
+        }
+        if case let .failure(e) = result { throw e }
+
+        var port = configuration.controlPort
+        if port != 0 && !Self.tcpPortIsFree(port) {
+            logger.log(.warning, "server", "port \(port) busy, using an ephemeral port")
+            port = 0
+        }
+        do {
+            try startListener(port: port)
+        } catch {
+            guard port != 0 else { throw error }
+            logger.log(.warning, "server", "port \(port) unavailable (\(error.localizedDescription)), using an ephemeral port")
+            try startListener(port: 0)
+        }
+        queue.sync {
+            running = true
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(10))
+            t.setEventHandler { [weak self] in self?.tick() }
+            tickTimer = t
+            t.resume()
+        }
+        logger.log(.info, "server", "listening on port \(controlPort)")
+    }
+
+    private func startListener(port: UInt16) throws {
+        let params = TLSSetup.serverParameters(identity: identity.tls, queue: queue)
+        let nwPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
+        let l: NWListener
+        do { l = try NWListener(using: params, on: nwPort) } catch {
+            throw DreamaServerError.listenerFailed(error.localizedDescription)
+        }
+        if configuration.advertise {
+            var txt = NWTXTRecord()
+            txt["v"] = "1"
+            txt["id"] = identity.hostId
+            txt["name"] = String(configuration.hostName.prefix(200))
+            txt["fp"] = Fingerprint.short(identity.tls.fingerprint)
+            l.service = NWListener.Service(name: configuration.hostName, type: DreamaConstants.serviceType,
+                                           domain: nil, txtRecord: txt)
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var outcome: Result<UInt16, Error>?
+        l.stateUpdateHandler = { [weak self, weak l] state in
+            switch state {
+            case .ready:
+                if outcome == nil { outcome = .success(l?.port?.rawValue ?? 0); sem.signal() }
+            case let .failed(err):
+                if outcome == nil { outcome = .failure(DreamaServerError.listenerFailed("\(err)")); sem.signal() }
+                else { self?.logger.log(.error, "server", "listener failed: \(err)") }
+            case let .waiting(err):
+                if outcome == nil { outcome = .failure(DreamaServerError.listenerFailed("\(err)")); sem.signal() }
+            default: break
+            }
+        }
+        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.start(queue: queue)
+        if sem.wait(timeout: .now() + 5) == .timedOut {
+            l.cancel()
+            throw DreamaServerError.listenerFailed("timeout")
+        }
+        switch queue.sync(execute: { outcome }) {
+        case let .success(p)?:
+            queue.sync { listener = l; boundPort = p }
+        case let .failure(e)?:
+            l.cancel()
+            throw e
+        case nil:
+            l.cancel()
+            throw DreamaServerError.listenerFailed("unknown")
+        }
+    }
+
+    /// True when nothing is bound to the TCP port (IPv4 or IPv6 wildcard).
+    static func tcpPortIsFree(_ port: UInt16) -> Bool {
+        let s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        guard s >= 0 else { return true }
+        defer { close(s) }
+        var off: Int32 = 0
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        addr.sin6_addr = in6addr_any
+        let r = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(s, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) } }
+        return r == 0
+    }
+
+    /// Ends every connection with BYE(4) and stops listening.
+    public func stop() {
+        queue.sync {
+            guard running else { return }
+            running = false
+            tickTimer?.cancel(); tickTimer = nil
+            listener?.cancel(); listener = nil
+            endStream(sendStop: nil, notify: .normal)
+            for p in peers.values {
+                p.pairing?.cancel()
+                p.conn.sendByeAndClose(.hostShutdown, "host stopping")
+            }
+        }
+    }
+
+    /// The user pressed "拒绝" on the pairing prompt.
+    public func rejectPendingPairing() {
+        queue.async { [self] in
+            for p in peers.values {
+                guard let s = p.pairing, let step = s.reject() else { continue }
+                apply(step, peer: p)
+            }
+        }
+    }
+
+    // MARK: Media plane (any thread, never blocks)
+
+    private var currentMedia: HostMediaSession? {
+        mediaLock.lock(); defer { mediaLock.unlock() }
+        return media
+    }
+
+    public func submitVideo(_ f: VideoFrameOut) { currentMedia?.submitVideo(f) }
+    public func submitDepth(_ d: DepthFrameOut) { currentMedia?.submitDepth(d) }
+    public func submitAudio(_ a: AudioPacketOut) { currentMedia?.submitAudio(a) }
+
+    /// Pacer backlog of the active stream; skip encoding the next frame when it exceeds a frame time.
+    public var sendBacklogNs: UInt64 { currentMedia?.backlogNs ?? 0 }
+
+    /// STATUS: sent to paired connections on change, and every 1 s to the streaming connection.
+    public func updateStatus(_ s: HostStatusSnapshot) {
+        queue.async { [self] in
+            guard s != status else { return }
+            status = s
+            for p in peers.values where p.helloDone && isPaired(p) { p.conn.send(.status(s)) }
+            lastStatusSentNs = clock.nowNs()
+        }
+    }
+
+    /// Ends the active stream from the Mac side (capture / encoder failure, user action).
+    public func stopStream(reason: StopReason) {
+        queue.async { [self] in endStream(sendStop: reason, notify: reason) }
+    }
+
+    // MARK: Connections
+
+    private func accept(_ c: NWConnection) {
+        let now = clock.nowNs()
+        let id = nextPeerId
+        nextPeerId += 1
+        let conn = ControlConnection(connection: c, queue: queue, id: id)
+        if peers.count >= DreamaConstants.maxControlConnections {
+            guard rejecting < DreamaConstants.maxControlConnections else { c.cancel(); return }
+            rejecting += 1
+            conn.onReady = { [weak conn] in conn?.sendByeAndClose(.tooManyConnections, "too many connections") }
+            conn.onClosed = { [weak self] _ in self?.rejecting -= 1 }
+            conn.start()
+            queue.asyncAfter(deadline: .now() + 5) { [weak conn] in conn?.close() }
+            return
+        }
+        let peer = Peer(id: id, conn: conn, now: now)
+        peers[id] = peer
+        conn.onReady = { [weak self, weak peer] in
+            guard let self, let peer else { return }
+            peer.readyNs = self.clock.nowNs()
+            peer.lastRxNs = peer.readyNs!
+            guard let der = conn.peerCertificateDER else {
+                self.disconnect(peer, .notPaired, "client certificate required")
+                return
+            }
+            peer.fingerprint = TLSIdentity.fingerprint(ofDER: der)
+            peer.fingerprintHex = Hex.encode(peer.fingerprint)
+            self.logger.log(.info, "server", "connection \(id) fp=\(Fingerprint.short(peer.fingerprint))")
+        }
+        conn.onMessage = { [weak self, weak peer] m in
+            guard let self, let peer else { return }
+            self.handle(m, from: peer)
+        }
+        conn.onProtocolError = { [weak self, weak peer] why in
+            guard let self, let peer else { return }
+            self.logger.log(.warning, "server", "connection \(id) protocol error: \(why)")
+            self.disconnect(peer, .protocolError, "protocol error")
+        }
+        conn.onClosed = { [weak self] _ in self?.peerClosed(id) }
+        conn.start()
+    }
+
+    private func isPaired(_ p: Peer) -> Bool {
+        !p.fingerprintHex.isEmpty && trustStore.contains(fingerprintHex: p.fingerprintHex)
+    }
+
+    private func disconnect(_ p: Peer, _ reason: ByeReason, _ message: String) {
+        p.conn.sendByeAndClose(reason, message)
+        peerClosed(p.id)
+    }
+
+    private func peerClosed(_ id: Int) {
+        guard let p = peers.removeValue(forKey: id) else { return }
+        if let s = p.pairing, !s.isFinished {
+            s.cancel()
+            notifyPairingEnded(.cancelled, nil)
+        }
+        p.pairing = nil
+        if pendingStart?.peerId == id { pendingStart = nil }
+        if stream?.peerId == id { endStream(sendStop: nil, notify: .normal) }
+        // A connection ending with BYE closes itself once the BYE is flushed; closing it here would drop it.
+        if !p.conn.closedForInput { p.conn.close() }
+        logger.log(.info, "server", "connection \(id) closed")
+    }
+
+    private func tick() {
+        let now = clock.nowNs()
+        for p in Array(peers.values) {
+            if p.readyNs == nil {
+                if now.since(p.createdNs) >= DreamaConstants.tlsHandshakeTimeoutNs {
+                    logger.log(.info, "server", "connection \(p.id) TLS handshake timeout")
+                    p.conn.close(); peerClosed(p.id)
+                }
+                continue
+            }
+            if !p.helloDone, let r = p.readyNs, now.since(r) >= DreamaConstants.helloTimeoutNs {
+                disconnect(p, .protocolError, "no HELLO")
+                continue
+            }
+            if now.since(p.lastRxNs) >= DreamaConstants.controlIdleTimeoutNs {
+                logger.log(.info, "server", "connection \(p.id) idle timeout")
+                disconnect(p, .normal, "control idle timeout")
+                continue
+            }
+            if let s = p.pairing, let step = s.tick(nowNs: now) { apply(step, peer: p) }
+        }
+        if let st = stream, let p = peers[st.peerId], now.since(lastStatusSentNs) >= 1_000_000_000 {
+            p.conn.send(.status(status))
+            lastStatusSentNs = now
+        }
+    }
+
+    // MARK: Control messages
+
+    private func handle(_ m: ControlMessage, from p: Peer) {
+        guard p.readyNs != nil else { return }
+        p.lastRxNs = clock.nowNs()
+        if !p.helloDone {
+            switch m {
+            case let .hello(h): handleHello(h, p)
+            case let .ping(ping): pong(ping, p)
+            case .bye: p.conn.close(); peerClosed(p.id)
+            case .unknown, .pong: break
+            default: disconnect(p, .protocolError, "expected HELLO")
+            }
+            return
+        }
+        switch m {
+        case .hello:
+            disconnect(p, .protocolError, "duplicate HELLO")
+        case let .ping(ping):
+            pong(ping, p)
+        case .pong, .unknown:
+            break
+        case .bye:
+            p.conn.close(); peerClosed(p.id)
+        case let .pairStart(name):
+            startPairing(p, deviceName: name.isEmpty ? p.deviceName : name)
+        case .pairCommitC, .pairRevealC, .pairDone:
+            guard let s = p.pairing else { disconnect(p, .protocolError, "no pairing in progress"); return }
+            apply(s.handle(m, nowNs: clock.nowNs()), peer: p)
+        case let .startStream(req):
+            guard requirePaired(p) else { return }
+            startStream(req, p)
+        case let .stopStream(reason):
+            guard requirePaired(p) else { return }
+            if stream?.peerId == p.id {
+                logger.log(.info, "server", "headset stopped the stream (\(reason))")
+                endStream(sendStop: nil, notify: .normal)
+            } else if pendingStart?.peerId == p.id {
+                pendingStart = nil
+            }
+        case let .setStreamParams(params):
+            guard requirePaired(p) else { return }
+            guard let st = stream, st.peerId == p.id else { return }
+            if params.maxBitrateKbps != 0 { st.media.setMaxBitrate(kbps: params.maxBitrateKbps) }
+            notifyDelegate { $1.server($0, paramsChanged: params) }
+        case let .requestKeyframe(r):
+            guard requirePaired(p) else { return }
+            guard let st = stream, st.peerId == p.id else { return }
+            st.media.handleKeyframeRequest(r)
+        case let .input(e):
+            guard requirePaired(p) else { return }
+            // Input only from the paired, streaming connection.
+            guard let st = stream, st.peerId == p.id else { return }
+            notifyDelegate { $1.server($0, input: e) }
+        case .helloAck, .pairReady, .pairCommitH, .pairRevealH, .pairResult, .streamStarted, .status:
+            disconnect(p, .protocolError, "unexpected \(m.name)")
+        }
+    }
+
+    private func requirePaired(_ p: Peer) -> Bool {
+        if isPaired(p) { return true }
+        disconnect(p, .notPaired, "not paired")
+        return false
+    }
+
+    private func pong(_ ping: PingMessage, _ p: Peer) {
+        let t1 = clock.nowNs()
+        p.conn.send(.pong(PongMessage(id: ping.id, t0: ping.t0, t1: t1, t2: clock.nowNs())))
+    }
+
+    private func handleHello(_ h: Hello, _ p: Peer) {
+        guard h.magic == DreamaConstants.magic else { disconnect(p, .protocolError, "bad magic"); return }
+        guard h.versionMin <= DreamaConstants.protocolVersion, h.versionMax >= DreamaConstants.protocolVersion else {
+            disconnect(p, .versionMismatch, "no common protocol version")
+            return
+        }
+        p.helloDone = true
+        p.deviceName = h.deviceName
+        let ack = HelloAck(version: DreamaConstants.protocolVersion, hostCaps: configuration.hostCaps, paired: isPaired(p),
+                           hostId: identity.hostId, hostName: configuration.hostName, hostVersion: configuration.hostVersion)
+        p.conn.send(.helloAck(ack))
+        if isPaired(p) { p.conn.send(.status(status)) }
+    }
+
+    // MARK: Pairing
+
+    private func startPairing(_ p: Peer, deviceName: String) {
+        let now = clock.nowNs()
+        if p.pairing != nil { disconnect(p, .protocolError, "pairing already in progress"); return }
+        if let retry = rateLimiter.retryAfterSec(nowNs: now) {
+            logger.log(.info, "server", "pairing rate limited")
+            p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: retry)))
+            return
+        }
+        if let other = peers.values.first(where: { $0.pairing != nil }), let s = other.pairing {
+            let left = UInt16(clamping: max(1, s.expiresAtNs.since(now) / 1_000_000_000))
+            p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: left)))
+            return
+        }
+        let pin = PairingPIN.generate(random: configuration.random)
+        let session = HostPairingSession(pin: pin, fpC: p.fingerprint, fpH: identity.tls.fingerprint, deviceName: deviceName,
+                                         nowNs: now, random: configuration.random)
+        p.pairing = session
+        p.conn.send(session.readyMessage)
+        logger.log(.info, "server", "pairing requested by fp=\(Fingerprint.short(p.fingerprint))")
+        let req = PairingRequest(deviceName: deviceName, pin: PairingPIN.format(pin),
+                                 expiresAt: Date().addingTimeInterval(TimeInterval(DreamaConstants.pinTimeoutSec)),
+                                 deviceFingerprintPrefix: Fingerprint.short(p.fingerprint))
+        notifyDelegate { $1.server($0, pairingRequested: req) }
+    }
+
+    private func apply(_ step: PairingStep, peer p: Peer) {
+        for m in step.send { p.conn.send(m) }
+        guard let outcome = step.outcome else { return }
+        let now = clock.nowNs()
+        let deviceName = p.pairing?.deviceName ?? p.deviceName
+        p.pairing = nil
+        switch outcome {
+        case .success:
+            let device = PairedDevice(fingerprintHex: p.fingerprintHex, name: deviceName, pairedAt: Date())
+            do { try trustStore.add(device) } catch {
+                logger.log(.error, "server", "cannot save paired device: \(error.localizedDescription)")
+            }
+            logger.log(.info, "server", "paired fp=\(device.shortFingerprint)")
+            notifyPairingEnded(.paired, device)
+        case let .failed(code):
+            logger.log(.info, "server", "pairing ended: \(code)")
+            switch code {
+            case .wrongPin:
+                rateLimiter.recordFailure(nowNs: now)
+                notifyPairingEnded(.wrongPin, nil)
+            case .timeout: notifyPairingEnded(.timedOut, nil)
+            case .rejected: notifyPairingEnded(.rejected, nil)
+            default: notifyPairingEnded(.cancelled, nil)
+            }
+            if step.close { disconnect(p, .normal, "pairing failed") }
+        case let .protocolViolation(why):
+            rateLimiter.recordFailure(nowNs: now)
+            logger.log(.warning, "server", "pairing protocol violation: \(why)")
+            notifyPairingEnded(.cancelled, nil)
+            disconnect(p, .protocolError, "pairing protocol error")
+        case .hostVerificationFailed:
+            disconnect(p, .protocolError, "pairing failed")
+        }
+    }
+
+    private func notifyPairingEnded(_ o: PairingOutcome, _ d: PairedDevice?) {
+        notifyDelegate { $1.server($0, pairingEnded: o, device: d) }
+    }
+
+    // MARK: Streams
+
+    private func startStream(_ req: StartStreamRequest, _ p: Peer) {
+        if let st = stream {
+            if st.peerId != p.id, let old = peers[st.peerId] {
+                old.conn.send(.stopStream(.replaced))
+                endStream(sendStop: nil, notify: .replaced)
+            } else {
+                endStream(sendStop: nil, notify: .normal)
+            }
+        }
+        let token = nextToken
+        nextToken += 1
+        let pid = p.id
+        pendingStart = (pid, token)
+        notifyDelegate { server, d in
+            d.server(server, startStream: req) { [weak server] result in
+                server?.queue.async { server?.finishStart(result, req: req, peerId: pid, token: token) }
+            }
+        }
+    }
+
+    private func finishStart(_ result: Result<StreamSetup, StreamStartError>, req: StartStreamRequest, peerId: Int, token: Int) {
+        guard let pending = pendingStart, pending.peerId == peerId, pending.token == token, let p = peers[peerId] else {
+            // Superseded or the headset left: tell the pipeline the stream it prepared is not running.
+            if case .success = result { notifyDelegate { $1.server($0, streamStopped: .normal) } }
+            return
+        }
+        pendingStart = nil
+        switch result {
+        case let .failure(err):
+            logger.log(.warning, "server", "stream start failed: \(err)")
+            p.conn.send(.stopStream(err.stopReason))
+        case let .success(setup):
+            var sid: UInt32 = 0
+            while sid == 0 { sid = configuration.random.bytes(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) } }
+            let key = configuration.random.bytes(32)
+            do {
+                let m = try HostMediaSession(sessionId: sid, key: key, port: configuration.mediaPort,
+                                             initialBitrateKbps: setup.initialBitrateKbps,
+                                             maxBitrateKbps: req.maxBitrateKbps == 0 ? setup.initialBitrateKbps : req.maxBitrateKbps,
+                                             clock: clock, logger: logger, conditioner: configuration.linkConditioner)
+                m.callbacks = mediaCallbacks(sessionId: sid)
+                m.start()
+                stream = ActiveStream(peerId: peerId, sessionId: sid, request: req, media: m)
+                mediaLock.lock(); media = m; mediaLock.unlock()
+                p.conn.send(.streamStarted(StreamStarted(sessionId: sid, udpPort: m.udpPort, mediaKey: key, setup: setup)))
+                p.conn.send(.status(status))
+                lastStatusSentNs = clock.nowNs()
+                logger.log(.info, "server", "stream started \(setup.width)x\(setup.height)@\(setup.fps) udp=\(m.udpPort)")
+            } catch {
+                logger.log(.error, "server", "cannot open media socket: \(error)")
+                p.conn.send(.stopStream(.encodeFailed))
+                notifyDelegate { $1.server($0, streamStopped: .encodeFailed) }
+            }
+        }
+    }
+
+    private func mediaCallbacks(sessionId sid: UInt32) -> HostMediaSession.Callbacks {
+        var cb = HostMediaSession.Callbacks()
+        cb.paused = { [weak self] paused in
+            self?.queue.async {
+                guard let self, self.stream?.sessionId == sid else { return }
+                self.notifyDelegate { $1.server($0, streamPaused: paused) }
+            }
+        }
+        cb.timedOut = { [weak self] in
+            self?.queue.async {
+                guard let self, self.stream?.sessionId == sid else { return }
+                self.endStream(sendStop: .mediaTimeout, notify: .mediaTimeout)
+            }
+        }
+        cb.keyframeRequested = { [weak self] in
+            self?.queue.async {
+                guard let self, self.stream?.sessionId == sid else { return }
+                self.notifyDelegate { $1.serverKeyframeRequested($0) }
+            }
+        }
+        cb.bitrateChanged = { [weak self] kbps in
+            self?.queue.async {
+                guard let self, self.stream?.sessionId == sid else { return }
+                self.notifyDelegate { $1.server($0, targetBitrateKbps: kbps) }
+            }
+        }
+        return cb
+    }
+
+    /// Tears down the active stream. `sendStop`: STOP_STREAM reason to send to the headset (nil = none).
+    private func endStream(sendStop: StopReason?, notify: StopReason) {
+        guard let st = stream else { return }
+        stream = nil
+        mediaLock.lock(); media = nil; mediaLock.unlock()
+        st.media.stop()
+        if let r = sendStop, let p = peers[st.peerId] { p.conn.send(.stopStream(r)) }
+        logger.log(.info, "server", "stream ended (\(notify))")
+        notifyDelegate { $1.server($0, streamStopped: notify) }
+    }
+
+    private func notifyDelegate(_ body: @escaping (DreamaServer, DreamaServerDelegate) -> Void) {
+        delegateQueue.async { [weak self] in
+            guard let self, let d = self.delegate else { return }
+            body(self, d)
+        }
+    }
+}

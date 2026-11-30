@@ -1,0 +1,256 @@
+@testable import DreamaProtocol
+import XCTest
+
+/// Random source returning scripted bytes first (then deterministic bytes).
+private final class ScriptedRandom: RandomSource {
+    var script: [Data]
+    let fallback = DeterministicRandom(seed: 1)
+    init(_ script: [Data]) { self.script = script }
+    func bytes(_ count: Int) -> Data { script.isEmpty ? fallback.bytes(count) : script.removeFirst() }
+}
+
+final class PairingTests: XCTestCase {
+    let fpC = Data(repeating: 0xc1, count: 32)
+    let fpH = Data(repeating: 0x4f, count: 32)
+    let fpEve = Data(repeating: 0xee, count: 32)
+    let t0: UInt64 = 1_000_000_000
+
+    struct Transcript {
+        var host: PairingStep.Outcome?
+        var client: PairingStep.Outcome?
+        var hostClose = false
+        var clientClose = false
+        var commitsSeenByHost = 0
+        var hostMessages: [ControlMessage] = []
+    }
+
+    /// Drives a host and a client session against each other (unchanged relay).
+    func run(host: HostPairingSession, client: ClientPairingSession, pin: UInt32?, nowNs: UInt64? = nil) -> Transcript {
+        let now = nowNs ?? t0
+        var t = Transcript()
+        _ = client.start(deviceName: "PICO 4")
+        XCTAssertEqual(client.handle(host.readyMessage), PairingStep())
+        XCTAssertTrue(client.isAwaitingPin)
+        let first = client.providePin(pin)
+        if let o = first.outcome { t.client = o; t.clientClose = first.close }
+        var toHost = first.send
+        var toClient: [ControlMessage] = []
+        while !toHost.isEmpty || !toClient.isEmpty {
+            if !toHost.isEmpty {
+                let m = toHost.removeFirst()
+                if case .pairCommitC = m { t.commitsSeenByHost += 1 }
+                guard t.host == nil else { continue }
+                let s = host.handle(m, nowNs: now)
+                t.hostMessages += s.send
+                toClient += s.send
+                if let o = s.outcome { t.host = o; t.hostClose = s.close }
+            } else {
+                let m = toClient.removeFirst()
+                guard t.client == nil else { continue }
+                let s = client.handle(m)
+                toHost += s.send
+                if let o = s.outcome { t.client = o; t.clientClose = s.close }
+            }
+        }
+        return t
+    }
+
+    func session(pin: UInt32, fpC: Data? = nil, fpH: Data? = nil, seed: UInt64 = 7) -> HostPairingSession {
+        HostPairingSession(pin: pin, fpC: fpC ?? self.fpC, fpH: fpH ?? self.fpH, deviceName: "PICO 4", nowNs: t0,
+                           random: DeterministicRandom(seed: seed))
+    }
+
+    func client(fpC: Data? = nil, fpH: Data? = nil, seed: UInt64 = 8) -> ClientPairingSession {
+        ClientPairingSession(fpC: fpC ?? self.fpC, fpH: fpH ?? self.fpH, random: DeterministicRandom(seed: seed))
+    }
+
+    func testSuccessfulPairingRunsTwentyRounds() {
+        for pin: UInt32 in [0, 1, 123_456, 999_999] {
+            let h = session(pin: pin)
+            let t = run(host: h, client: client(), pin: pin)
+            XCTAssertEqual(t.host, .success)
+            XCTAssertEqual(t.client, .success)
+            XCTAssertFalse(t.hostClose)
+            XCTAssertEqual(t.commitsSeenByHost, 20)
+            XCTAssertEqual(t.hostMessages.last, .pairResult(PairResult(result: .success)))
+            XCTAssertTrue(h.isFinished)
+        }
+        XCTAssertEqual(session(pin: 1).readyMessage, .pairReady(PairReady(digits: 6, timeoutSec: 120)))
+    }
+
+    func testWrongPinFailsAtFirstDifferingBit() {
+        let pin: UInt32 = 0b1011_0110_0000_1111_0101
+        for flip in [0, 3, 11, 19] {
+            let wrong = pin ^ (1 << UInt32(flip))
+            guard wrong < 1_000_000 else { continue }
+            let t = run(host: session(pin: pin), client: client(), pin: wrong)
+            XCTAssertEqual(t.host, .failed(.wrongPin))
+            XCTAssertTrue(t.hostClose, "wrong PIN closes the connection")
+            XCTAssertEqual(t.client, .failed(.wrongPin), "the client learns it from PAIR_RESULT(1)")
+            XCTAssertEqual(t.commitsSeenByHost, flip + 1, "host stops in the round of the first wrong bit")
+            XCTAssertEqual(t.hostMessages.last, .pairResult(PairResult(result: .wrongPin)))
+        }
+    }
+
+    func testOutOfOrderMessagesAreViolations() {
+        func isViolation(_ s: PairingStep) -> Bool {
+            if case .protocolViolation = s.outcome { return s.close }
+            return false
+        }
+        let commit = PairCommit(round: 0, commitment: Data(count: 32))
+        let reveal = PairReveal(round: 0, nonce: Data(count: 16))
+        XCTAssertTrue(isViolation(session(pin: 1).handle(.pairRevealC(reveal), nowNs: t0)), "reveal before commit")
+        XCTAssertTrue(isViolation(session(pin: 1).handle(.pairDone(1), nowNs: t0)), "done before 20 rounds")
+        XCTAssertTrue(isViolation(session(pin: 1).handle(.pairCommitC(PairCommit(round: 1, commitment: Data(count: 32))), nowNs: t0)))
+        XCTAssertTrue(isViolation(session(pin: 1).handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 31))), nowNs: t0)))
+        XCTAssertTrue(isViolation(session(pin: 1).handle(.startStream(StartStreamRequest()), nowNs: t0)))
+        let h = session(pin: 1)
+        XCTAssertEqual(h.handle(.pairCommitC(commit), nowNs: t0).send.count, 1)
+        XCTAssertTrue(isViolation(h.handle(.pairCommitC(commit), nowNs: t0)), "second commit in the same round")
+        XCTAssertTrue(isViolation(h.handle(.pairCommitC(commit), nowNs: t0)), "finished sessions reject everything")
+
+        // Client side.
+        let c = client()
+        XCTAssertTrue(isViolation(c.handle(.pairReady(PairReady()))), "PAIR_READY before PAIR_START")
+        let c2 = client()
+        _ = c2.start(deviceName: "x")
+        _ = c2.handle(.pairReady(PairReady()))
+        XCTAssertTrue(isViolation(c2.handle(.pairCommitH(commit))), "host commit before the PIN was entered")
+        let c3 = client()
+        _ = c3.start(deviceName: "x")
+        _ = c3.handle(.pairReady(PairReady()))
+        _ = c3.providePin(5)
+        XCTAssertTrue(isViolation(c3.handle(.pairResult(PairResult(result: .success)))), "early PAIR_RESULT(0)")
+        let c4 = client()
+        XCTAssertTrue(isViolation(c4.providePin(5)), "PIN without PAIR_READY")
+        let c5 = client()
+        _ = c5.start(deviceName: "x")
+        _ = c5.handle(.pairReady(PairReady()))
+        XCTAssertEqual(c5.providePin(nil), PairingStep(outcome: .failed(.rejected), close: true), "user cancelled")
+        let c6 = client()
+        _ = c6.start(deviceName: "x")
+        XCTAssertEqual(c6.handle(.pairResult(PairResult(result: .busy, retryAfterSec: 30))).outcome, .failed(.busy))
+    }
+
+    /// A relaying man in the middle terminates TLS on both sides, so the two ends see different
+    /// certificate fingerprints. Forwarding every message unchanged then fails in round 0 whatever the PIN.
+    func testRelayingMitmFailsInRoundZero() {
+        for seed in UInt64(1)...50 {
+            let pin = PairingPIN.generate(random: DeterministicRandom(seed: seed))
+            let host = session(pin: pin, fpC: fpEve, fpH: fpH, seed: seed)     // host sees Eve's client cert
+            let c = client(fpC: fpC, fpH: fpEve, seed: seed &+ 1000)           // headset sees Eve's host cert
+            let t = run(host: host, client: c, pin: pin)
+            XCTAssertEqual(t.host, .failed(.wrongPin), "seed \(seed)")
+            XCTAssertEqual(t.commitsSeenByHost, 1)
+            XCTAssertNotEqual(t.client, .success)
+        }
+    }
+
+    /// An active attacker posing as the host must commit to each PIN bit before the client reveals its own.
+    /// With a guessed PIN it is caught in the round of the first wrong bit, having learned only the bits
+    /// before it; only the correct guess succeeds.
+    func testGuessingAttackerOnlySucceedsWithTheRightPin() {
+        let rng = DeterministicRandom(seed: 42)
+        for trial in 0..<200 {
+            let pin = PairingPIN.generate(random: rng)
+            let guess = trial == 0 ? pin : PairingPIN.generate(random: rng)
+            let c = client(fpH: fpEve, seed: UInt64(trial))
+            _ = c.start(deviceName: "PICO 4")
+            _ = c.handle(.pairReady(PairReady()))
+            var step = c.providePin(pin)
+            var rounds = 0
+            var outcome: PairingStep.Outcome?
+            while outcome == nil {
+                guard case let .pairCommitC(cc)? = step.send.first else {
+                    if step.send.first == .pairDone(1) { step = c.handle(.pairResult(PairResult(result: .success))) }
+                    outcome = step.outcome
+                    break
+                }
+                rounds += 1
+                let i = Int(cc.round)
+                let nb = rng.bytes(16)
+                let ch = PairingCrypto.commitment(role: .host, nonce: nb, fpC: fpC, fpH: fpEve, round: UInt8(i),
+                                                  bit: PairingPIN.bit(guess, round: i))
+                step = c.handle(.pairCommitH(PairCommit(round: UInt8(i), commitment: ch)))
+                guard case .pairRevealC? = step.send.first else { return XCTFail("expected REVEAL_C") }
+                step = c.handle(.pairRevealH(PairReveal(round: UInt8(i), nonce: nb)))
+                outcome = step.outcome
+            }
+            if guess == pin {
+                XCTAssertEqual(outcome, .success)
+                XCTAssertEqual(rounds, 20)
+            } else {
+                XCTAssertEqual(outcome, .hostVerificationFailed)
+                let firstWrongBit = (pin ^ guess).trailingZeroBitCount
+                XCTAssertEqual(rounds, firstWrongBit + 1)
+            }
+        }
+    }
+
+    func testTimeoutRejectAndSingleUse() {
+        let h = session(pin: 111_111)
+        XCTAssertEqual(h.expiresAtNs, t0 + 120_000_000_000)
+        XCTAssertNil(h.tick(nowNs: t0 + 119_999_999_999))
+        let timeout = h.tick(nowNs: t0 + 120_000_000_000)
+        XCTAssertEqual(timeout?.outcome, .failed(.timeout))
+        XCTAssertEqual(timeout?.send, [.pairResult(PairResult(result: .timeout))])
+        XCTAssertNil(h.tick(nowNs: t0 + 200_000_000_000), "reported once")
+
+        // A message arriving after expiry also ends with result 2.
+        let h2 = session(pin: 111_111)
+        XCTAssertEqual(h2.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0 + 121_000_000_000).outcome,
+                       .failed(.timeout))
+
+        let h3 = session(pin: 111_111)
+        XCTAssertEqual(h3.reject(), PairingStep(send: [.pairResult(PairResult(result: .rejected))], outcome: .failed(.rejected)))
+        XCTAssertNil(h3.reject())
+
+        // Single use: a session that succeeded accepts nothing more, so the same PIN cannot pair twice.
+        let h4 = session(pin: 222_222)
+        XCTAssertEqual(run(host: h4, client: client(), pin: 222_222).host, .success)
+        let again = run(host: h4, client: client(seed: 99), pin: 222_222)
+        guard case .protocolViolation? = again.host else { return XCTFail("reuse must be refused") }
+        XCTAssertNotEqual(again.client, .success)
+    }
+
+    func testRateLimiterLocksAfterFiveFailuresInTenMinutes() {
+        var rl = PairingRateLimiter()
+        var t = t0
+        for _ in 0..<4 { rl.recordFailure(nowNs: t); t += 60_000_000_000 }
+        XCTAssertNil(rl.retryAfterSec(nowNs: t))
+        rl.recordFailure(nowNs: t)
+        XCTAssertEqual(rl.retryAfterSec(nowNs: t), 600)
+        XCTAssertEqual(rl.retryAfterSec(nowNs: t + 599_500_000_000), 1)
+        XCTAssertNil(rl.retryAfterSec(nowNs: t + 600_000_000_000))
+
+        // Failures spread over more than 10 minutes never lock.
+        var rl2 = PairingRateLimiter()
+        for i in 0..<20 { rl2.recordFailure(nowNs: t0 + UInt64(i) * 151_000_000_000) }
+        XCTAssertNil(rl2.retryAfterSec(nowNs: t0 + 20 * 151_000_000_000))
+    }
+
+    func testPinGenerationIsUniformAndRejectsTheBiasedTail() {
+        // 4 294 000 000 and above are rejected; the next value is used.
+        let r = ScriptedRandom([Data([0xff, 0xf1, 0x3d, 0x80]), Data([0xff, 0xff, 0xff, 0xff]), Data([0x00, 0x01, 0xe2, 0x40])])
+        XCTAssertEqual(PairingPIN.generate(random: r), 123_456)
+        XCTAssertTrue(r.script.isEmpty)
+        let r2 = ScriptedRandom([Data([0xff, 0xf1, 0x3d, 0x7f])]) // 4 293 999 999 is accepted
+        XCTAssertEqual(PairingPIN.generate(random: r2), 999_999)
+
+        // Chi-square on each of the six digit positions (9 degrees of freedom, p = 0.001 critical 27.9).
+        let rng = DeterministicRandom(seed: 2024)
+        let n = 100_000
+        var counts = [[Int]](repeating: [Int](repeating: 0, count: 10), count: 6)
+        for _ in 0..<n {
+            var p = Int(PairingPIN.generate(random: rng))
+            XCTAssertLessThan(p, 1_000_000)
+            for d in 0..<6 { counts[d][p % 10] += 1; p /= 10 }
+        }
+        let expected = Double(n) / 10
+        for d in 0..<6 {
+            let chi = counts[d].reduce(0.0) { $0 + pow(Double($1) - expected, 2) / expected }
+            XCTAssertLessThan(chi, 27.9, "digit \(d): \(counts[d])")
+        }
+        XCTAssertNotEqual(PairingPIN.generate(), PairingPIN.generate(), "system CSPRNG (fails with p = 1e-6)")
+    }
+}

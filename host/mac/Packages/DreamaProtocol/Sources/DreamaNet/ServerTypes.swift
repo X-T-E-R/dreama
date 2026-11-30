@@ -1,0 +1,144 @@
+@_exported import DreamaProtocol
+import Foundation
+
+/// Configuration of a `DreamaServer`.
+public struct ServerConfiguration {
+    public var controlPort: UInt16 = DreamaConstants.defaultControlPort
+    public var hostName: String
+    public var hostVersion: String
+    public var hostCaps: UInt32
+    public var stateDirectory: URL
+    public var advertise: Bool = true
+
+    // Additions beyond the facade contract (all optional):
+    /// Media UDP port; 0 = ephemeral (recommended).
+    public var mediaPort: UInt16 = 0
+    public var logger: DreamaLogger = NullLogger.shared
+    /// Clock of capture time stamps (CLOCK_UPTIME_RAW in production).
+    public var clock: MonotonicClock = UptimeRawClock.shared
+    /// Test hook: impairs outgoing media datagrams.
+    public var linkConditioner: LinkConditioner?
+    /// Randomness for PINs and pairing nonces (tests inject a deterministic source).
+    public var random: RandomSource = SecureRandomSource.shared
+
+    public init(hostName: String, hostVersion: String, hostCaps: UInt32, stateDirectory: URL,
+                controlPort: UInt16 = DreamaConstants.defaultControlPort, advertise: Bool = true) {
+        self.hostName = hostName; self.hostVersion = hostVersion; self.hostCaps = hostCaps
+        self.stateDirectory = stateDirectory; self.controlPort = controlPort; self.advertise = advertise
+    }
+}
+
+/// A pairing attempt waiting for the user to read the PIN off the Mac.
+public struct PairingRequest: Sendable {
+    public var deviceName: String
+    /// Six digits, e.g. "123456". Show it, never log it.
+    public var pin: String
+    public var expiresAt: Date
+    /// First 16 hex characters of the headset certificate fingerprint.
+    public var deviceFingerprintPrefix: String
+}
+
+public enum PairingOutcome: Equatable, Sendable {
+    case paired
+    case wrongPin
+    case timedOut
+    case rejected
+    /// The headset disconnected or violated the protocol before finishing.
+    case cancelled
+}
+
+public enum StreamStartError: Error, Equatable, Sendable {
+    case captureFailed
+    case encodeFailed
+    /// No acceptable codec / display, or the request is otherwise unusable.
+    case unsupported
+
+    /// The STOP_STREAM reason sent to the headset.
+    public var stopReason: StopReason {
+        switch self {
+        case .captureFailed: return .captureFailed
+        case .encodeFailed, .unsupported: return .encodeFailed
+        }
+    }
+}
+
+/// One encoded video access unit.
+public struct VideoFrameOut: Sendable {
+    public var frameId: UInt32
+    /// CLOCK_UPTIME_RAW nanoseconds of capture.
+    public var captureTimeNs: UInt64
+    public var isKeyframe: Bool
+    public var hasDepth: Bool
+    public var hasParameterSets: Bool
+    /// Annex B bytes.
+    public var data: Data
+
+    public init(frameId: UInt32, captureTimeNs: UInt64, isKeyframe: Bool, hasDepth: Bool, hasParameterSets: Bool, data: Data) {
+        self.frameId = frameId; self.captureTimeNs = captureTimeNs; self.isKeyframe = isKeyframe
+        self.hasDepth = hasDepth; self.hasParameterSets = hasParameterSets; self.data = data
+    }
+}
+
+/// One depth frame (spec "深度数据", including its 20-byte header).
+public struct DepthFrameOut: Sendable {
+    /// frameId of the video frame the depth was computed from.
+    public var frameId: UInt32
+    public var captureTimeNs: UInt64
+    /// Capture → depth done, microseconds.
+    public var hostDelayUs: UInt32
+    public var payload: Data
+
+    public init(frameId: UInt32, captureTimeNs: UInt64, hostDelayUs: UInt32, payload: Data) {
+        self.frameId = frameId; self.captureTimeNs = captureTimeNs; self.hostDelayUs = hostDelayUs; self.payload = payload
+    }
+}
+
+/// One encoded audio frame (the server assigns streamSeq).
+public struct AudioPacketOut: Sendable {
+    public var captureTimeNs: UInt64
+    public var samples: UInt16
+    public var data: Data
+
+    public init(captureTimeNs: UInt64, samples: UInt16, data: Data) {
+        self.captureTimeNs = captureTimeNs; self.samples = samples; self.data = data
+    }
+}
+
+/// Media-plane counters (snapshot).
+public struct MediaStats: Equatable, Sendable {
+    public var videoFramesSent: UInt64 = 0
+    public var videoFramesDropped: UInt64 = 0
+    public var depthFramesSent: UInt64 = 0
+    public var depthFramesReplaced: UInt64 = 0
+    public var audioPacketsSent: UInt64 = 0
+    public var audioPacketsDropped: UInt64 = 0
+    public var datagramsSent: UInt64 = 0
+    public var datagramsNoAddress: UInt64 = 0
+    public var retransmits: UInt64 = 0
+    public var nacksReceived: UInt64 = 0
+    public var feedbackReceived: UInt64 = 0
+    public var authFailures: UInt64 = 0
+    public var foreignDatagrams: UInt64 = 0
+    public var replays: UInt64 = 0
+    public var addressChanges: UInt64 = 0
+    public var targetBitrateKbps: UInt32 = 0
+    public var lastFeedback: FeedbackPacket?
+}
+
+public protocol DreamaServerDelegate: AnyObject {
+    /// All delegate methods are called on one private serial queue (`DreamaServer.delegateQueue`,
+    /// label "dreama.server.delegate"), never on the caller's thread and never concurrently.
+    func server(_ s: DreamaServer, pairingRequested r: PairingRequest)
+    func server(_ s: DreamaServer, pairingEnded outcome: PairingOutcome, device: PairedDevice?)
+    /// Call `respond` exactly once, from any thread.
+    func server(_ s: DreamaServer, startStream req: StartStreamRequest,
+                respond: @escaping (Result<StreamSetup, StreamStartError>) -> Void)
+    /// Called for every end of a stream (headset stop, replacement, media timeout, disconnect, or
+    /// `stopStream(reason:)`). Disconnects report `.normal`.
+    func server(_ s: DreamaServer, streamStopped reason: StopReason)
+    func server(_ s: DreamaServer, streamPaused paused: Bool)
+    func server(_ s: DreamaServer, paramsChanged p: StreamParams)
+    func serverKeyframeRequested(_ s: DreamaServer)
+    func server(_ s: DreamaServer, targetBitrateKbps kbps: UInt32)
+    func server(_ s: DreamaServer, input e: InputEvent)
+}
