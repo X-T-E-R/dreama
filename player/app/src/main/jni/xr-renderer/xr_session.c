@@ -1183,6 +1183,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     }
     atomic_init(&ctx->depthAlignedAppliedDelayNs, 0);
     atomic_init(&ctx->depthAlignedActiveFlag, 0);
+    atomic_init(&ctx->depthAlignedLiveGated, 0);
+    atomic_init(&ctx->depthAlignedGatingOn, 1);
+    atomic_init(&ctx->depthAlignedHoldBoundNs, 33000000LL);
+    atomic_init(&ctx->gatedShareLock, 0);
+    ctx->gatedLagShareCount = 0;
+    ctx->gatedStatsShareReady = 0;
+    for (int i = 0; i < DEPTH_ALIGN_RING_SLOTS; i++) {
+        atomic_init(&ctx->alignSlotOwnerSeq[i], 0);
+    }
     atomic_init(&ctx->depthAlignResetSeq, 0);
     atomic_init(&ctx->depthLastInferNs, 0);
     atomic_init(&ctx->depthInferSeq, 0);

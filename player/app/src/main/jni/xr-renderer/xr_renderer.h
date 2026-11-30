@@ -900,6 +900,23 @@ typedef struct XrCtx {
     atomic_uint depthAlignedSpeedBits;
     atomic_llong depthAlignedAppliedDelayNs;
     atomic_int depthAlignedActiveFlag;
+    // Live depth-gated ring (Dreama Host only, off otherwise): Java turns the
+    // mode on before the depth thread starts, then drives gating and the hold
+    // bound; the render thread hands lag samples and 5 s windows back under
+    // gatedShareLock (a spin lock, held for a copy).
+    atomic_int depthAlignedLiveGated;
+    atomic_int depthAlignedGatingOn;
+    atomic_llong depthAlignedHoldBoundNs;
+    atomic_int gatedShareLock;
+    int64_t gatedLagShare[DEPTH_ALIGN_GATED_LAG_SAMPLES];
+    int gatedLagShareCount;
+    DepthAlignStats gatedStatsShare;
+    int64_t gatedStatsShareHoldEwmaNs;
+    int64_t gatedStatsShareBoundNs;
+    int gatedStatsShareReady;
+    // Frame each ring slot holds (set at gated ingest), so a late depth upload
+    // never lands on a slot a newer frame has taken over
+    _Atomic uint64_t alignSlotOwnerSeq[DEPTH_ALIGN_RING_SLOTS];
     atomic_uint depthAlignResetSeq;
     uint32_t depthAlignResetSeen;
     atomic_llong depthLastInferNs;
@@ -2441,6 +2458,18 @@ int linkProgram2D(GLuint* out, const char* oesFragmentSrc, const char* what);
 int initGl(XrCtx* ctx);
 int ensureDepthModelGl(XrCtx* ctx);
 int ensureAlignRingGl(XrCtx* ctx);
+static inline void gatedShareAcquire(XrCtx* ctx) {
+    int expected = 0;
+    while (!atomic_compare_exchange_weak_explicit(&ctx->gatedShareLock, &expected, 1,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+        expected = 0;
+    }
+}
+
+static inline void gatedShareRelease(XrCtx* ctx) {
+    atomic_store_explicit(&ctx->gatedShareLock, 0, memory_order_release);
+}
+
 void syncDepthAlignState(XrCtx* ctx, int stereoActive, int64_t now);
 void renderVideoFrame(XrCtx* ctx, const float* texMatrix, float separation);
 void renderVideoFrameAligned(XrCtx* ctx, const DepthAlignDecision* dec, float separation);

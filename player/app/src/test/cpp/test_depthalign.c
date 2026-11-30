@@ -881,6 +881,307 @@ static void testDroppedFramesAndRateSwitch(void) {
     runDropAndSwitchCase(24.0f, p72, p90, 240, -1, -1, 3, 4); // 72 -> 90 settles to 3/4
 }
 
+// ---- Live depth-gated mode (Dreama Host) ----
+
+static const int64_t TICK72 = 13888889LL;
+
+// A ring in live gated mode at 60 fps, 8 slots, the given hold bound.
+static void gatedRing(DepthAlignRing* r, int64_t holdNs) {
+    depthAlignInit(r);
+    depthAlignSetCapacity(r, 8);
+    depthAlignSetLiveGated(r, 1);
+    depthAlignSetHoldBoundNs(r, holdNs);
+    depthAlignConfigure(r, /*eligible*/1, /*setting*/0, /*override*/-1,
+                        /*stereo*/1, /*live*/1, /*fps*/60.0f, /*speed*/1.0f);
+}
+
+static int gatedPush(DepthAlignRing* r, int64_t t, int needsDepth, uint64_t* seq) {
+    return depthAlignPushFrameGated(r, t / 1000, t, needsDepth, seq);
+}
+
+// Off by default and invisible to the other modes; on, no fixed delay and no lead.
+static void testGatedOffByDefaultNoDelay(void) {
+    DepthAlignRing r;
+    depthAlignInit(&r);
+    CHECK(r.liveGated == 0);
+    depthAlignConfigure(&r, 1, 1, -1, 1, /*live*/1, 60.0f, 1.0f);
+    CHECK(depthAlignUseRing(&r) == 0);  // a live VOD-style ring stays off
+
+    gatedRing(&r, 40 * MS);
+    CHECK(depthAlignWanted(&r) == 1);  // live and setting off are ignored
+    CHECK(depthAlignUseRing(&r) == 1);
+    int64_t t = 1000 * MS;
+    for (int i = 0; i < 200; i++) {
+        t += TICK72;
+        depthAlignStepRamp(&r, t);
+    }
+    CHECK(r.desiredDelayNs == 0);
+    CHECK(r.appliedDelayNs == 0);
+    CHECK(depthAlignLeadMediaUs(&r) == 0);
+    depthAlignSetHoldBoundNs(&r, 10 * DEPTH_ALIGN_GATED_MAX_HOLD_NS);
+    CHECK(r.holdBoundNs == DEPTH_ALIGN_GATED_MAX_HOLD_NS);
+}
+
+// Presented on the tick its depth is READY, not before, with its own depth.
+static void testGatedPresentOnReady(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 40 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t seq;
+    int slot = gatedPush(&r, t, 1, &seq);
+    DepthAlignDecision d;
+    depthAlignSelectGated(&r, t + 5 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);
+    depthAlignSelectPresentAt(&r, t + 10 * MS, t + 20 * MS, TICK72, &d);  // same rule via the VOD entry
+    CHECK(d.presentNow == 0);
+    depthAlignMarkDepthReadyAt(&r, slot, seq, 0, t + 12 * MS);
+    depthAlignSelectGated(&r, t + 13 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1);
+    CHECK(d.colorSlot == slot);
+    CHECK(d.depthSlotA == slot);
+    CHECK(d.depthSlotB == -1);
+    CHECK(d.isFallback == 0);
+    CHECK(d.ageFrames == 0);
+    CHECK(r.stats.windowExact == 1);  // ready within one tick of ingest
+
+    // Ready 30 ms after ingest: held, its hold in the histogram
+    slot = gatedPush(&r, t + 16 * MS, 1, &seq);
+    depthAlignMarkDepthReadyAt(&r, slot, seq, 0, t + 46 * MS);
+    depthAlignSelectGated(&r, t + 47 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.depthSlotA == slot && d.isFallback == 0);
+    CHECK(r.stats.windowHeld == 1);
+    CHECK(r.stats.windowHoldHistMs[31] == 1);
+    CHECK(r.stats.windowHoldNsSum == 31 * MS);
+
+    // Nothing left: nothing presents, the frame on screen stays
+    depthAlignSelectGated(&r, t + 60 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);
+    CHECK(d.colorSlot == slot);
+}
+
+// Strict order: a later frame whose depth is READY waits for the earlier one.
+static void testGatedStrictOrder(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 40 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t sa, sb, sc;
+    int a = gatedPush(&r, t, 1, &sa);
+    int b = gatedPush(&r, t + 16 * MS, 0, &sb);
+    int c = gatedPush(&r, t + 33 * MS, 1, &sc);
+    depthAlignMarkDepthReadyAt(&r, c, sc, 0, t + 34 * MS);
+    DepthAlignDecision d;
+    depthAlignSelectGated(&r, t + 35 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);  // a is still waiting for its own depth
+    depthAlignMarkDepthReadyAt(&r, a, sa, 0, t + 36 * MS);
+    depthAlignSelectGated(&r, t + 37 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == a && d.depthSlotA == a);
+    depthAlignSelectGated(&r, t + 38 * MS, TICK72, &d);
+    // b has no depth of its own: the newest READY depth not after it is a's, not c's
+    CHECK(d.presentNow == 1 && d.colorSlot == b && d.depthSlotA == a);
+    CHECK(d.isFallback == 0 && d.ageFrames == 1);
+    depthAlignSelectGated(&r, t + 39 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == c && d.depthSlotA == c);
+    CHECK(r.stats.windowBetween == 1);
+    CHECK(r.stats.windowPresented == 3);
+}
+
+// Past arrival + bound: presented with the newest earlier READY depth, never a newer one.
+static void testGatedDeadlineFallbackFloor(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 30 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t sa, sb, sc;
+    DepthAlignDecision d;
+
+    // No READY depth at all yet: past the bound, the legacy map
+    int a = gatedPush(&r, t, 1, &sa);
+    depthAlignSelectGated(&r, t + 29 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);
+    depthAlignSelectGated(&r, t + 30 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == a && d.depthSlotA == -1 && d.isFallback == 1);
+    // Its depth landing late changes nothing on screen, but makes it the floor
+    depthAlignMarkDepthReadyAt(&r, a, sa, 0, t + 31 * MS);
+
+    int b = gatedPush(&r, t + 16 * MS, 1, &sb);
+    int c = gatedPush(&r, t + 33 * MS, 1, &sc);
+    depthAlignMarkDepthReadyAt(&r, c, sc, 0, t + 40 * MS);  // the newer frame's depth is here
+    depthAlignSelectGated(&r, t + 45 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);  // b's bound is t+46
+    depthAlignSelectGated(&r, t + 46 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == b);
+    CHECK(d.depthSlotA == a);  // a (older), never c (newer)
+    CHECK(d.depthSlotA != c);
+    CHECK(d.isFallback == 1 && d.ageFrames == 1);
+    depthAlignSelectGated(&r, t + 47 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == c && d.depthSlotA == c && d.isFallback == 0);
+    CHECK(r.stats.windowFallbacks == 2);
+
+    // A SKIPPED depth (the depth thread gave up) presents at once with the floor
+    uint64_t se;
+    int e = gatedPush(&r, t + 50 * MS, 1, &se);
+    depthAlignMarkDepthSkippedAt(&r, e, se, t + 51 * MS);
+    depthAlignSelectGated(&r, t + 52 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == e && d.depthSlotA == c && d.isFallback == 1);
+}
+
+// Frames that carry no depth never overtake a held one.
+static void testGatedNoDepthFramesDontJump(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 40 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t sa, sb, sc;
+    int a = gatedPush(&r, t, 1, &sa);
+    int b = gatedPush(&r, t + 16 * MS, 0, &sb);
+    int c = gatedPush(&r, t + 33 * MS, 0, &sc);
+    DepthAlignDecision d;
+    for (int64_t dt = 1; dt < 40; dt += 3) {
+        depthAlignSelectGated(&r, t + dt * MS, TICK72, &d);
+        CHECK(d.presentNow == 0);
+    }
+    depthAlignMarkDepthReadyAt(&r, a, sa, 0, t + 39 * MS);
+    int order[3];
+    for (int i = 0; i < 3; i++) {
+        depthAlignSelectGated(&r, t + (40 + i) * MS, TICK72, &d);
+        CHECK(d.presentNow == 1);
+        order[i] = d.colorSlot;
+        CHECK(d.depthSlotA == a);
+    }
+    CHECK(order[0] == a && order[1] == b && order[2] == c);
+}
+
+// A full ring presents its oldest frame early (as a fallback) instead of stalling.
+static void testGatedFullRingDegrades(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 60 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t seqs[64];
+    int slots[64];
+    DepthAlignDecision d;
+    int presented = 0;
+    uint64_t lastSeq = 0;
+    int inOrder = 1;
+    // Depth never arrives; a frame every 2 ms, a select between each push
+    for (int f = 0; f < 64; f++) {
+        int64_t now = t + f * 2 * MS;
+        slots[f] = gatedPush(&r, now, 1, &seqs[f]);
+        CHECK(slots[f] != r.presentedSlot || f == 0);
+        depthAlignSelectGated(&r, now, TICK72, &d);
+        if (d.presentNow) {
+            presented++;
+            uint64_t s = r.slots[d.colorSlot].frameSeq;
+            if (s <= lastSeq) inOrder = 0;
+            lastSeq = s;
+            CHECK(d.isFallback == 1);
+        }
+    }
+    CHECK(presented >= 64 - 7);  // the ring never holds more than cap - 1 frames
+    CHECK(inOrder);
+    CHECK(r.stats.windowForced > 0);
+    CHECK(r.stats.windowFallbacks == presented);
+}
+
+// Gating off (on-device depth took over) drains every buffered frame in turn,
+// one per tick, without waiting, skipping or freezing; on again holds again.
+static void testGatedOffDrains(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 40 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t s0, s1, s2, s3;
+    int a = gatedPush(&r, t, 1, &s0);
+    depthAlignMarkDepthReadyAt(&r, a, s0, 0, t + 5 * MS);
+    int b = gatedPush(&r, t + 16 * MS, 1, &s1);
+    int c = gatedPush(&r, t + 17 * MS, 0, &s2);
+    int e = gatedPush(&r, t + 18 * MS, 1, &s3);
+    DepthAlignDecision d;
+    depthAlignSelectGated(&r, t + 19 * MS, TICK72, &d);
+    CHECK(d.presentNow == 1 && d.colorSlot == a);
+    depthAlignSelectGated(&r, t + 20 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);  // b waits for its depth
+
+    depthAlignSetGating(&r, 0);
+    CHECK(depthAlignWanted(&r) == 0);
+    CHECK(depthAlignUseRing(&r) == 1);  // still draining
+    int expect[3] = {b, c, e};
+    for (int i = 0; i < 3; i++) {
+        depthAlignSelectGated(&r, t + (21 + i) * MS, TICK72, &d);
+        CHECK(d.presentNow == 1 && d.colorSlot == expect[i]);
+        CHECK(d.depthSlotA == a);  // newest READY depth not after it
+    }
+    CHECK(depthAlignUseRing(&r) == 0);  // drained: the plain path takes over
+    CHECK(r.appliedDelayNs == 0);
+    depthAlignSelectGated(&r, t + 25 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0 && d.colorSlot == e);  // the last frame stays up, no freeze-frame jump
+
+    depthAlignSetGating(&r, 1);
+    CHECK(depthAlignWanted(&r) == 1 && depthAlignUseRing(&r) == 1);
+    uint64_t s4;
+    gatedPush(&r, t + 30 * MS, 1, &s4);
+    depthAlignSelectGated(&r, t + 31 * MS, TICK72, &d);
+    CHECK(d.presentNow == 0);  // holds for its depth again
+}
+
+// Window counters, lag samples (a SKIPPED depth counts as at least the bound)
+// and the 5 s window.
+static void testGatedStatsCounters(void) {
+    DepthAlignRing r;
+    gatedRing(&r, 30 * MS);
+    int64_t t = 1000 * MS;
+    uint64_t sq;
+    DepthAlignDecision d;
+    int s;
+    // exact
+    s = gatedPush(&r, t, 1, &sq);
+    depthAlignMarkDepthReadyAt(&r, s, sq, 0, t + 8 * MS);
+    depthAlignMarkDepthReadyAt(&r, s, sq, 0, t + 9 * MS);  // repeated sync: counted once
+    depthAlignSelectGated(&r, t + 9 * MS, TICK72, &d);
+    // held (20 ms)
+    s = gatedPush(&r, t + 16 * MS, 1, &sq);
+    depthAlignMarkDepthReadyAt(&r, s, sq, 0, t + 36 * MS);
+    depthAlignSelectGated(&r, t + 36 * MS, TICK72, &d);
+    // between
+    gatedPush(&r, t + 40 * MS, 0, &sq);
+    depthAlignSelectGated(&r, t + 40 * MS, TICK72, &d);
+    // fallback by deadline, then skipped by the depth thread
+    s = gatedPush(&r, t + 50 * MS, 1, &sq);
+    depthAlignSelectGated(&r, t + 80 * MS, TICK72, &d);
+    depthAlignMarkDepthSkippedAt(&r, s, sq, t + 82 * MS);
+    depthAlignMarkDepthSkippedAt(&r, s, sq, t + 83 * MS);
+
+    CHECK(r.stats.windowPresented == 4);
+    CHECK(r.stats.windowExact == 1);
+    CHECK(r.stats.windowHeld == 1);
+    CHECK(r.stats.windowBetween == 1);
+    CHECK(r.stats.windowFallbacks == 1);
+    CHECK(r.stats.windowHoldHistMs[20] == 1);
+    int64_t lags[8];
+    int n = depthAlignTakeLagSamples(&r, lags, 8);
+    CHECK(n == 3);
+    CHECK(lags[0] == 8 * MS);
+    CHECK(lags[1] == 20 * MS);
+    CHECK(lags[2] == 32 * MS);  // censored: at least the bound, here the actual 32 ms
+    CHECK(depthAlignTakeLagSamples(&r, lags, 8) == 0);
+    CHECK(r.holdEwmaValid == 1 && r.holdEwmaNs > 0);
+
+    DepthAlignStats st;
+    CHECK(depthAlignTakeLogWindow(&r, t + 1000 * MS, &st) == 0);
+    CHECK(depthAlignTakeLogWindow(&r, t + 5100 * MS, &st) == 1);
+    CHECK(st.windowExact == 1 && st.windowHeld == 1 && st.windowBetween == 1
+          && st.windowFallbacks == 1 && st.windowHoldHistMs[20] == 1);
+    CHECK(r.stats.windowPresented == 0 && r.stats.windowHeld == 0 && r.stats.windowHoldHistMs[20] == 0);
+    CHECK(r.stats.totalFallbacks == 1);
+
+    // Sample buffer keeps the newest DEPTH_ALIGN_GATED_LAG_SAMPLES
+    for (int i = 0; i < DEPTH_ALIGN_GATED_LAG_SAMPLES + 5; i++) {
+        s = gatedPush(&r, t + (200 + i) * MS, 1, &sq);
+        depthAlignMarkDepthReadyAt(&r, s, sq, 0, t + (200 + i) * MS + i * 1000);
+        depthAlignSelectGated(&r, t + (200 + i) * MS + 1, TICK72, &d);
+    }
+    int64_t many[DEPTH_ALIGN_GATED_LAG_SAMPLES];
+    n = depthAlignTakeLagSamples(&r, many, DEPTH_ALIGN_GATED_LAG_SAMPLES);
+    CHECK(n == DEPTH_ALIGN_GATED_LAG_SAMPLES);
+    CHECK(many[n - 1] == (DEPTH_ALIGN_GATED_LAG_SAMPLES + 4) * 1000);
+}
+
 int main(void) {
     testPlanAndMemoryBudget();
     testSmoothLeadRamp();
@@ -892,5 +1193,13 @@ int main(void) {
     testIneligibleSourcesUntouched();
     testPredictedDisplayTimeCadence30On90();
     testDroppedFramesAndRateSwitch();
+    testGatedOffByDefaultNoDelay();
+    testGatedPresentOnReady();
+    testGatedStrictOrder();
+    testGatedDeadlineFallbackFloor();
+    testGatedNoDepthFramesDontJump();
+    testGatedFullRingDegrades();
+    testGatedOffDrains();
+    testGatedStatsCounters();
     return checksDone("xr_depthalign");
 }

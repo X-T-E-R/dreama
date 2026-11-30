@@ -24,6 +24,23 @@ public interface DepthSource {
      */
     boolean initialize(Context context, ByteBuffer[] inputs, ByteBuffer[] outputs);
 
+    /**
+     * Called on the depth thread just before estimate(pair) with the
+     * presentation time (MediaCodec presentationTimeUs) of the frame that
+     * pair was captured from, 0 when unknown.
+     */
+    default void onPairFrame(int pair, long presentationTimeUs) {
+    }
+
+    /**
+     * As {@link #onPairFrame(int, long)}; gated is true when the pair was
+     * handed out by a live depth gate (XrRenderer.LiveDepthGate) because that
+     * frame's own depth is ready, so the map must be exactly that frame's.
+     */
+    default void onPairFrame(int pair, long presentationTimeUs, boolean gated) {
+        onPairFrame(pair, presentationTimeUs);
+    }
+
     /** Runs one inference from that pair's input buffer into its output. */
     boolean estimate(int pair);
 

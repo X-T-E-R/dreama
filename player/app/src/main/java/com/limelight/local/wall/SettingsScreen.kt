@@ -62,6 +62,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.limelight.BuildConfig
 import com.limelight.R
+import com.limelight.local.dreamahost.DreamaDepthAlign
+import com.limelight.local.dreamahost.DreamaDepthSource
+import com.limelight.local.dreamahost.DreamaHostSettings
+import com.limelight.local.dreamahost.DreamaResolution
 import com.limelight.binding.video.ScreenReadout
 import com.limelight.headset.Headsets
 import com.limelight.local.DanmakuArea
@@ -177,6 +181,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         }
     }
     var snapshot by remember { mutableStateOf(StreamSettingsMapper.read(store, headset)) }
+    var dreama by remember { mutableStateOf(DreamaHostSettings.read(store)) }
+    fun updateDreama(transform: (DreamaHostSettings) -> DreamaHostSettings) {
+        dreama = DreamaHostSettings.update(store, transform)
+    }
     var paletteGlobal by remember { mutableStateOf(PaletteStore.readGlobal(store, headset)) }
     val sourcesList by model.sources.collectAsState()
     val installedPlugins by model.installedPlugins.collectAsState()
@@ -860,6 +868,106 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                             WallSwitch(snapshot.flipFaceButtons) {
                                 update { StreamSettingsMapper.setFlipFaceButtons(store, it) }
                             }
+                        }
+                    }
+                    // Dreama Host (Mac): its own session settings, read when a Mac stream starts
+                    item("dreama-heading") {
+                        Column(Modifier.padding(top = 28.dp)) {
+                            Text(stringResource(R.string.dreama_settings_title), style = WallType.Head)
+                            Text(
+                                stringResource(R.string.dreama_settings_sub),
+                                style = WallType.Caption,
+                                color = Wall.Text2,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                    item("dreama-res") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_resolution),
+                            sub = stringResource(R.string.dreama_settings_resolution_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DreamaResolution.P1080 to stringResource(R.string.settings_res_1080p),
+                                    DreamaResolution.P1440 to stringResource(R.string.settings_res_1440p),
+                                    DreamaResolution.MATCH_MAC to stringResource(R.string.dreama_settings_res_match),
+                                ),
+                                selected = dreama.resolution,
+                                onSelect = { v -> updateDreama { it.copy(resolution = v) } },
+                            )
+                        }
+                    }
+                    item("dreama-fps") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_fps),
+                            sub = stringResource(R.string.dreama_settings_fps_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(60 to "60", 30 to "30"),
+                                selected = dreama.fps,
+                                onSelect = { v -> updateDreama { it.copy(fps = v) } },
+                            )
+                        }
+                    }
+                    item("dreama-bitrate") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_bitrate),
+                            sub = stringResource(R.string.dreama_settings_bitrate_sub),
+                        ) {
+                            SegmentedControl(
+                                options = DreamaHostSettings.BITRATE_CHOICES_MBPS.map {
+                                    it to stringResource(R.string.dreama_settings_mbps, it)
+                                },
+                                selected = dreama.bitrateCapMbps,
+                                onSelect = { v -> updateDreama { it.copy(bitrateCapMbps = v) } },
+                            )
+                        }
+                    }
+                    item("dreama-depth") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_depth),
+                            sub = stringResource(R.string.dreama_settings_depth_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DreamaDepthSource.MAC to stringResource(R.string.dreama_depth_src_mac),
+                                    DreamaDepthSource.DEVICE to stringResource(R.string.dreama_depth_src_device),
+                                ),
+                                selected = dreama.depthSource,
+                                onSelect = { v -> updateDreama { it.copy(depthSource = v) } },
+                            )
+                        }
+                    }
+                    item("dreama-depth-align") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_depth_align),
+                            sub = stringResource(R.string.dreama_settings_depth_align_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    DreamaDepthAlign.EXACT to stringResource(R.string.dreama_depth_align_exact),
+                                    DreamaDepthAlign.LOW_LATENCY to stringResource(R.string.dreama_depth_align_low),
+                                ),
+                                selected = dreama.depthAlign,
+                                onSelect = { v -> updateDreama { it.copy(depthAlign = v) } },
+                            )
+                        }
+                    }
+                    item("dreama-mute") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_mute),
+                            sub = stringResource(R.string.dreama_settings_mute_sub),
+                        ) {
+                            WallSwitch(dreama.muteMac) { v -> updateDreama { it.copy(muteMac = v) } }
+                        }
+                    }
+                    item("dreama-stats") {
+                        SettingRow(
+                            title = stringResource(R.string.dreama_settings_stats),
+                            sub = stringResource(R.string.dreama_settings_stats_sub),
+                        ) {
+                            WallSwitch(dreama.statsOverlay) { v -> updateDreama { it.copy(statsOverlay = v) } }
                         }
                     }
                 }
