@@ -231,6 +231,10 @@ class PaletteRenderer {
     }
 
     private fun drawTabScreen(c: PaletteController) {
+        if (c.screenPage == PaletteController.SCREEN_PAGE_HAND_MODE) {
+            drawTabScreenHandMode(c)
+            return
+        }
         val s = c.strings
         val sizeErr = c.screenSizeDisabledMessage
         if (sizeErr != null) {
@@ -276,14 +280,59 @@ class PaletteRenderer {
         val envErr = c.environmentDisabledMessage
         if (envErr != null) {
             drawDisabledRow(c, 3, s.rowScreenEnv, envErr)
+            // The way to 「手模式」 stays, the gesture hint goes with the room
+            drawFooterDivider()
+            drawScreenMoreLink(c)
         } else {
             drawChipsRowWithHint(
                 c, s.rowScreenEnv,
                 arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
                 c.global.environment.ordinal,
                 s.screenGestureHint,
+                screenMoreLink = true,
             )
         }
+    }
+
+    /**
+     * The 屏幕 tab's second page: 「手模式」 [开] [关] (开 draws a hand at each grip, 关 the
+     * controller; either way the model is shown), a dim line saying so, and "‹ 返回".
+     */
+    private fun drawTabScreenHandMode(c: PaletteController) {
+        val s = c.strings
+        drawChipsRow(
+            c, PaletteController.SCREEN_HAND_MODE_ROW, s.rowHandMode,
+            arrayOf(s.toggleOn, s.toggleOff),
+            if (c.handModeOn) 0 else 1, enabled = true,
+        )
+        drawInfoRow(1, s.handModeHint, primary = false)
+        drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+    }
+
+    private fun drawFooterDivider() {
+        paint.style = Paint.Style.FILL
+        paint.color = COLOR_DIVIDER
+        canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+    }
+
+    /** The 「手模式 ›」 pill at the right of the 屏幕 tab's footer strip (y = 718..760). */
+    private fun drawScreenMoreLink(c: PaletteController) {
+        val x0 = PaletteController.SCREEN_MORE_BTN_X0
+        val x1 = PaletteController.SCREEN_MORE_BTN_X1
+        val hot = c.hover is PaletteHover.ScreenMoreFooter
+        paint.style = Paint.Style.FILL
+        paint.color = if (hot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+        rect.set(x0, 718f, x1, 760f)
+        canvas.drawRoundRect(rect, 14f, 14f, paint)
+
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 25f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = if (hot) COLOR_TEXT else COLOR_TEXT2
+        canvas.drawText(
+            ellipsize("${c.strings.screenMoreHandMode}  ›", x1 - x0 - 16f),
+            (x0 + x1) * 0.5f, 748f, textPaint,
+        )
     }
 
     /**
@@ -297,6 +346,7 @@ class PaletteRenderer {
         options: Array<String>,
         selected: Int,
         hint: String,
+        screenMoreLink: Boolean = false,
     ) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat() // 600
@@ -361,15 +411,20 @@ class PaletteRenderer {
         }
 
         // Subtle divider + screen manipulation gesture hint line
-        paint.style = Paint.Style.FILL
-        paint.color = COLOR_DIVIDER
-        canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+        drawFooterDivider()
 
         textPaint.typeface = regularTypeface
         textPaint.textSize = 26f
-        textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = COLOR_TEXT3
-        canvas.drawText(ellipsize(hint, width - 72f), width * 0.5f, 748f, textPaint)
+        if (screenMoreLink) {
+            // The hint moves left to make room for the 「手模式 ›」 link
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(ellipsize(hint, PaletteController.SCREEN_MORE_BTN_X0 - 56f), 40f, 748f, textPaint)
+            drawScreenMoreLink(c)
+        } else {
+            textPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText(ellipsize(hint, width - 72f), width * 0.5f, 748f, textPaint)
+        }
     }
 
     private fun drawTabDanmaku(c: PaletteController) {
