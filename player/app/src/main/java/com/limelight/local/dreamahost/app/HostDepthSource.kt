@@ -7,6 +7,7 @@ import com.limelight.local.dreamahost.HostDepthCore
 import com.limelight.local.dreamahost.LocalDepthModel
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.function.Supplier
 
 /**
@@ -30,6 +31,23 @@ class HostDepthSource(
 
     private var local: DepthSource? = null
     private var localFailed = false
+    private var loggedStagingMismatch = false
+    private var loggedLocalStagingMismatch = false
+
+    /**
+     * Full-capacity native-order [FloatBuffer] view of [buf], regardless of any stale position or limit
+     * left behind by a prior TFLite run on the same staging buffer.
+     */
+    private fun floatView(buf: ByteBuffer): FloatBuffer {
+        val dup = buf.duplicate()
+        dup.clear()
+        return dup.order(ByteOrder.nativeOrder()).asFloatBuffer()
+    }
+
+    private fun clearStaging() {
+        for (b in inputs) b.clear()
+        for (b in outputs) b.clear()
+    }
 
     private val local0 = object : LocalDepthModel {
         override val loaded: Boolean get() = local != null
@@ -46,7 +64,15 @@ class HostDepthSource(
                 localFailed = true
                 return false
             }
-            if (!m.initialize(ctx, inputs, outputs)) {
+            val initOk = try {
+                m.initialize(ctx, inputs, outputs)
+            } catch (e: RuntimeException) {
+                LimeLog.warning("depth3d: dreama-host: on-device depth model init failed: $e")
+                false
+            }
+            // Warmup/benchmark inside MidasDepthSource.initialize() advances position to limit on outputs[0].
+            clearStaging()
+            if (!initOk) {
                 LimeLog.warning("depth3d: dreama-host: on-device depth model did not load")
                 m.release()
                 localFailed = true
@@ -60,10 +86,33 @@ class HostDepthSource(
 
         override fun run(out: FloatArray): Boolean {
             val m = local ?: return false
-            if (!m.estimate(currentPair)) return false
-            val fb = outputs[currentPair].duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer()
-            if (fb.remaining() < out.size) return false
-            fb.get(out)
+            val pair = currentPair
+            if (pair < 0 || pair >= outputs.size) return false
+            val ran = try {
+                m.estimate(pair)
+            } catch (e: RuntimeException) {
+                LimeLog.warning("depth3d: dreama-host: on-device depth inference failed: $e")
+                outputs[pair].clear()
+                return false
+            }
+            if (!ran) return false
+            val buf = outputs[pair]
+            val fb = floatView(buf)
+            if (fb.remaining() < out.size) {
+                if (!loggedLocalStagingMismatch) {
+                    loggedLocalStagingMismatch = true
+                    LimeLog.severe(
+                        "depth3d: dreama-host: local depth staging pair $pair holds ${fb.remaining()} floats " +
+                            "(${buf.capacity()} bytes), need ${out.size} (${core.mapWidth}x${core.mapHeight}); " +
+                            "ignoring map"
+                    )
+                }
+                buf.clear()
+                return false
+            }
+            loggedLocalStagingMismatch = false
+            fb.get(out, 0, out.size)
+            buf.clear()
             return true
         }
     }
@@ -72,6 +121,9 @@ class HostDepthSource(
         val pairs = minOf(inputs.size, outputs.size, MAX_PAIRS)
         if (pairs == 0) return false
         for (i in 0 until pairs) {
+            inputs[i].clear()
+            inputs[i].order(ByteOrder.nativeOrder())
+            outputs[i].clear()
             outputs[i].order(ByteOrder.nativeOrder())
             if (outputs[i].capacity() < map.size * 4) {
                 LimeLog.severe("depth3d: dreama-host: depth staging is ${outputs[i].capacity()} bytes, " +
@@ -82,6 +134,8 @@ class HostDepthSource(
         this.context = context.applicationContext
         this.inputs = Array(pairs) { inputs[it] }
         this.outputs = Array(pairs) { outputs[it] }
+        loggedStagingMismatch = false
+        loggedLocalStagingMismatch = false
         LimeLog.info("depth3d: dreama-host: Mac depth into a ${core.mapWidth}x${core.mapHeight} map")
         return true
     }
@@ -95,17 +149,39 @@ class HostDepthSource(
         }
     }
 
+    private fun writeToStaging(pair: Int, src: FloatArray): Boolean {
+        val buf = outputs[pair]
+        val fb = floatView(buf)
+        if (fb.remaining() < src.size) {
+            if (!loggedStagingMismatch) {
+                loggedStagingMismatch = true
+                LimeLog.severe(
+                    "depth3d: dreama-host: depth staging pair $pair holds ${fb.remaining()} floats " +
+                        "(${buf.capacity()} bytes), need ${src.size} (${core.mapWidth}x${core.mapHeight}); " +
+                        "dropping map instead of overflowing"
+                )
+            }
+            return false
+        }
+        loggedStagingMismatch = false
+        fb.put(src, 0, src.size)
+        buf.clear()
+        return true
+    }
+
     override fun estimate(pair: Int): Boolean {
         if (pair < 0 || pair >= outputs.size) return false
         val start = System.nanoTime()
         currentPair = pair
-        val ok = core.estimate(pairPts[pair], map, local0, gated = pairGated[pair])
-        if (ok) {
-            val fb = outputs[pair].duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer()
-            fb.put(map)
+        val ok = try {
+            core.estimate(pairPts[pair], map, local0, gated = pairGated[pair])
+        } catch (e: RuntimeException) {
+            LimeLog.warning("depth3d: dreama-host: depth map build failed: $e")
+            false
         }
+        val wrote = ok && writeToStaging(pair, map)
         lastMs = (System.nanoTime() - start) / 1e6f
-        return ok
+        return wrote
     }
 
     override fun getLastInferenceMs(): Float = lastMs

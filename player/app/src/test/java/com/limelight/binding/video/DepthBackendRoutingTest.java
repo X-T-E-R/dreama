@@ -769,6 +769,34 @@ public class DepthBackendRoutingTest {
         }
     }
 
+    @Test
+    public void fallbackResamplersIgnoreStaleBufferPositionsAndGuardUndersizedBuffers() {
+        int srcW = 4, srcH = 4, dstW = 8, dstH = 4;
+        ByteBuffer srcDepth = ByteBuffer.allocateDirect(srcW * srcH * 4)
+                .order(ByteOrder.nativeOrder());
+        for (int i = 0; i < srcW * srcH; i++) {
+            srcDepth.putFloat(0.6f);
+        }
+        // Position is now at limit (identical to TFLite Interpreter.run()).
+        assertEquals(0, srcDepth.remaining());
+
+        ByteBuffer dstDepth = ByteBuffer.allocateDirect(dstW * dstH * 4)
+                .order(ByteOrder.nativeOrder());
+        dstDepth.position(dstDepth.capacity());
+        MidasDepthSource.resampleDepth(srcDepth, srcW, srcH, dstDepth, dstW, dstH);
+
+        ByteBuffer dup = dstDepth.duplicate();
+        dup.clear();
+        FloatBuffer dd = dup.order(ByteOrder.nativeOrder()).asFloatBuffer();
+        for (int i = 0; i < dstW * dstH; i++) {
+            assertEquals(0.6f, dd.get(i), 1e-5f);
+        }
+
+        // Undersized destination must not throw.
+        ByteBuffer tiny = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+        MidasDepthSource.resampleDepth(srcDepth, srcW, srcH, tiny, dstW, dstH);
+    }
+
     // --- Thread-count clamping ---
 
     @Test

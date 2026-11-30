@@ -1432,6 +1432,13 @@ public class MidasDepthSource implements DepthSource {
         return inputBytes == size.pixels() * 3 * 4 && outputBytes == size.pixels() * 4;
     }
 
+    /** Full-capacity native-order FloatBuffer view regardless of stale position/limit. */
+    private static FloatBuffer clearedFloatView(ByteBuffer buf) {
+        ByteBuffer dup = buf.duplicate();
+        dup.clear();
+        return dup.order(ByteOrder.nativeOrder()).asFloatBuffer();
+    }
+
     /**
      * Bilinear resample for RGB float32 images when a runtime CPU_FP16 fallback
      * loads a differently sized default model (e.g. 256x256 int8dr behind 512x288
@@ -1439,8 +1446,17 @@ public class MidasDepthSource implements DepthSource {
      */
     static void resampleRgb(ByteBuffer srcBytes, int srcW, int srcH,
                             ByteBuffer dstBytes, int dstW, int dstH) {
-        FloatBuffer src = srcBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
-        FloatBuffer dst = dstBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+            return;
+        }
+        FloatBuffer src = clearedFloatView(srcBytes);
+        FloatBuffer dst = clearedFloatView(dstBytes);
+        if (src.capacity() < srcW * srcH * 3 || dst.capacity() < dstW * dstH * 3) {
+            LimeLog.severe("resampleRgb staging mismatch: src=" + src.capacity()
+                    + " need " + (srcW * srcH * 3) + ", dst=" + dst.capacity()
+                    + " need " + (dstW * dstH * 3));
+            return;
+        }
         float scaleX = srcW / (float) dstW;
         float scaleY = srcH / (float) dstH;
         for (int y = 0; y < dstH; y++) {
@@ -1473,8 +1489,17 @@ public class MidasDepthSource implements DepthSource {
     /** Bilinear resample for single-channel float32 depth maps on size-mismatched fallback. */
     static void resampleDepth(ByteBuffer srcBytes, int srcW, int srcH,
                               ByteBuffer dstBytes, int dstW, int dstH) {
-        FloatBuffer src = srcBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
-        FloatBuffer dst = dstBytes.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+            return;
+        }
+        FloatBuffer src = clearedFloatView(srcBytes);
+        FloatBuffer dst = clearedFloatView(dstBytes);
+        if (src.capacity() < srcW * srcH || dst.capacity() < dstW * dstH) {
+            LimeLog.severe("resampleDepth staging mismatch: src=" + src.capacity()
+                    + " need " + (srcW * srcH) + ", dst=" + dst.capacity()
+                    + " need " + (dstW * dstH));
+            return;
+        }
         float scaleX = srcW / (float) dstW;
         float scaleY = srcH / (float) dstH;
         for (int y = 0; y < dstH; y++) {
@@ -1514,10 +1539,12 @@ public class MidasDepthSource implements DepthSource {
             ByteBuffer inBuf = modelInputBuffer();
             ByteBuffer outBuf = modelOutputBuffer();
             for (int i = 0; i < WARMUP_RUNS; i++) {
-                inBuf.rewind();
-                outBuf.rewind();
+                inBuf.clear();
+                outBuf.clear();
                 cpu.run(inBuf, outBuf);
             }
+            inBuf.clear();
+            outBuf.clear();
             LimeLog.info("Depth model CPU reference: "
                     + String.format(Locale.US, "%.1f", benchmark(cpu, CPU_BENCHMARK_RUNS))
                     + " ms avg over " + CPU_BENCHMARK_RUNS + " runs");
@@ -1538,14 +1565,18 @@ public class MidasDepthSource implements DepthSource {
         long total = 0;
         for (int i = 0; i < runs; i++) {
             if (isCancelled()) {
+                inBuf.clear();
+                outBuf.clear();
                 return -1.0f;
             }
             long start = System.nanoTime();
-            inBuf.rewind();
-            outBuf.rewind();
+            inBuf.clear();
+            outBuf.clear();
             target.run(inBuf, outBuf);
             total += System.nanoTime() - start;
         }
+        inBuf.clear();
+        outBuf.clear();
         return total / (float) runs / 1000000.0f;
     }
 
@@ -1601,16 +1632,21 @@ public class MidasDepthSource implements DepthSource {
             if (fallbackInput != null && fallbackOutput != null) {
                 resampleRgb(input, route.size.width, route.size.height,
                         fallbackInput, activeSize.width, activeSize.height);
-                fallbackInput.rewind();
-                fallbackOutput.rewind();
+                fallbackInput.clear();
+                fallbackOutput.clear();
                 interpreter.run(fallbackInput, fallbackOutput);
                 resampleDepth(fallbackOutput, activeSize.width, activeSize.height,
                         output, route.size.width, route.size.height);
+                fallbackInput.clear();
+                fallbackOutput.clear();
+                output.clear();
             }
             else {
-                input.rewind();
-                output.rewind();
+                input.clear();
+                output.clear();
                 interpreter.run(input, output);
+                input.clear();
+                output.clear();
             }
         }
         catch (Exception e) {
