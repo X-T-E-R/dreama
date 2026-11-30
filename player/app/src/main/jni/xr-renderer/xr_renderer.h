@@ -660,6 +660,9 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* transportImages;
     int transportHasContent;
     int transportVisible;
+    // Java holds the bar up whatever else is (an error card, a pause), so
+    // round the viewer it does not give way to the palette
+    int transportForced;
     int localMedia;
 
     // 0 off, 1 normal, 2 quality, compositor sharpening on the screen layers

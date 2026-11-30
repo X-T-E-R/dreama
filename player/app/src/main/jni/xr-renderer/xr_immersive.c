@@ -71,7 +71,7 @@ int immersiveTransportShown(const XrCtx* ctx) {
     if (!ctx->localMedia || !immersiveActive(ctx)) {
         return ctx->transportVisible ? 1 : 0;
     }
-    return immersiveBarShown(ctx->transportVisible, &ctx->imm.ui);
+    return immersiveBarShown(ctx->transportVisible, ctx->transportForced, &ctx->imm.ui);
 }
 
 int immersiveUsesFlatImage(const XrCtx* ctx) {

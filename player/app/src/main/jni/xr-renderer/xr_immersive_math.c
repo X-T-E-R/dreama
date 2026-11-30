@@ -199,6 +199,7 @@ float immersiveHeadUiWidthM(float baseWidthM, float baseDistM, float distM) {
 void immersiveUiReset(ImmersiveUiState* st) {
     st->lookingAtPalette = 0;
     st->paletteInUse = 0;
+    st->paletteAimed = 0;
 }
 
 int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
@@ -219,14 +220,17 @@ int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
     int heldInView = (in->palettePinned || in->paletteHandMode) && gazeKnown
             && in->paletteGazeDeg <= IMMERSIVE_PALETTE_HELD_LOOK_DEG;
     // A drag carries on wherever the palette has got to; the rest need it shown
-    st->paletteInUse = (in->paletteDragging
-            || (in->paletteShown && (in->paletteHovered || st->lookingAtPalette
-                                     || heldInView))) ? 1 : 0;
+    st->paletteAimed = (in->paletteDragging || (in->paletteShown && in->paletteHovered)) ? 1 : 0;
+    st->paletteInUse = (st->paletteAimed
+            || (in->paletteShown && (st->lookingAtPalette || heldInView))) ? 1 : 0;
     return (in->transportShown || in->modalOpen || in->grabbing || st->paletteInUse) ? 1 : 0;
 }
 
-int immersiveBarShown(int transportShown, const ImmersiveUiState* st) {
-    return transportShown && !(st != NULL && st->paletteInUse) ? 1 : 0;
+int immersiveBarShown(int transportShown, int transportForced, const ImmersiveUiState* st) {
+    if (!transportShown) {
+        return 0;
+    }
+    return transportForced || !(st != NULL && st->paletteAimed) ? 1 : 0;
 }
 
 int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed) {

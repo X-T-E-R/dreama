@@ -568,6 +568,7 @@ static void testUiShown(void) {
     in.paletteHandMode = 1;
     in.paletteGazeDeg = 0.0f;
     CHECK(immersiveUiStep(&st, &in) == 0);
+    CHECK(st.paletteInUse == 0 && st.paletteAimed == 0);
 }
 
 // Pinned, or up on a tracked hand, the palette is in use only while it is
@@ -621,39 +622,77 @@ static void testUiPaletteHeld(void) {
     CHECK(immersiveUiStep(&st, &in) == 0);
 }
 
-// The bar stands down while the palette is in use, so the eyes are not sent
-// between 2 m and 8 m; Java's word otherwise
+// The bar stands down while the ray is on the palette or drags it, so the
+// eyes are not sent between 2 m and 8 m; a look does not, as a palette pinned
+// 20 degrees under the gaze is looked at whenever the viewer looks ahead; and
+// held up by Java (an error card, a pause) it never gives way
 static void testBarShown(void) {
     ImmersiveUiState st;
     immersiveUiReset(&st);
-    CHECK(immersiveBarShown(0, &st) == 0);
-    CHECK(immersiveBarShown(1, &st) == 1);
-    CHECK(immersiveBarShown(1, NULL) == 1);
-    CHECK(immersiveBarShown(0, NULL) == 0);
+    CHECK(immersiveBarShown(0, 0, &st) == 0);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    CHECK(immersiveBarShown(1, 0, NULL) == 1);
+    CHECK(immersiveBarShown(0, 0, NULL) == 0);
+    // Forced but not up is not up
+    CHECK(immersiveBarShown(0, 1, &st) == 0);
     ImmersiveUiIn in = uiNothing();
     in.transportShown = 1;
     in.paletteShown = 1;
     in.palettePinned = 1;
+    // Pinned 20 degrees under the gaze, looked ahead: the palette is in use
+    // (the dim, the ray), the bar stays up and can be pointed at
     in.paletteGazeDeg = 20.0f;
-    // Still something up (the ray stays), but not the bar
     CHECK(immersiveUiStep(&st, &in) == 1);
-    CHECK(immersiveBarShown(1, &st) == 0);
-    // Looked away from the palette, it comes back
-    in.paletteGazeDeg = 70.0f;
-    CHECK(immersiveUiStep(&st, &in) == 1);
-    CHECK(immersiveBarShown(1, &st) == 1);
-    // Back on it, then the palette closed: back again
-    in.paletteGazeDeg = 20.0f;
+    CHECK(st.paletteInUse == 1 && st.paletteAimed == 0);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // Looked straight at, the same
+    in.paletteGazeDeg = 0.0f;
     immersiveUiStep(&st, &in);
-    CHECK(immersiveBarShown(1, &st) == 0);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // The ray on it: the bar stands down, the ray stays
+    in.paletteHovered = 1;
+    CHECK(immersiveUiStep(&st, &in) == 1);
+    CHECK(st.paletteAimed == 1);
+    CHECK(immersiveBarShown(1, 0, &st) == 0);
+    // ... unless Java holds it up: an error's retry and back are on it
+    CHECK(immersiveBarShown(1, 1, &st) == 1);
+    // The ray off it: back
+    in.paletteHovered = 0;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // Dragged (the palette or a slider on it), wherever the eyes are
+    in.paletteDragging = 1;
+    in.paletteGazeDeg = 70.0f;
+    immersiveUiStep(&st, &in);
+    CHECK(st.paletteAimed == 1);
+    CHECK(immersiveBarShown(1, 0, &st) == 0);
+    CHECK(immersiveBarShown(1, 1, &st) == 1);
+    in.paletteDragging = 0;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // Pointed at, then the palette closed: back again
+    in.paletteHovered = 1;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, 0, &st) == 0);
     in.paletteShown = 0;
     immersiveUiStep(&st, &in);
-    CHECK(immersiveBarShown(1, &st) == 1);
-    // Reset lets go of it
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // A hand raised by a tracked hand and looked at: not the bar's business
+    in = uiNothing();
+    in.transportShown = 1;
     in.paletteShown = 1;
+    in.paletteHandMode = 1;
+    in.paletteGazeDeg = 10.0f;
     immersiveUiStep(&st, &in);
+    CHECK(st.paletteInUse == 1);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
+    // Reset lets go of it
+    in.paletteHovered = 1;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, 0, &st) == 0);
     immersiveUiReset(&st);
-    CHECK(immersiveBarShown(1, &st) == 1);
+    CHECK(st.paletteAimed == 0);
+    CHECK(immersiveBarShown(1, 0, &st) == 1);
 }
 
 // Looked at, the palette counts: in at 30 degrees, out past 40, so a glance

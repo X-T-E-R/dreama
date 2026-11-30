@@ -186,8 +186,9 @@ XrPosef immersivePanelPose(const struct XrCtx* ctx, int headLocked);
 int immersiveActive(const struct XrCtx* ctx);
 
 // Whether the local bar is up to draw and to point at: Java's word, but
-// round the viewer not while the palette is in use, which is nearer, so the
-// eyes are not sent between the two (immersiveBarShown)
+// round the viewer not while the ray is on the palette or drags it, which is
+// nearer, so the eyes are not sent between the two; never when Java holds it
+// up for an error or a pause (immersiveBarShown)
 int immersiveTransportShown(const struct XrCtx* ctx);
 
 // Whether the compositor's sphere shows the flat picture's image this frame,

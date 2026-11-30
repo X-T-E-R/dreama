@@ -1312,7 +1312,8 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // visibility explicitly; in PC streaming it shows automatically whenever the
 // VR control bar is visible (view->barArea) AND whenever Java turns it on for
 // a red network-degradation warning (ctx->transportVisible). Round the viewer
-// it stands down while the palette is in use (immersiveTransportShown).
+// it stands down while the ray is on the palette, unless Java holds it up
+// (immersiveTransportShown).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!screenShowTransportLayer(ctx->localMedia,
                                   ctx->screenAdjustActive || ctx->dmZoneDrag.active,

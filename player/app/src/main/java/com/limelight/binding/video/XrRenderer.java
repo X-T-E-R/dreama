@@ -781,6 +781,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // switch that takes the host-only buttons off the bar
     private native void nativeUploadTransport(long ctx, ByteBuffer pixels);
     private native void nativeSetTransport(long ctx, boolean visible);
+    // Whether the bar is held up (an error card, a pause): round the viewer it
+    // then never gives way to the palette
+    private native void nativeSetTransportForced(long ctx, boolean forced);
     private native void nativeSetLocalMedia(long ctx, boolean on);
     // depth3d G2: VR Quick Palette & passthrough dimmer native controls
     private native void nativeUploadPalette(long ctx, ByteBuffer sheet);
@@ -1413,8 +1416,19 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     }
 
     public void setTransportVisible(boolean visible) {
+        setTransportVisible(visible, false);
+    }
+
+    /**
+     * The bar's visibility, and whether it is held up whatever else is over the picture: an
+     * error, whose retry and back are drawn on the bar, or a pause. Round the viewer a held bar
+     * stays drawn and pointed at even with the ray on the palette; otherwise it gives way while
+     * the ray is on the palette or drags it.
+     */
+    public void setTransportVisible(boolean visible, boolean forced) {
         long c = nativeCtx;
         if (c != 0) {
+            nativeSetTransportForced(c, visible && forced);
             nativeSetTransport(c, visible);
         }
     }

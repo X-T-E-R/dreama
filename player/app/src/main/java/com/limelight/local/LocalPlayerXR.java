@@ -2399,7 +2399,9 @@ public class LocalPlayerXR extends Activity
                 }
             }
             if (errored) {
-                r.setTransportVisible(true);
+                // Held up: its retry and back are the way out, so it never gives way to the
+                // palette round the viewer
+                r.setTransportVisible(true, true);
                 float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                 boolean primary = errorSwitchQuality || errorCanRetry;
                 boolean retryHot = primary && TransportBar.onErrorRetry(x);
@@ -2420,7 +2422,8 @@ public class LocalPlayerXR extends Activity
                 r.setTransportVisible(false);
             } else {
                 boolean show = !on || since < BAR_LINGER_MS;
-                r.setTransportVisible(show);
+                // Paused it is held up, as the way back to playing
+                r.setTransportVisible(show, !on);
                 if (show) {
                     float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);

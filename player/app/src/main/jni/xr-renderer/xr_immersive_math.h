@@ -170,9 +170,14 @@ typedef struct {
 
 typedef struct {
     int lookingAtPalette;
-    // Out: the palette was in use on the last step, which the bar stands down
-    // for (the two are at 2 m and 8 m, and the eyes would go between them)
+    // Out: the palette was in use on the last step (the dim and the ray)
     int paletteInUse;
+    // Out: the ray was on the palette, or it was being dragged, on the last
+    // step, which the bar stands down for: the two are at 2 m and 8 m, and
+    // what is pointed at is where the eyes are. A look alone does not, as a
+    // palette pinned under the gaze is looked at whenever the viewer looks
+    // ahead, where the bar is.
+    int paletteAimed;
 } ImmersiveUiState;
 
 void immersiveUiReset(ImmersiveUiState* st);
@@ -181,8 +186,10 @@ void immersiveUiReset(ImmersiveUiState* st);
 int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in);
 
 // Whether the bar is drawn and taken as a target this frame round the
-// viewer: Java's word that it is up, but not over a palette in use
-int immersiveBarShown(int transportShown, const ImmersiveUiState* st);
+// viewer: Java's word that it is up, but not while the palette is pointed at
+// or dragged, unless Java holds it up (forced: an error, whose retry and back
+// are on the bar, or a pause), when it never gives way
+int immersiveBarShown(int transportShown, int transportForced, const ImmersiveUiState* st);
 
 // With nothing up, a press of the trigger (or a pinch) is not a click on the
 // picture: it brings the controls up, and with them the ray. 1 when this
