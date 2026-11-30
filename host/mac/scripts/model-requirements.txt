@@ -1,0 +1,17 @@
+# Python environment for scripts/convert_model.py (Core ML conversion of Depth Anything V2 Small).
+# Python 3.12. Installed into host/mac/.model-venv by scripts/fetch-model.sh.
+torch==2.7.0
+coremltools==9.0
+transformers==4.57.6
+numpy==2.5.5
+safetensors==0.8.0
+tokenizers==0.22.2
+huggingface-hub==0.36.2
+protobuf==7.36.2
+sympy==1.14.0
+attrs==26.1.0
+cattrs==26.2.1
+pyaml==26.7.0
+tqdm==4.70.1
+# Pillow feeds the image-input variant during validation.
+pillow==13.0.0

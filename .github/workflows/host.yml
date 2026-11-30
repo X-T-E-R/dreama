@@ -32,3 +32,27 @@ jobs:
         # the native build system copies Localizable.xcstrings uncompiled; swiftbuild
         # compiles it into zh-Hans.lproj like Xcode and like local builds do
         run: swift test --build-system swiftbuild
+
+  dreama-host:
+    name: Dreama Host (host/mac)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Protocol and network package
+        working-directory: host/mac/Packages/DreamaProtocol
+        run: swift test --build-system swiftbuild
+
+      - name: Host tests (unit + loopback e2e)
+        working-directory: host/mac
+        # the loopback test skips itself when the runner has no VideoToolbox encoder;
+        # nothing here asks for Screen Recording or Accessibility
+        run: swift test --build-system swiftbuild
+
+      - name: Release build of the app and tools
+        working-directory: host/mac
+        run: swift build -c release --build-system swiftbuild

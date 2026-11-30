@@ -1,0 +1,16 @@
+Depth Anything V2 Small (depth-anything/Depth-Anything-V2-Small-hf)
+Copyright (c) the Depth Anything V2 authors: Lihe Yang, Bingyi Kang, Zilong Huang,
+Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao.
+Licensed under the Apache License, Version 2.0. The licence text is shipped next to this
+file (LICENSE in the installed model folder, LICENSE-Apache-2.0.txt in the source tree).
+
+Source: https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf
+Paper:  Depth Anything V2, https://arxiv.org/abs/2406.09414
+
+Modifications made by Dreama Host's converter (host/mac/scripts/convert_model.py):
+the PyTorch weights were traced at a fixed input size with ImageNet normalisation and the
+position-embedding interpolation baked into the graph, and converted to a Core ML ML Program
+with float16 compute precision. The weights are otherwise unchanged.
+
+Only the Small model is used. The Base and Large models are under a non-commercial licence
+and are never downloaded or used by Dreama Host.

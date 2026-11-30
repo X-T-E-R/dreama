@@ -1,0 +1,51 @@
+/* Dreama Host 用户可见文字（简体中文）。代码只引用键名。 */
+
+"app.name" = "Dreama Host";
+
+"status.waiting" = "等待头显连接";
+"status.pairing" = "正在与 %@ 配对";
+"status.streaming" = "正在串流到 %@";
+"status.stream_detail" = "%d × %d · %d 帧/秒 · %@ · %@ Mbit/s";
+"status.depth" = "深度：%@";
+"status.paused" = "头显暂时没有响应，已暂停采集";
+"status.server_failed" = "服务未能启动（端口可能被占用），请查看日志";
+
+"depth.on" = "开（%@ 帧/秒，延迟 %@ 毫秒）";
+"depth.off" = "关";
+"depth.paused" = "已暂停";
+
+"pairing.title" = "%@ 请求配对";
+"pairing.prompt" = "%@ 请求配对 — PIN %@";
+"pairing.help" = "请在头显上输入这个 PIN。不是你发起的配对请点“拒绝”。";
+"pairing.reject" = "拒绝";
+
+"menu.devices" = "已配对设备";
+"menu.devices.none" = "没有已配对设备";
+"menu.devices.unknown" = "头显";
+"menu.devices.remove" = "移除";
+"menu.devices.entry" = "%@（%@）";
+"menu.host_fingerprint" = "本机指纹：%@";
+
+"menu.display" = "串流的屏幕";
+"menu.display.automatic" = "自动（主屏幕）";
+"menu.display.entry" = "%@（%d × %d）";
+"menu.display.fallback_name" = "显示器 %u";
+
+"permission.screen" = "屏幕录制";
+"permission.accessibility" = "辅助功能";
+"permission.granted" = "%@：已允许";
+"permission.missing" = "%@：未允许，点按前往设置…";
+
+"model.ready" = "深度模型：%@";
+"model.loading" = "深度模型：正在加载…";
+"model.missing" = "深度模型未安装：请运行 host/mac/scripts/fetch-model.sh";
+"model.failed" = "深度模型加载失败，请查看日志";
+
+"menu.open_logs" = "打开日志";
+"menu.launch_at_login" = "登录时自动打开";
+"menu.quit" = "退出";
+
+"alert.launch_at_login_failed.title" = "无法设置登录时自动打开";
+"alert.launch_at_login_failed.body" = "请把 Dreama Host 移到“应用程序”文件夹后再试，或在“系统设置 › 通用 › 登录项”里手动添加。";
+
+"button.ok" = "好";
