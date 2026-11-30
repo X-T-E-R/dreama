@@ -553,8 +553,10 @@ float screenHeadUiDistM(float baseM, float screenViewerDistM);
 // pushed out past 12 deg (or pulled in past 110) shows 12 (110) while it keeps W, and comes back
 // to the angle it had when it is brought back: a distance round trip changes nothing.
 //
-// screenNominalWidthFor checks a W read back from a save against the size and distance saved
-// with it, once, when a playback starts (Java does it before nativeSetLocalScreenNominalWidth):
+// screenNominalWidthFor checks a W read back from a save, once, when a playback starts, against
+// the screen as it was put back (screenNominalWidthForPlacement: the restored pose's width at
+// the distance it was placed at), or against the size and distance stored with it for the
+// palette's own copy (PaletteStore.readGlobal):
 // the W is the screen's while it still accounts for them: at the 12 deg edge (within
 // SCREEN_NOMINAL_EDGE_TOL_DEG: a save in place reads the angle off a head a little nearer or
 // farther than the screen was set, 0.6 m at 14 m or 2 cm at 0.5 m) one no wider than what they
@@ -571,6 +573,11 @@ float screenNominalWidthFor(float keptW, float fovDeg, float distM);
 // The W the screen has: keptW where there is one (> 0, held to the range), else the width shown,
 // fovDeg at distM. No check against what is shown, which the head moving changes.
 float screenKeptNominalWidth(float keptW, float fovDeg, float distM);
+// screenNominalWidthFor against a screen as it is placed (a restored pose: its width, radius
+// and the distance it was put at), for the once-a-playback check of a stored W: the angle that
+// screen makes at that distance is the one checked
+float screenNominalWidthForPlacement(float keptW, float width, float placedDistM, float radius,
+                                     int curved);
 // The angular width a screen of nominal width W shows at distM: clamped to 12..110 deg
 float screenFovForNominalWidth(float nominalW, float distM);
 // F4/C2: Applies a distance change to a screen of nominal width W. The distance is limited only by

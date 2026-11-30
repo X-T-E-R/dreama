@@ -1876,8 +1876,16 @@ typedef struct XrCtx {
     // The local screen's nominal width (screenNominalWidthFor; 0 for none, the width it shows):
     // what the palette's size, the 巨幕 preset and the stick's size axis last set, kept through
     // distance changes so a round trip comes back to the angle it left. Set by the screen
-    // adjust's results and the palette's commands; a corner resize clears it.
+    // adjust's results, the palette's commands and a corner resize (the width it drags to).
     float screenNominalW;
+    // The one Java sent from the save, still to be checked against the screen as it was put
+    // back (screenNominalWidthForPlacement), once it is placed and out of a room
+    int screenNominalCheckPending;
+    // A local corner resize that has not been saved yet: its last angle and distance, saved as
+    // a screen adjust is (IN_ADJUST_SAVED) once the grab lets go
+    int resizeSavePending;
+    float resizeFovDeg;
+    float resizeDistM;
     ScreenViewDist screenViewDist;
     // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
     // while the screen sits where it left it, else the origin's), once a frame; what the

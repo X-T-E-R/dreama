@@ -5,6 +5,7 @@ import com.limelight.binding.video.XrShared
 import com.limelight.local.danmaku.DanmakuBackingMode
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.LocalScreenDims
 import com.limelight.local.stream.MapPrefsStore
 import com.limelight.local.stream.PaletteHand
 import com.limelight.local.stream.StreamSettingsMapper
@@ -2232,6 +2233,67 @@ class PaletteStateAndPersistenceTest {
         assertEquals(ScreenReadout.flatWidthMeters(12f, 40f), c2.screenNominalWidthM, 1e-3f)
     }
 
+
+    @Test
+    fun aCornerResizeIsSavedAsAnAdjustAndSurvivesAPaletteSaveAndARestart() {
+        // Review report: 50 deg at 3 m dragged by a corner to 70 deg at 3 m, then any palette
+        // save wrote 50 deg (and its W) back, and after a restart a push to 3.1 m showed 48.6 deg
+        val w70 = ScreenReadout.flatWidthMeters(70f, 3f)
+        val store = MapPrefsStore()
+        PaletteStore.saveGlobal(store, GlobalPaletteSettings(screenFovDeg = 50f, screenDistM = 3f))
+        val c = PaletteController(initialGlobal = PaletteStore.readGlobal(store))
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertEquals(50f, c.global.screenFovDeg, 0.05f) // the centimetre keys
+
+        // The resize let go: native's IN_ADJUST_SAVED with its angle, distance and W, which the
+        // renderer writes to the local keys and hands the palette through the mailbox
+        val fovOut = Math.round(70f * 10f) / 10f
+        val distOut = Math.round(3f * 100f) / 100f
+        val wOut = Math.round(w70 * 1000f) / 1000f
+        PreferenceConfiguration.saveLocalScreenDimensions(store, fovOut, distOut, wOut)
+        val m = PaletteInputMailbox()
+        val d = PaletteDrainedInput()
+        assertTrue(m.offerSavedScreenDims(fovOut, distOut, wOut))
+        assertTrue(m.drainOnWorker(d))
+        applyDrainedPaletteInput(c, d)
+        assertEquals(70f, c.global.screenFovDeg, 1e-3f)
+        assertEquals(3f, c.global.screenDistM, 1e-3f)
+        assertEquals(wOut, c.screenNominalWidthM, 1e-4f)
+
+        // Some other palette setting saved: the keys keep the resize's size, distance and W
+        PaletteStore.saveGlobal(store, c.global.copy(floatPct = 20))
+        val ps: com.limelight.local.stream.PrefsStore = store
+        val sizeM = LocalScreenDims.sizeCm(ps, 30) / 100f
+        val distM = LocalScreenDims.distCm(ps, 30) / 100f
+        assertEquals(3f, distM, 1e-3f)
+        assertEquals(70f, ScreenReadout.fovDegFromFlatWidth(sizeM, distM), 0.1f)
+        assertEquals(wOut, LocalScreenDims.nominalWidthMm(ps) / 1000f, 1e-4f)
+
+        // Restart: the palette reads it back, and a push to 3.1 m keeps the angle the resize
+        // left (2 atan(W / 6.2) = 68.2 deg, not the 48.6 deg of the 50 deg width)
+        val back = PaletteController(initialGlobal = PaletteStore.readGlobal(store))
+        back.selectTab(XrShared.PALETTE_TAB_SCREEN)
+        assertEquals(70f, back.global.screenFovDeg, 0.1f)
+        assertEquals(wOut, back.screenNominalWidthM, 1e-3f)
+        dragDist(back, 3f, 3.1f)
+        val want = ScreenReadout.fovForNominalWidth(wOut, 3.1f)
+        assertEquals(want, back.global.screenFovDeg, 0.05f)
+        assertTrue(back.global.screenFovDeg > 68f)
+        dragDist(back, 3.1f, 3f)
+        assertEquals(70f, back.global.screenFovDeg, 0.05f)
+
+        // In the same session, after the resize: the distance row keeps the new width, and the
+        // size row steps from the new size
+        dragDist(c, 3f, 6f, 3f)
+        assertEquals(70f, c.global.screenFovDeg, 0.05f)
+        dragDist(c, 3f, 3.1f)
+        assertEquals(want, c.global.screenFovDeg, 0.05f)
+        dragDist(c, 3.1f, 3f)
+        assertEquals(70f, c.global.screenFovDeg, 0.05f)
+        c.stepRow(0, 1)
+        assertTrue(c.global.screenFovDeg > 70f)
+        assertEquals(ScreenReadout.flatWidthMeters(c.global.screenFovDeg, 3f), c.screenNominalWidthM, 1e-3f)
+    }
 
     @Test
     fun aSaveReadOffAnOffsetHeadKeepsTheWidth() {

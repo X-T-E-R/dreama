@@ -90,15 +90,15 @@ class PaletteInputMailbox {
     private val pendingPageSteps = AtomicInteger(0)
     private val continuousDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
-    // The screen adjust's last saved size and distance not yet drained, or NO_DIMS, and the
-    // nominal width saved with them (written first, read after: see drainOnWorker)
-    // (size, distance and nominal width in one long, so a drain never pairs one save's
-    // dimensions with another's width)
+    // The last saved screen size not yet drained, or NO_DIMS: a stick adjust's or a corner
+    // resize's, its angle, distance and nominal width packed into the one long (packSaved), so a
+    // drain never pairs one save's dimensions with another's width
     private val pendingSavedDims = AtomicLong(NO_DIMS)
 
     /**
-     * Called on the XR render thread when a screen adjust is saved, before that frame's palette
-     * input is offered: whatever drain sees the input sees these with it, and applies them first.
+     * Called on the XR render thread when a screen adjust or a corner resize is saved, before
+     * that frame's palette input is offered: whatever drain sees the input sees these with it,
+     * and applies them first.
      * Returns `true` iff the caller should post its drain Runnable to the worker.
      */
     @JvmOverloads

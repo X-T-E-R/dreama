@@ -326,7 +326,8 @@ data class GlobalPaletteSettings(
     val giantPrevFovDeg: Float = 50f,
     val giantPrevDistM: Float = 3.0f,
     // The screen's nominal flat width (ScreenReadout.nominalWidthFor): set by the size row, the
-    // stick's size axis, the 巨幕 preset and the resets; kept by a distance change, which shows
+    // stick's size axis, a corner resize (both through syncExternalScreen), the 巨幕 preset and
+    // the resets; kept by a distance change, which shows
     // it at fovForNominalWidth (held to 12..110 deg), so a distance round trip changes nothing.
     // Checked against the stored size and distance once, when read from a save
     // (PaletteStore.readGlobal); from then on taken as it is (ScreenReadout.keptNominalWidth: 0

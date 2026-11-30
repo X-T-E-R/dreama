@@ -1590,8 +1590,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenGiant(JNIEnv* en
     pthread_mutex_unlock(&ctx->localCmdLock);
 }
 
-// The nominal width stored with the local placement (screenNominalWidthFor; 0 for none), sent
-// once at the start so a screen left pushed out past 12 deg keeps the width it had
+// The nominal width stored with the local placement (0 for none), sent once at the start so a
+// screen left pushed out past 12 deg keeps the width it had; checked, once, against the screen
+// as it was put back (screenNominalWidthForPlacement, in updateLocalMediaInput)
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_XrRenderer_nativeSetLocalScreenNominalWidth(JNIEnv* env,
                                                                             jobject thiz,

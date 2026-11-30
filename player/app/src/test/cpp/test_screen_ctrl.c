@@ -5737,6 +5737,60 @@ static void testNominalWidthSurvivesTheHead(void) {
     CHECK_NEAR(screenNominalWidthFor(w0, 100.0f, 0.5f), screenFlatWidth(100.0f, 0.5f), 1e-4f);
 }
 
+// Review report: 50 deg at 3 m dragged by a corner to 70 deg at 3 m, restarted, then pushed to
+// 3.1 m came back 48.6 deg: the startup check took W against the size and distance keys (still
+// 50 deg, as the resize only saved the pose) and swapped it for their width. Now the resize is
+// saved as an adjust is (keys and palette, xr_input.c emitResizeSave) and the check is against
+// the restored pose itself (screenNominalWidthForPlacement), so either way W survives.
+static void testCornerResizeKeepsWAcrossRestart(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    const float curves[2] = { 0.0f, 0.5f };
+    for (int i = 0; i < 2; i++) {
+        float curve = curves[i];
+        int curved = curve > SCREEN_CURVE_EPS;
+        // The resize: the placement it makes and the W it sets (xr_input.c applyGrab)
+        float pw = 0.0f, pr = 0.0f;
+        screenPlacementForLocal(70.0f, 3.0f, curve, 1, &pw, &pr);
+        float w = screenKeptNominalWidth(0.0f, 70.0f, 3.0f);
+        CHECK_NEAR(w, screenFlatWidth(70.0f, 3.0f), 1e-5f);
+        CHECK_NEAR(screenFovFromPlacement(pw, 3.0f, pr, curved), 70.0f, 0.05f);
+
+        // Restart: W read back (mm in the prefs) and checked against the pose put back
+        float wSaved = roundf(w * 1000.0f) / 1000.0f;
+        float wBack = screenNominalWidthForPlacement(wSaved, pw, 3.0f, pr, curved);
+        CHECK_NEAR(wBack, wSaved, 1e-6f);
+        // ...and the first push keeps the angle the resize left (no jump to the 50 deg width)
+        float fov31 = screenFovForNominalWidth(wBack, 3.1f);
+        CHECK_NEAR(fov31, 2.0f * atanf(wSaved / 6.2f) * 180.0f / (float)M_PI, 1e-3f);
+        CHECK(fov31 > 68.0f && fov31 < 69.0f);
+        // What the old check did: against the stale 50 deg keys, W became theirs, and 3.1 m
+        // showed 48.6 deg
+        float wOld = screenNominalWidthFor(wSaved, 50.0f, 3.0f);
+        CHECK_NEAR(wOld, w0, 1e-5f);
+        CHECK_NEAR(screenFovForNominalWidth(wOld, 3.1f), 48.6f, 0.1f);
+
+        // A pose saved by an older resize (W from before it, 50 deg's): the check against the
+        // pose swaps it for the width the pose makes, so the push starts from 70 deg there too
+        float wLegacy = screenNominalWidthForPlacement(w0, pw, 3.0f, pr, curved);
+        CHECK_NEAR(screenFovForNominalWidth(wLegacy, 3.0f), 70.0f, 0.05f);
+        CHECK(screenFovForNominalWidth(wLegacy, 3.1f) > 68.0f);
+    }
+    // Flat: the placed distance read a little off the one it was resized at (the head was off the
+    // origin) still keeps W, as a flat screen's width is W whatever the distance
+    {
+        float pw = 0.0f, pr = 0.0f;
+        screenPlacementForLocal(70.0f, 3.0f, 0.0f, 1, &pw, &pr);
+        float w = screenKeptNominalWidth(0.0f, 70.0f, 3.0f);
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 3.3f, pr, 0), w, 1e-6f);
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 2.7f, pr, 0), w, 1e-6f);
+        // None saved: the width the pose makes
+        CHECK_NEAR(screenNominalWidthForPlacement(0.0f, pw, 3.0f, pr, 0), pw, 1e-4f);
+        // A placed distance out of range reads as the nearest end
+        CHECK_NEAR(screenNominalWidthForPlacement(w, pw, 0.1f, pr, 0),
+                   screenNominalWidthFor(w, screenFovFromPlacement(pw, 0.5f, pr, 0), 0.5f), 1e-6f);
+    }
+}
+
 // Headset report: pushed as far as it goes, then made bigger or smaller, the screen was no longer
 // as far as it goes (the far end was where the screen got to 12 deg wide, so it moved with the
 // size). Now the far end is 40 m and the near end 0.5 m for every size, and a resize never
@@ -5910,5 +5964,6 @@ int main(void) {
     testFarthestStaysFarthestAcrossResize();
     testNominalWidthRoundTrip();
     testNominalWidthSurvivesTheHead();
+    testCornerResizeKeepsWAcrossRestart();
     return checksDone("xr_screen_ctrl");
 }

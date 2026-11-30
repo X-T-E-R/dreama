@@ -152,6 +152,12 @@ float screenKeptNominalWidth(float keptW, float fovDeg, float distM) {
                   SCREEN_NOMINAL_MIN_W, SCREEN_NOMINAL_MAX_W);
 }
 
+float screenNominalWidthForPlacement(float keptW, float width, float placedDistM, float radius,
+                                     int curved) {
+    float d = screenClampDist(placedDistM);
+    return screenNominalWidthFor(keptW, screenFovFromPlacement(width, d, radius, curved), d);
+}
+
 float screenFovForNominalWidth(float nominalW, float distM) {
     return screenClampDistFov(screenFovFromFlatWidth(nominalW, screenClampDist(distM)));
 }

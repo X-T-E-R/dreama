@@ -2249,13 +2249,13 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (localMedia) {
             distance = prefs.vrLocalDistanceCm / 100.0f;
             quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
-            // The nominal width kept with the stored placement, for the stick's distance to keep:
-            // checked here, once, against the size and distance stored with it (none, or one that
-            // does not fit them, is the width they make). Native takes it as it is from then on
-            float storedFov = ScreenReadout.clampDistFov(
-                    ScreenReadout.fovDegFromFlatWidth(quadWidth, distance));
-            float nominalW = ScreenReadout.nominalWidthFor(prefs.vrLocalNominalWidthMm / 1000.0f,
-                    storedFov, distance);
+            // The nominal width kept with the stored placement, for the stick's distance to keep.
+            // Native checks it, once, against the screen as it was put back (the restored pose's
+            // width at the distance it was placed at; with no pose, the size and distance it is
+            // placed from): none, or one that does not fit it, is the width that screen makes.
+            // Not against the size and distance keys, which a pose saved by a corner resize in
+            // an older build does not match.
+            float nominalW = Math.max(0, prefs.vrLocalNominalWidthMm) / 1000.0f;
             synchronized (nativeLock) {
                 if (nativeCtx != 0) {
                     nativeSetLocalScreenNominalWidth(nativeCtx, nominalW);

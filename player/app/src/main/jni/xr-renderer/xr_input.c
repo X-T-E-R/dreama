@@ -863,6 +863,7 @@ static void applyScreenGiant(XrCtx* ctx, int on, float fovDeg, float distM, floa
         ctx->adjustSnap.valid = 0;
     }
     ctx->screenNominalW = nominalW;
+    ctx->screenNominalCheckPending = 0;
     float fov = screenClampDistFov(fovDeg);
     float dist = screenClampDist(distM);
     float qCurve = screenQuantizeCurve(curve);
@@ -896,6 +897,7 @@ static void applyLocalScreenDims(XrCtx* ctx, float fovDeg, float distM, float cu
     }
     ctx->giantSnap.valid = 0;
     ctx->screenNominalW = nominalW;
+    ctx->screenNominalCheckPending = 0;
     ScreenPlacementState ps;
     ps.placementValid = ctx->placementValid;
     ps.sliderSeen = ctx->sliderSeen;
@@ -1031,8 +1033,10 @@ void applyPendingLocalCmds(XrCtx* ctx, int allowPlacement) {
         ctx->palettePendingHaptic = paletteMergeHaptic(ctx->palettePendingHaptic, cmd.pendingHaptic);
     }
     if (cmd.hasNominalW) {
-        // Ahead of the placement commands in the batch: theirs, sent later, stand
+        // Ahead of the placement commands in the batch: theirs, sent later, stand. The saved
+        // one, checked against the restored screen before the stick first reads it
         ctx->screenNominalW = cmd.nominalW;
+        ctx->screenNominalCheckPending = 1;
     }
     if (allowPlacement && (cmd.hasScreenDims || cmd.hasScreenGiant)) {
         // Both in one batch run in the order they were sent, so the later one's numbers stand
@@ -1515,9 +1519,14 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         float clampedFov = screenClampLocalSizeTarget(startFov, targetFov);
         screenPlacementForLocal(clampedFov, d, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
-        // A new size, set here: its width is the screen's nominal width from now on (saved with
-        // the pose, so a restart does not bring back the one from before)
+        // A new size, set here: its width is the screen's nominal width from now on, and when
+        // the grab lets go it is saved as a stick adjust's is (size, distance and W to the
+        // local keys and the palette), so a restart or a palette save keeps it
         ctx->screenNominalW = screenKeptNominalWidth(0.0f, clampedFov, d);
+        ctx->screenNominalCheckPending = 0;
+        ctx->resizeSavePending = 1;
+        ctx->resizeFovDeg = screenClampDistFov(clampedFov);
+        ctx->resizeDistM = screenClampDist(d);
     }
     else {
         // R1: PC streaming corner resize matches main strictly (30..90 deg, max width 16 m)
@@ -1778,6 +1787,30 @@ static int canPoint(XrCtx* ctx, const InputFrame* f, int h) {
     return !f->pinchOnly[h] && !(gazePointing(ctx) && !handInUse(ctx, h));
 }
 
+// A local corner resize let go (whichever way the grab ended): saved as a stick adjust is,
+// so the local size and distance keys, the palette and the nominal width all take the new
+// size, and a later palette save writes it rather than the one from before. Nothing in a
+// room or round the viewer (their placement is not the one saved), nor over an adjust's own
+// save on the same frame.
+static void emitResizeSave(XrCtx* ctx, float* out, int skip) {
+    if (!ctx->resizeSavePending || ctx->grabMode == GRAB_RESIZE) {
+        return;
+    }
+    ctx->resizeSavePending = 0;
+    if (!ctx->localMedia || skip || out[IN_ADJUST_SAVED] != 0.0f) {
+        return;
+    }
+    float fovDeg = ctx->resizeFovDeg;
+    float distM = ctx->resizeDistM;
+    out[IN_ADJUST_SAVED] = 1.0f;
+    out[IN_ADJUST_FOV_TENTHS] = roundf(fovDeg * 10.0f);
+    out[IN_ADJUST_DIST_CM] = roundf(distM * 100.0f);
+    out[IN_ADJUST_NOMINAL_W_MM] = roundf(ctx->screenNominalW * 1000.0f);
+    out[IN_ADJUST_INCHES] = (float)screenDiagonalInches(fovDeg, distM);
+    out[IN_ADJUST_PRESET] = (float)screenSizePresetIndex(fovDeg);
+    LOGEV("depth3d: corner resize saved (fov %.1f deg, dist %.2f m)", fovDeg, distM);
+}
+
 // Gaze has no button of its own, so a pinch from either hand clicks wherever
 // the eyes have landed
 static void gazeTrigger(XrCtx* ctx, const InputFrame* f) {
@@ -1819,6 +1852,7 @@ static void releaseInput(XrCtx* ctx, float* out) {
         ctx->grabByGaze = 0;
         ctx->poseDirty = 1;
     }
+    emitResizeSave(ctx, out, roomEffective(ctx) > 0 || immersiveActive(ctx));
     float fovDeg = 0.0f;
     float distM = 0.0f;
     if (screenInputLandGlide(&ctx->screenCtrl, &fovDeg, &distM)) {
@@ -4481,6 +4515,18 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float dist = screenDistanceFrom(ctx->screenPose, distRef);
     in.curDistM = dist;
     in.curFovDeg = screenFovFromPlacement(ctx->screenWidth, dist, ctx->screenRadius, f->curved);
+    if (ctx->screenNominalCheckPending && ctx->placementValid && ctx->screenWidth > 1e-3f
+            && !in.inRoom && ctx->grabMode == GRAB_NONE
+            && !ctx->screenCtrl.adjustActive && !ctx->screenCtrl.adjustGliding) {
+        // The saved W, once, against the screen as it was put back: its width at the distance
+        // it was placed at (not the head's, which moves). One that does not fit it (a resize
+        // saved by a build that did not keep W with it) is the width that screen makes
+        ctx->screenNominalCheckPending = 0;
+        float placed = ctx->screenPlacedDistM >= 0.25f ? ctx->screenPlacedDistM : dist;
+        ctx->screenNominalW = screenNominalWidthForPlacement(ctx->screenNominalW,
+                                                             ctx->screenWidth, placed,
+                                                             ctx->screenRadius, f->curved);
+    }
     in.curNominalWidthM = ctx->screenNominalW;
 
     ScreenInputResult res;
@@ -4766,6 +4812,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_STICK_BADGE_STICK_X] = badgeOut.stickX;
     f->out[IN_STICK_BADGE_STICK_Y] = badgeOut.stickY;
     f->out[IN_STICK_BADGE_LIMITS] = (float)badgeOut.limitMask;
+
+    emitResizeSave(ctx, f->out, in.inRoom || res.adjustActive || res.adjustGliding);
 
     // Only clicks that began on a control (e.g. visible TransportBar) pass
     // VR_BUTTON_LEFT to Java; screen clicks use IN_LOCAL_PLAY_PAUSE instead.
