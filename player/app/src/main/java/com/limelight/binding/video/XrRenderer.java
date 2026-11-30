@@ -800,6 +800,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetImmersiveMode(long ctx, int projection, int layout);
     private native void nativeSetPictureHold(long ctx, boolean on);
     private native void nativeSetImmersiveOwnPass(long ctx, boolean on);
+    private native void nativeSetImmersiveUiDist(long ctx, float distM);
     private native void nativeSetLocalScreenDimensions(long ctx, float fovDeg, float distM,
                                                        float curvature);
     private native void nativeSetLocalScreenGiant(long ctx, boolean on, float fovDeg, float distM,
@@ -1544,6 +1545,8 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 }
 
                 nativeSetLocalMedia(nativeCtx, localMedia);
+                // A debug build's panel distance round the viewer, 0 for the default
+                nativeSetImmersiveUiDist(nativeCtx, ImmersiveUiDist.read());
                 synchronized (nativeLock) {
                     // A request made before the session was up
                     nativeSetImmersiveOwnPass(nativeCtx, immersiveOwnPass);

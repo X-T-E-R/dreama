@@ -64,6 +64,16 @@ int immersiveActive(const XrCtx* ctx) {
     return ctx != NULL && ctx->imm.active && !ctx->imm.broken;
 }
 
+int immersiveTransportShown(const XrCtx* ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    if (!ctx->localMedia || !immersiveActive(ctx)) {
+        return ctx->transportVisible ? 1 : 0;
+    }
+    return immersiveBarShown(ctx->transportVisible, &ctx->imm.ui);
+}
+
 int immersiveUsesFlatImage(const XrCtx* ctx) {
     return immersiveActive(ctx) && ctx->imm.path == IMMERSIVE_PATH_LAYER;
 }
@@ -222,20 +232,49 @@ static void switchPath(XrCtx* ctx, int path, const char* why) {
     ctx->warpRedraw = 1;
 }
 
+void immersiveSetUiDist(XrCtx* ctx, float distM) {
+    if (ctx == NULL) {
+        return;
+    }
+    // 0 for the default; anything else held within the range, in millimetres
+    int mm = 0;
+    if (isfinite(distM) && distM > 0.0f) {
+        mm = (int)lroundf(immersivePanelDistClamp(distM) * 1000.0f);
+    }
+    int was = atomic_exchange_explicit(&ctx->imm.uiDistMm, mm, memory_order_relaxed);
+    if (mm != was) {
+        LOGI("immersive: the panel and what hangs off the head at %.2f m (debug%s)",
+             immersiveUiDistM(ctx), mm == 0 ? ", the default" : "");
+    }
+}
+
+float immersiveUiDistM(const XrCtx* ctx) {
+    if (ctx == NULL) {
+        return IMMERSIVE_PANEL_DIST_M;
+    }
+    int mm = atomic_load_explicit(&ctx->imm.uiDistMm, memory_order_relaxed);
+    return immersivePanelDistClamp((float)mm / 1000.0f);
+}
+
+float immersiveUiPanelWidthM(const XrCtx* ctx) {
+    return immersivePanelWidthM(immersiveUiDistM(ctx));
+}
+
 XrPosef immersivePanelPose(const XrCtx* ctx, int headLocked) {
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
+    float dist = immersiveUiDistM(ctx);
     if (headLocked) {
-        pose.position.z = -IMMERSIVE_PANEL_DIST_M;
+        pose.position.z = -dist;
         return pose;
     }
     const XrImmersive* im = &ctx->imm;
     float origin[3] = { 0.0f, 0.0f, 0.0f };
     float pos[3];
     float q[4];
-    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, im->yawValid ? im->anchor : origin, pos,
-                        q);
+    immersivePanelPlace(im->yawValid ? im->yaw : 0.0f, dist, im->yawValid ? im->anchor : origin,
+                        pos, q);
     pose.position.x = pos[0];
     pose.position.y = pos[1];
     pose.position.z = pos[2];
@@ -985,4 +1024,15 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveOwnPass(JNIEnv* en
     (void)env;
     (void)thiz;
     immersiveSetOwnPass((XrCtx*)(intptr_t)handle, on ? 1 : 0);
+}
+
+// A debug build's distance for the panel round the viewer, 0 for the default,
+// any thread
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetImmersiveUiDist(JNIEnv* env, jobject thiz,
+                                                                      jlong handle,
+                                                                      jfloat distM) {
+    (void)env;
+    (void)thiz;
+    immersiveSetUiDist((XrCtx*)(intptr_t)handle, (float)distM);
 }

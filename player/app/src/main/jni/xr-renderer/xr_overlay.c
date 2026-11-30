@@ -6158,6 +6158,7 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
     }
     static const int DROP_ORDER[] = {
         OVERLAY_SLOT_TOAST,
+        OVERLAY_SLOT_IMMERSIVE_DIM,
         OVERLAY_SLOT_GROUND_GLOW,
         OVERLAY_SLOT_GROUND_GRID,
         OVERLAY_SLOT_MODELS,
@@ -6188,6 +6189,21 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
                 }
             }
         }
+    }
+    return kept;
+}
+
+int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int sphereTo,
+                           int* keepOut) {
+    if (slotKinds == NULL || keepOut == NULL || count <= 0) {
+        return 0;
+    }
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        int keep = i >= sphereFrom && i < sphereTo
+                && slotKinds[i] != OVERLAY_SLOT_IMMERSIVE_DIM;
+        keepOut[i] = keep ? 1 : 0;
+        kept += keepOut[i];
     }
     return kept;
 }

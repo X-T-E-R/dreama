@@ -257,12 +257,24 @@ typedef struct {
     // The pinned palette's size against its own: pulled in nearer than
     // PALETTE_PIN_DIST_M in front of a near picture, it shrinks with the distance
     // so it covers the same angle. 0 or 1 is its own size; one pinned where it
-    // stood (from the hand) keeps its own.
+    // stood (from the hand) keeps its own. Pinned out at farPinDistM it grows
+    // the same way, above 1.
     float pinScale;
+    // How far in front the palette opens pinned for a controller with the
+    // picture round the viewer (IMMERSIVE_PALETTE_PIN_DIST_M), else 0; set by
+    // the caller each frame. Hand tracking keeps PALETTE_PIN_DIST_M, within
+    // reach of the fingers. pinFar: the pinned spot is one of those, which is
+    // not reused where it is not wanted.
+    float farPinDistM;
+    int pinFar;
 
     int animMode;
     int64_t animStartNs;
     XrPosef animFromPose;
+    // The size against its own it flies from, and is at while it flies, so
+    // one going between the hand and a far pin grows or shrinks on the way
+    float animFromScale;
+    float animScale;
 
     // Eye-correction orientation low-pass filter state
     int lpfValid;

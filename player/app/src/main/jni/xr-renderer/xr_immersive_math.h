@@ -91,45 +91,69 @@ float immersiveWrapAngle(float a);
 float immersiveRecentredYaw(float headYaw, float spaceYaw);
 
 // The panel nobody sees that the subtitles, the bar and the pointer go
-// against with the picture round the viewer: always this far, and this wide
-// as an angle from there, whatever the screen is set to (巨幕, a room).
+// against with the picture round the viewer: this far, and this wide as an
+// angle from there, whatever the screen is set to (巨幕, a room).
 //
-// Far, because the picture is at infinity: watching it the eyes are all but
-// parallel, and anything near makes them converge to read it and diverge
-// again after. At 2.5 m that was 1.44 degrees of vergence (0.4 dioptres) to
-// put on and take off at every glance; at 8 m it is 0.45 (0.125 D), inside
-// the 15 to 30 arcminutes of fusion slack, and no nearer than the lenses' own
-// focus either way. Not farther: past about 10 m the gain is a few
-// hundredths of a degree, while the ray from the hand gets long and its end
-// harder to hold still. The width keeps the same 50 degrees, so everything on
-// it is as big to the eye as it was (the bar's texture is about 32 texels a
-// degree, the subtitles' about 29, both over the display's 20 or so pixels a
-// degree).
+// Far, because most of a 180 or 360 picture is far: watching it the eyes are
+// all but parallel, and anything near makes them converge to read it and
+// diverge again after. At 2.5 m that was 1.44 degrees of vergence (0.4
+// dioptres) to put on and take off at every glance; at 8 m it is 0.45
+// (0.125 D), inside the 15 to 30 arcminutes of fusion slack. Not farther:
+// past about 10 m the gain is a few hundredths of a degree, while the ray
+// from the hand gets long and its end harder to hold still. The width keeps
+// the same 50 degrees, so everything on it is as big to the eye as it was
+// (the bar's texture is about 32 texels a degree, the subtitles' about 29,
+// both over the display's 20 or so pixels a degree).
+//
+// What it gives up: a stereo film's near subject (someone a metre or two from
+// the camera) is seen nearer than the panel, and the panel is drawn over it
+// all the same, so the subtitles and the bar cover something the eyes put in
+// front of them. That is a known trade, for the far scene the eyes rest on
+// most of the time; the dim under the controls makes it quieter, and a debug
+// build can move the panel (debug.dreama.immersive.uidist, from MIN_M to
+// MAX_M) to set the two against each other on the headset.
 #define IMMERSIVE_PANEL_DIST_M 8.0f
+#define IMMERSIVE_PANEL_DIST_MIN_M 2.5f
+#define IMMERSIVE_PANEL_DIST_MAX_M 12.0f
 #define IMMERSIVE_PANEL_FOV_DEG 50.0f
 
-// Its width in metres
-float immersivePanelWidthM(void);
+// The distance to hang it at, from what a debug build asked for: the default
+// for nothing (0), a negative or a non-number, else held within MIN_M to MAX_M
+float immersivePanelDistClamp(float distM);
 
-// Where it hangs: level, that far from the anchor (where the head was as the
+// Its width in metres at a distance
+float immersivePanelWidthM(float distM);
+
+// Where it hangs: level, distM from the anchor (where the head was as the
 // picture was centred) toward heading yaw, its face turned back to the anchor.
 // pos is x, y, z and quat x, y, z, w.
-void immersivePanelPlace(float yaw, const float anchor[3], float pos[3], float quat[4]);
+void immersivePanelPlace(float yaw, float distM, const float anchor[3], float pos[3],
+                         float quat[4]);
 
 // What hangs off the head round the viewer (the notices and the readouts)
 // goes as far as the panel, at the size to the eye it has at its own
-// distance: a thing baseWidthM wide at baseDistM, out at the panel
-float immersiveHeadUiWidthM(float baseWidthM, float baseDistM);
+// distance: a thing baseWidthM wide at baseDistM, out at the panel's distM
+float immersiveHeadUiWidthM(float baseWidthM, float baseDistM, float distM);
+
+// The palette pinned in front of the eyes for a controller, round the viewer:
+// out at 2 m rather than half a metre, a quarter of the focus (0.5 D for 2),
+// grown with the distance so it covers the same angle. A palette raised by a
+// tracked hand stays where the hand can poke it.
+#define IMMERSIVE_PALETTE_PIN_DIST_M 2.0f
 
 // Whether something is up for the viewer to point at round the viewer, which
 // the ray and the dim follow. The ray (and its dot) is drawn only then, so a
 // hand moving in the lap never puts a line across the picture: the bar (its
-// error card too), an open panel, a grab, or the palette in use, which is
-// the palette pinned, pointed at, dragged, raised by a hand, or looked at (in
-// from ENTER degrees off the gaze, out past EXIT, so a look on the edge of it
-// does not flicker the ray).
+// error card too), an open panel, a grab, or the palette in use. The palette
+// is in use while it is pointed at or dragged, or looked at (in from ENTER
+// degrees off the gaze, out past EXIT, so a look on the edge of it does not
+// flicker the ray); pinned, or raised by a tracked hand, while it is within
+// HELD_LOOK degrees of the gaze, the palette's own cull angle
+// (PALETTE_CULL_ANGLE_DEG): one pinned behind the viewer, or a hand left up
+// while they look away, dims nothing and draws no ray.
 #define IMMERSIVE_PALETTE_LOOK_ENTER_DEG 30.0f
 #define IMMERSIVE_PALETTE_LOOK_EXIT_DEG 40.0f
+#define IMMERSIVE_PALETTE_HELD_LOOK_DEG 50.0f
 
 typedef struct {
     int transportShown;
@@ -146,12 +170,19 @@ typedef struct {
 
 typedef struct {
     int lookingAtPalette;
+    // Out: the palette was in use on the last step, which the bar stands down
+    // for (the two are at 2 m and 8 m, and the eyes would go between them)
+    int paletteInUse;
 } ImmersiveUiState;
 
 void immersiveUiReset(ImmersiveUiState* st);
 
 // One input frame: 1 when something is up to point at
 int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in);
+
+// Whether the bar is drawn and taken as a target this frame round the
+// viewer: Java's word that it is up, but not over a palette in use
+int immersiveBarShown(int transportShown, const ImmersiveUiState* st);
 
 // With nothing up, a press of the trigger (or a pinch) is not a click on the
 // picture: it brings the controls up, and with them the ray. 1 when this
@@ -176,10 +207,12 @@ int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed);
 // Where the runtime cannot scale a layer's colour the dim quad is all or
 // nothing: on from this level, so a notice alone never dims there
 #define IMMERSIVE_DIM_CUT_MIN 0.75f
-// The quad that dims the compositor's sphere hangs off the head as far as the
-// panel, so nothing about it is near, and reaches this far either side of the
-// gaze, past the edge of the view
-#define IMMERSIVE_DIM_QUAD_DIST_M IMMERSIVE_PANEL_DIST_M
+// The quad that dims the compositor's sphere hangs off the head this far and
+// reaches this far either side of the gaze, past the edge of the view. Where
+// the panel is does not move it: it goes in between the sphere and the rest
+// by its place in the frame's list, not its depth, and a flat dark has no
+// detail to put it at a depth by, so it stays at the default's 8 m.
+#define IMMERSIVE_DIM_QUAD_DIST_M 8.0f
 #define IMMERSIVE_DIM_QUAD_HALF_DEG 75.0f
 // The gamma our own pass's encoded values are taken at
 #define IMMERSIVE_DIM_GAMMA 2.2f

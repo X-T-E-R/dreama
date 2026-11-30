@@ -83,6 +83,9 @@ typedef struct {
     // for a runtime that takes the sphere and shows nothing)
     _Atomic int holdWanted;
     _Atomic int ownPassWanted;
+    // From Java, a debug build's distance for the panel and what hangs off
+    // the head, in millimetres, 0 for the default (immersiveUiDistM)
+    _Atomic int uiDistMm;
     PictureHold hold;
     int hidden;
     int holdSeen;
@@ -163,6 +166,17 @@ void immersiveFrameStep(struct XrCtx* ctx, int newFrame, int64_t nowNs);
 // Whether the picture is held back this frame, round the viewer or flat
 int immersivePictureHidden(const struct XrCtx* ctx);
 
+// A debug build's distance for the panel and for what hangs off the head
+// round the viewer (debug.dreama.immersive.uidist), from Java on any thread:
+// 0 for the default, else held within IMMERSIVE_PANEL_DIST_MIN_M to _MAX_M
+void immersiveSetUiDist(struct XrCtx* ctx, float distM);
+
+// Where the panel hangs and what hangs off the head goes out to round the
+// viewer: IMMERSIVE_PANEL_DIST_M unless a debug build moved it; and the
+// panel's width there, the same 50 degrees
+float immersiveUiDistM(const struct XrCtx* ctx);
+float immersiveUiPanelWidthM(const struct XrCtx* ctx);
+
 // The panel the subtitles, the bar and the pointer go against with the
 // picture round the viewer: in the local space, or in the view space with the
 // screen locked to the head
@@ -170,6 +184,11 @@ XrPosef immersivePanelPose(const struct XrCtx* ctx, int headLocked);
 
 // Whether the picture is round the viewer this frame
 int immersiveActive(const struct XrCtx* ctx);
+
+// Whether the local bar is up to draw and to point at: Java's word, but
+// round the viewer not while the palette is in use, which is nearer, so the
+// eyes are not sent between the two (immersiveBarShown)
+int immersiveTransportShown(const struct XrCtx* ctx);
 
 // Whether the compositor's sphere shows the flat picture's image this frame,
 // which the flat pass then keeps drawing as usual, in 2D

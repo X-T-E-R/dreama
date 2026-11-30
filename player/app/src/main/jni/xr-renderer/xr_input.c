@@ -1536,7 +1536,8 @@ static void swallowTrigger(XrCtx* ctx, int src) {
 // panel it hangs from there, not the flat screen it will go back to after
 static float localBarScale(const XrCtx* ctx) {
     if (immersiveActive(ctx)) {
-        return screenTransportScaleForDistance(immersivePanelWidthM(), IMMERSIVE_PANEL_DIST_M);
+        return screenTransportScaleForDistance(immersiveUiPanelWidthM(ctx),
+                                               immersiveUiDistM(ctx));
     }
     return screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM);
 }
@@ -1917,7 +1918,7 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, f->width, f->height, f->cornerSide,
                             &f->corners[h]);
-        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
+        if (picture != HOVER_SCREEN && ctx->localMedia && immersiveTransportShown(ctx)) {
             float barScale = localBarScale(ctx);
             if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
                 float vHOverW = screenHOverW(ctx);
@@ -1991,7 +1992,7 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], f->width, f->height,
                                   f->cornerSide, &f->corners[h]);
-            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
+            if (hover != HOVER_SCREEN && ctx->localMedia && immersiveTransportShown(ctx)) {
                 float barScale = localBarScale(ctx);
                 if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
                     float vHOverW = screenHOverW(ctx);
@@ -4140,7 +4141,8 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     float videoHOverW = screenHOverW(ctx);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
     float barScale = ctx->localMedia ? localBarScale(ctx) : 1.0f;
-    int onTransportBar = ctx->transportVisible && f->hand >= 0 && f->hover == HOVER_SCREEN
+    int onTransportBar = immersiveTransportShown(ctx) && f->hand >= 0
+            && f->hover == HOVER_SCREEN
             && screenTransportBarHitScaled(f->hitU[f->hand], f->hitV[f->hand],
                                            videoAspect, ctx->transportYieldVFrac, barScale);
 
@@ -4372,9 +4374,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     float barScale = localBarScale(ctx);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
+    int barUp = immersiveTransportShown(ctx) && f->hand >= 0;
     in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, f->hover,
                                                            ctx->paletteHit.rowAdjustable,
-                                                           ctx->transportVisible && f->hand >= 0,
+                                                           barUp,
                                                            hitU, hitV, videoAspect,
                                                            ctx->transportYieldVFrac, barScale);
 
@@ -5073,13 +5076,15 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
 }
 
 // Round the viewer, whether something is up to point at (immersiveUiStep):
-// the ray and its dot are drawn only then, since a laser across a picture the
-// eyes rest at infinity on pulls them in for nothing, and the dim over the
+// the ray and its dot are drawn only then, since a laser across the far
+// scene the eyes rest on pulls them in for nothing, and the dim over the
 // picture follows the same word. With nothing up a trigger or a pinch is
 // spent bringing the bar, not on the picture behind it, and from the bar's
 // first frame the ray is back to point with. f is NULL on a frame the
 // controllers are not read on, which goes by what is open alone and asks for
 // nothing. Out of local playback or with the picture flat it is all as ever.
+_Static_assert((int)IMMERSIVE_PALETTE_HELD_LOOK_DEG == (int)PALETTE_CULL_ANGLE_DEG,
+               "a palette held in view counts out to the angle it is culled at");
 static void updateImmersiveUi(XrCtx* ctx, InputFrame* f, int handTracking) {
     XrImmersive* im = &ctx->imm;
     if (!ctx->localMedia || !immersiveActive(ctx)) {
@@ -5106,7 +5111,7 @@ static void updateImmersiveUi(XrCtx* ctx, InputFrame* f, int handTracking) {
         }
     }
     im->uiShown = immersiveUiStep(&im->ui, &in);
-    if (f != NULL && !im->uiShown) {
+    if (f != NULL) {
         int asked = 0;
         for (int s = 0; s < SRC_COUNT; s++) {
             if (immersiveSummonPress(im->uiShown, ctx->triggerEdge[s], ctx->triggerSwallowed[s])) {
@@ -5255,6 +5260,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // the viewing distance the layers settled last frame, kept only where the picture
     // can come that near (local playback, world locked, out of a room)
     ctx->palette.screenViewDistM = ctx->screenViewDist.valid ? ctx->screenViewDist.heldM : 0.0f;
+    // Round the viewer, a palette pinned in front for a controller goes out
+    // to 2 m, nearer the far picture the eyes are on than half a metre, and
+    // the flat screen it would stay in front of is not drawn: the panel is
+    int immPalette = ctx->localMedia && immersiveActive(ctx);
+    ctx->palette.farPinDistM = immPalette ? IMMERSIVE_PALETTE_PIN_DIST_M : 0.0f;
+    if (immPalette) {
+        ctx->palette.screenViewDistM = immersiveUiDistM(ctx);
+    }
     float videoHOverW = screenHOverW(ctx);
     f.width = ctx->screenWidth;
     f.height = ctx->screenWidth * videoHOverW;
@@ -5266,7 +5279,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // bar hang from, at its fixed distance and size, as endFrame draws them
     if (immersiveActive(ctx)) {
         f.screenPose = immersivePanelPose(ctx, f.xform.toHead);
-        f.width = immersivePanelWidthM();
+        f.width = immersiveUiPanelWidthM(ctx);
         f.height = f.width * videoHOverW;
         f.curved = 0;
     }

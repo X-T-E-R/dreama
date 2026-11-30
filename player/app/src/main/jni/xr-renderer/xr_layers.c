@@ -225,7 +225,21 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->subtitleQuad || layer == &layers->subtitleCyl) {
         return OVERLAY_SLOT_SUBTITLE;
     }
+    if (layer == &layers->immersiveDim) return OVERLAY_SLOT_IMMERSIVE_DIM;
     return OVERLAY_SLOT_OTHER;
+}
+
+// Closes the frame's list up over the layers keep[] leaves out, in order
+static void keepLayers(FrameLayers* layers, const int* keep) {
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < layers->count; i++) {
+        if (keep[i]) {
+            layers->order[dst] = layers->order[i];
+            layers->slotKind[dst] = layers->slotKind[i];
+            dst++;
+        }
+    }
+    layers->count = dst;
 }
 
 // Adds a layer to the frame. One past the array would be a smashed stack, so a
@@ -1200,8 +1214,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                           &farPhiDeg, &popOutM);
         ctx->subtitleDepthAnimFlag = 0;
         // Round the viewer they stay on the panel. The margin they keep over a
-        // 3d picture's content would bring them in from 8 m to about 6.5, and
-        // a panel in front of a picture at infinity has no content to clear.
+        // 3d picture's content would bring them in from 8 m to about 6.5 and
+        // still clear nothing: it goes by the flat picture's depth, not by the
+        // film's own, whose near subjects can be nearer than the panel and
+        // are drawn over all the same, a known trade (IMMERSIVE_PANEL_DIST_M).
         int imm = immersiveActive(ctx);
         if (imm) {
             popOutM = 0.0f;
@@ -1295,11 +1311,12 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // picture, in front of it like the stats. In local playback Java controls its
 // visibility explicitly; in PC streaming it shows automatically whenever the
 // VR control bar is visible (view->barArea) AND whenever Java turns it on for
-// a red network-degradation warning (ctx->transportVisible).
+// a red network-degradation warning (ctx->transportVisible). Round the viewer
+// it stands down while the palette is in use (immersiveTransportShown).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!screenShowTransportLayer(ctx->localMedia,
                                   ctx->screenAdjustActive || ctx->dmZoneDrag.active,
-                                  ctx->transportVisible, view->barArea,
+                                  immersiveTransportShown(ctx), view->barArea,
                                   ctx->transportHasContent)
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
@@ -2079,7 +2096,7 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
         // Sized by its angles, so out at the panel it is as big to the eye
-        float dist = imm ? IMMERSIVE_PANEL_DIST_M
+        float dist = imm ? immersiveUiDistM(ctx)
                          : screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
         pose.position.y = dist * tanf(readoutElevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
@@ -2103,9 +2120,9 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
             && ctx->toastDrawnKind != TOAST_DMZONE_READOUT) ? 1 : 0;
     // Round the viewer as far as the panel, the eyes staying where the picture
     // has them, and the same size to the eye
-    float toastDist = imm ? IMMERSIVE_PANEL_DIST_M
+    float toastDist = imm ? immersiveUiDistM(ctx)
                           : screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
-    float toastW = imm ? immersiveHeadUiWidthM(TOAST_W_M, TOAST_DISTANCE_M)
+    float toastW = imm ? immersiveHeadUiWidthM(TOAST_W_M, TOAST_DISTANCE_M, toastDist)
                        : TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
     float toastH = toastW * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
     float toastHalfH = atanf((toastH * 0.5f) / toastDist) * (180.0f / (float)M_PI);
@@ -2707,11 +2724,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // screen at. The screen's own placement is left as it was, for after.
     if (imm) {
         view.screenPose = immersivePanelPose(ctx, view.headLocked);
-        view.screenWidth = immersivePanelWidthM();
+        view.screenWidth = immersiveUiPanelWidthM(ctx);
         view.screenHeight = view.screenWidth * view.aspect;
         view.curve = 0.0f;
         view.screenCurved = 0;
-        view.placedDistM = IMMERSIVE_PANEL_DIST_M;
+        view.placedDistM = immersiveUiDistM(ctx);
     }
     float effScreenWidthM = view.screenCurved
             ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
@@ -3219,39 +3236,29 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // The frame after one the compositor turned down with the sphere in goes
     // up with the sphere alone, to tell whether it was the sphere's doing: for
     // that one frame the panels go, not the picture. Everything else was drawn
-    // as ever and only left out of the list, so none of it falls behind.
+    // as ever and only left out of the list, so none of it falls behind; the
+    // dim over the sphere goes with the rest (overlayKeepSphereAlone).
+    int keep[FRAME_MAX_LAYERS];
     if (sphereTo > sphereFrom && ctx->imm.layersSubmitted > 0
             && immersiveSphereAloneWanted(ctx)) {
-        uint32_t dst = 0;
-        for (uint32_t i = sphereFrom; i < sphereTo; i++) {
-            layers.order[dst] = layers.order[i];
-            layers.slotKind[dst] = layers.slotKind[i];
-            dst++;
-        }
-        layers.count = dst;
+        overlayKeepSphereAlone(layers.slotKind, (int)layers.count, (int)sphereFrom,
+                               (int)sphereTo, keep);
+        keepLayers(&layers, keep);
         ctx->imm.sphereAlone = 1;
     }
 
     // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
-    // the shared host-tested production drop ladder: toast -> models -> cogHover ->
-    // cogButton -> cogClock -> danmaku. Never let xrEndFrame receive > 16 layers.
+    // the shared host-tested production drop ladder: toast -> immersive dim ->
+    // models -> cogHover -> cogButton -> cogClock -> danmaku. Never let xrEndFrame
+    // receive > 16 layers.
     int effectiveLimit = ctx->maxLayerCount;
     if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
         effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
     }
-    int keep[FRAME_MAX_LAYERS];
     int keptCount = overlayApplyLayerBudget(layers.slotKind, (int)layers.count,
                                             effectiveLimit, keep);
     if (keptCount < (int)layers.count) {
-        uint32_t dst = 0;
-        for (uint32_t i = 0; i < layers.count; i++) {
-            if (keep[i]) {
-                layers.order[dst] = layers.order[i];
-                layers.slotKind[dst] = layers.slotKind[i];
-                dst++;
-            }
-        }
-        layers.count = dst;
+        keepLayers(&layers, keep);
     }
 
     // Said once and only once, since a frame that crowds the limit is usually

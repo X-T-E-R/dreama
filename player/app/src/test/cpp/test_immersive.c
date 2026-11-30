@@ -415,24 +415,33 @@ static void testWrapAndRecentre(void) {
 static void testPanel(void) {
     const double D = IMMERSIVE_PANEL_DIST_M;
     CHECK_NEAR(D, 8.0, 1e-9);
-    double width = immersivePanelWidthM();
+    double width = immersivePanelWidthM(IMMERSIVE_PANEL_DIST_M);
     CHECK_NEAR(width, 2.0 * 8.0 * tan(25.0 * DEG), 1e-4);
     CHECK_NEAR(2.0 * atan(0.5 * width / D) / DEG, 50.0, 1e-3);
+    // Moved in or out, still 50 degrees wide
+    const float dists[] = { IMMERSIVE_PANEL_DIST_MIN_M, 3.5f, IMMERSIVE_PANEL_DIST_MAX_M };
+    for (unsigned i = 0; i < sizeof(dists) / sizeof(dists[0]); i++) {
+        double w = immersivePanelWidthM(dists[i]);
+        CHECK_NEAR(2.0 * atan(0.5 * w / dists[i]) / DEG, 50.0, 1e-3);
+    }
     float origin[3] = { 0, 0, 0 };
     float pos[3];
     float q[4];
-    immersivePanelPlace(0.0f, origin, pos, q);
+    immersivePanelPlace(0.0f, IMMERSIVE_PANEL_DIST_M, origin, pos, q);
     CHECK_NEAR(pos[0], 0.0, 1e-6);
     CHECK_NEAR(pos[1], 0.0, 1e-6);
     CHECK_NEAR(pos[2], -D, 1e-5);
+    // At a debug build's 3.5 m, that much off
+    immersivePanelPlace(0.0f, 3.5f, origin, pos, q);
+    CHECK_NEAR(pos[2], -3.5, 1e-5);
     // Turned a quarter left (about +Y), it is off to the left
-    immersivePanelPlace((float)(90 * DEG), origin, pos, q);
+    immersivePanelPlace((float)(90 * DEG), IMMERSIVE_PANEL_DIST_M, origin, pos, q);
     CHECK_NEAR(pos[0], -D, 1e-5);
     CHECK_NEAR(pos[2], 0.0, 1e-5);
     const double yaws[] = { 0, 35, -80, 150, -179 };
     float anchor[3] = { 0.3f, -0.2f, 0.5f };
     for (unsigned i = 0; i < sizeof(yaws) / sizeof(yaws[0]); i++) {
-        immersivePanelPlace((float)(yaws[i] * DEG), anchor, pos, q);
+        immersivePanelPlace((float)(yaws[i] * DEG), IMMERSIVE_PANEL_DIST_M, anchor, pos, q);
         double d[3] = { anchor[0] - pos[0], anchor[1] - pos[1], anchor[2] - pos[2] };
         // Level with the anchor, the fixed distance off, toward the heading
         CHECK_NEAR(d[1], 0.0, 1e-6);
@@ -445,6 +454,26 @@ static void testPanel(void) {
         qRotate(qq, face, out);
         CHECK_NEAR(out[0] * d[0] / D + out[1] * d[1] / D + out[2] * d[2] / D, 1.0, 1e-5);
     }
+}
+
+// A debug build's distance (debug.dreama.immersive.uidist): nothing, nonsense
+// or not above 0 is the default, the rest held to 2.5 to 12 m
+static void testPanelDistClamp(void) {
+    CHECK(immersivePanelDistClamp(0.0f) == IMMERSIVE_PANEL_DIST_M);
+    CHECK(immersivePanelDistClamp(-3.0f) == IMMERSIVE_PANEL_DIST_M);
+    CHECK(immersivePanelDistClamp(NAN) == IMMERSIVE_PANEL_DIST_M);
+    CHECK(immersivePanelDistClamp(INFINITY) == IMMERSIVE_PANEL_DIST_M);
+    CHECK(immersivePanelDistClamp(3.5f) == 3.5f);
+    CHECK(immersivePanelDistClamp(8.0f) == 8.0f);
+    CHECK(immersivePanelDistClamp(1.0f) == IMMERSIVE_PANEL_DIST_MIN_M);
+    CHECK(immersivePanelDistClamp(40.0f) == IMMERSIVE_PANEL_DIST_MAX_M);
+    // The 3 to 4 m to set against 8 is inside it, and so is the default
+    CHECK(IMMERSIVE_PANEL_DIST_MIN_M <= 3.0f);
+    CHECK(IMMERSIVE_PANEL_DIST_M > IMMERSIVE_PANEL_DIST_MIN_M);
+    CHECK(IMMERSIVE_PANEL_DIST_M < IMMERSIVE_PANEL_DIST_MAX_M);
+    // The palette's 2 m is in front of the panel at its nearest (and kept
+    // there: test_palette's testPaletteFarPin)
+    CHECK(IMMERSIVE_PALETTE_PIN_DIST_M < IMMERSIVE_PANEL_DIST_MIN_M);
 }
 
 #define IPD_M 0.063
@@ -470,15 +499,21 @@ static void testPanelVergence(void) {
 // to the eye as they are at their own
 static void testHeadUiWidth(void) {
     // A 0.6 m toast at 1.6 m is 2.4 m at 8 m: the same angle
-    float w = immersiveHeadUiWidthM(0.6f, 1.6f);
+    const float D = IMMERSIVE_PANEL_DIST_M;
+    float w = immersiveHeadUiWidthM(0.6f, 1.6f, D);
     CHECK_NEAR(w, 0.6 * 8.0 / 1.6, 1e-5);
     CHECK_NEAR(2.0 * atan(0.5 * w / IMMERSIVE_PANEL_DIST_M), 2.0 * atan(0.5 * 0.6 / 1.6), 1e-6);
+    // With the panel moved in, it follows, the same angle again
+    float w35 = immersiveHeadUiWidthM(0.6f, 1.6f, 3.5f);
+    CHECK_NEAR(2.0 * atan(0.5 * w35 / 3.5), 2.0 * atan(0.5 * 0.6 / 1.6), 1e-6);
     // Already at the panel: as it was
-    CHECK_NEAR(immersiveHeadUiWidthM(1.0f, IMMERSIVE_PANEL_DIST_M), 1.0, 1e-6);
-    // No distance to scale from: left alone rather than blown up
-    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, 0.0f), 0.5, 1e-6);
-    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, -1.0f), 0.5, 1e-6);
-    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, NAN), 0.5, 1e-6);
+    CHECK_NEAR(immersiveHeadUiWidthM(1.0f, IMMERSIVE_PANEL_DIST_M, D), 1.0, 1e-6);
+    // No distance to scale from or to: left alone rather than blown up
+    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, 0.0f, D), 0.5, 1e-6);
+    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, -1.0f, D), 0.5, 1e-6);
+    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, NAN, D), 0.5, 1e-6);
+    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, 1.6f, 0.0f), 0.5, 1e-6);
+    CHECK_NEAR(immersiveHeadUiWidthM(0.5f, 1.6f, NAN), 0.5, 1e-6);
 }
 
 static ImmersiveUiIn uiNothing(void) {
@@ -511,21 +546,21 @@ static void testUiShown(void) {
     in.paletteShown = 1;
     in.paletteGazeDeg = 70.0f;
     CHECK(immersiveUiStep(&st, &in) == 0);
-    // Pinned, pointed at, raised in a tracked hand, or being dragged, it is
-    in.palettePinned = 1;
-    CHECK(immersiveUiStep(&st, &in) == 1);
-    in.palettePinned = 0;
+    CHECK(st.paletteInUse == 0);
+    // Pointed at, or being dragged, it is, wherever the eyes are
     in.paletteHovered = 1;
     CHECK(immersiveUiStep(&st, &in) == 1);
+    CHECK(st.paletteInUse == 1);
     in.paletteHovered = 0;
-    in.paletteHandMode = 1;
-    CHECK(immersiveUiStep(&st, &in) == 1);
-    in.paletteHandMode = 0;
     in.paletteDragging = 1;
     CHECK(immersiveUiStep(&st, &in) == 1);
     // A drag carries on even as the palette goes out of view
     in.paletteShown = 0;
     CHECK(immersiveUiStep(&st, &in) == 1);
+    CHECK(st.paletteInUse == 1);
+    in.paletteDragging = 0;
+    CHECK(immersiveUiStep(&st, &in) == 0);
+    CHECK(st.paletteInUse == 0);
     // Not shown, nothing else counts
     in = uiNothing();
     in.palettePinned = 1;
@@ -533,6 +568,92 @@ static void testUiShown(void) {
     in.paletteHandMode = 1;
     in.paletteGazeDeg = 0.0f;
     CHECK(immersiveUiStep(&st, &in) == 0);
+}
+
+// Pinned, or up on a tracked hand, the palette is in use only while it is
+// within 50 degrees of the gaze, the angle it is culled past on the hand: one
+// pinned behind the viewer, or a hand left up while they look away at the
+// picture, neither dims it nor draws the ray
+static void testUiPaletteHeld(void) {
+    // The same as PALETTE_CULL_ANGLE_DEG: held to it at compile time in xr_input.c
+    CHECK(IMMERSIVE_PALETTE_HELD_LOOK_DEG == 50.0f);
+    CHECK(IMMERSIVE_PALETTE_HELD_LOOK_DEG > IMMERSIVE_PALETTE_LOOK_EXIT_DEG);
+    for (int mode = 0; mode < 2; mode++) {
+        ImmersiveUiState st;
+        immersiveUiReset(&st);
+        ImmersiveUiIn in = uiNothing();
+        in.paletteShown = 1;
+        if (mode == 0) {
+            in.palettePinned = 1;
+        }
+        else {
+            in.paletteHandMode = 1;
+        }
+        // Looked away: before, held counted wherever the eyes were
+        in.paletteGazeDeg = 70.0f;
+        CHECK(immersiveUiStep(&st, &in) == 0);
+        CHECK(st.paletteInUse == 0);
+        in.paletteGazeDeg = IMMERSIVE_PALETTE_HELD_LOOK_DEG + 0.5f;
+        CHECK(immersiveUiStep(&st, &in) == 0);
+        // Within 50 degrees, wider than a look on one shown on the hand (30)
+        in.paletteGazeDeg = IMMERSIVE_PALETTE_HELD_LOOK_DEG;
+        CHECK(immersiveUiStep(&st, &in) == 1);
+        CHECK(st.paletteInUse == 1);
+        in.paletteGazeDeg = 45.0f;
+        CHECK(immersiveUiStep(&st, &in) == 1);
+        in.paletteGazeDeg = 20.0f;
+        CHECK(immersiveUiStep(&st, &in) == 1);
+        // The head not placed: not known to be in view
+        in.paletteGazeDeg = -1.0f;
+        CHECK(immersiveUiStep(&st, &in) == 0);
+        CHECK(st.paletteInUse == 0);
+        // Pointed at from out of view still counts
+        in.paletteGazeDeg = 80.0f;
+        in.paletteHovered = 1;
+        CHECK(immersiveUiStep(&st, &in) == 1);
+    }
+    // Just shown on the hand, a controller's, at 45 degrees: not looked at
+    ImmersiveUiState st;
+    immersiveUiReset(&st);
+    ImmersiveUiIn in = uiNothing();
+    in.paletteShown = 1;
+    in.paletteGazeDeg = 45.0f;
+    CHECK(immersiveUiStep(&st, &in) == 0);
+}
+
+// The bar stands down while the palette is in use, so the eyes are not sent
+// between 2 m and 8 m; Java's word otherwise
+static void testBarShown(void) {
+    ImmersiveUiState st;
+    immersiveUiReset(&st);
+    CHECK(immersiveBarShown(0, &st) == 0);
+    CHECK(immersiveBarShown(1, &st) == 1);
+    CHECK(immersiveBarShown(1, NULL) == 1);
+    CHECK(immersiveBarShown(0, NULL) == 0);
+    ImmersiveUiIn in = uiNothing();
+    in.transportShown = 1;
+    in.paletteShown = 1;
+    in.palettePinned = 1;
+    in.paletteGazeDeg = 20.0f;
+    // Still something up (the ray stays), but not the bar
+    CHECK(immersiveUiStep(&st, &in) == 1);
+    CHECK(immersiveBarShown(1, &st) == 0);
+    // Looked away from the palette, it comes back
+    in.paletteGazeDeg = 70.0f;
+    CHECK(immersiveUiStep(&st, &in) == 1);
+    CHECK(immersiveBarShown(1, &st) == 1);
+    // Back on it, then the palette closed: back again
+    in.paletteGazeDeg = 20.0f;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, &st) == 0);
+    in.paletteShown = 0;
+    immersiveUiStep(&st, &in);
+    CHECK(immersiveBarShown(1, &st) == 1);
+    // Reset lets go of it
+    in.paletteShown = 1;
+    immersiveUiStep(&st, &in);
+    immersiveUiReset(&st);
+    CHECK(immersiveBarShown(1, &st) == 1);
 }
 
 // Looked at, the palette counts: in at 30 degrees, out past 40, so a glance
@@ -710,7 +831,9 @@ static void testDimQuadSize(void) {
     // with the eye turned 20 degrees to the side
     CHECK(halfDeg >= 52.5 + 20.0);
     CHECK(halfDeg < 90.0);
-    // At the panel, so it is no nearer the eyes than what goes over it
+    // At the default panel's distance; a debug build moving the panel leaves
+    // it there, since it goes under what is drawn over it by its place in
+    // the frame
     CHECK_NEAR(IMMERSIVE_DIM_QUAD_DIST_M, IMMERSIVE_PANEL_DIST_M, 1e-9);
 }
 
@@ -1048,10 +1171,13 @@ int main(void) {
     testChainSize();
     testWrapAndRecentre();
     testPanel();
+    testPanelDistClamp();
     testPanelVergence();
     testHeadUiWidth();
     testUiShown();
     testUiPaletteLook();
+    testUiPaletteHeld();
+    testBarShown();
     testSummon();
     testDimTarget();
     testDimStep();

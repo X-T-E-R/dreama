@@ -1,6 +1,7 @@
 #include "xr_immersive_math.h"
 
 #include <math.h>
+#include <stddef.h>
 
 #define IMM_PI 3.14159265358979323846f
 
@@ -164,35 +165,47 @@ float immersiveRecentredYaw(float headYaw, float spaceYaw) {
     return immersiveWrapAngle(headYaw - spaceYaw);
 }
 
-float immersivePanelWidthM(void) {
-    return 2.0f * IMMERSIVE_PANEL_DIST_M
-            * tanf(0.5f * IMMERSIVE_PANEL_FOV_DEG * (IMM_PI / 180.0f));
+float immersivePanelDistClamp(float distM) {
+    if (!isfinite(distM) || !(distM > 0.0f)) {
+        return IMMERSIVE_PANEL_DIST_M;
+    }
+    if (distM < IMMERSIVE_PANEL_DIST_MIN_M) {
+        return IMMERSIVE_PANEL_DIST_MIN_M;
+    }
+    return distM > IMMERSIVE_PANEL_DIST_MAX_M ? IMMERSIVE_PANEL_DIST_MAX_M : distM;
 }
 
-void immersivePanelPlace(float yaw, const float anchor[3], float pos[3], float quat[4]) {
+float immersivePanelWidthM(float distM) {
+    return 2.0f * distM * tanf(0.5f * IMMERSIVE_PANEL_FOV_DEG * (IMM_PI / 180.0f));
+}
+
+void immersivePanelPlace(float yaw, float distM, const float anchor[3], float pos[3],
+                         float quat[4]) {
     // -Z turned by yaw about +Y
-    pos[0] = anchor[0] - sinf(yaw) * IMMERSIVE_PANEL_DIST_M;
+    pos[0] = anchor[0] - sinf(yaw) * distM;
     pos[1] = anchor[1];
-    pos[2] = anchor[2] - cosf(yaw) * IMMERSIVE_PANEL_DIST_M;
+    pos[2] = anchor[2] - cosf(yaw) * distM;
     // A panel's face is its +Z, so the same turn faces it back at the anchor
     immersiveYawQuat(yaw, quat);
 }
 
-float immersiveHeadUiWidthM(float baseWidthM, float baseDistM) {
-    if (!(baseDistM > 0.0f)) {
+float immersiveHeadUiWidthM(float baseWidthM, float baseDistM, float distM) {
+    if (!(baseDistM > 0.0f) || !(distM > 0.0f)) {
         return baseWidthM;
     }
-    return baseWidthM * (IMMERSIVE_PANEL_DIST_M / baseDistM);
+    return baseWidthM * (distM / baseDistM);
 }
 
 void immersiveUiReset(ImmersiveUiState* st) {
     st->lookingAtPalette = 0;
+    st->paletteInUse = 0;
 }
 
 int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
+    int gazeKnown = in->paletteGazeDeg >= 0.0f;
     // The look only counts while there is a palette to look at, and starts
     // over each time it shows
-    if (!in->paletteShown || in->paletteGazeDeg < 0.0f) {
+    if (!in->paletteShown || !gazeKnown) {
         st->lookingAtPalette = 0;
     }
     else if (st->lookingAtPalette) {
@@ -201,11 +214,19 @@ int immersiveUiStep(ImmersiveUiState* st, const ImmersiveUiIn* in) {
     else {
         st->lookingAtPalette = in->paletteGazeDeg <= IMMERSIVE_PALETTE_LOOK_ENTER_DEG;
     }
+    // Pinned, or up on a tracked hand, it is there to be used only while it
+    // is in the gaze's way, the angle it is culled past on the hand
+    int heldInView = (in->palettePinned || in->paletteHandMode) && gazeKnown
+            && in->paletteGazeDeg <= IMMERSIVE_PALETTE_HELD_LOOK_DEG;
     // A drag carries on wherever the palette has got to; the rest need it shown
-    int paletteInUse = in->paletteDragging
-            || (in->paletteShown && (in->palettePinned || in->paletteHovered
-                                     || in->paletteHandMode || st->lookingAtPalette));
-    return (in->transportShown || in->modalOpen || in->grabbing || paletteInUse) ? 1 : 0;
+    st->paletteInUse = (in->paletteDragging
+            || (in->paletteShown && (in->paletteHovered || st->lookingAtPalette
+                                     || heldInView))) ? 1 : 0;
+    return (in->transportShown || in->modalOpen || in->grabbing || st->paletteInUse) ? 1 : 0;
+}
+
+int immersiveBarShown(int transportShown, const ImmersiveUiState* st) {
+    return transportShown && !(st != NULL && st->paletteInUse) ? 1 : 0;
 }
 
 int immersiveSummonPress(int uiShown, int pressEdge, int pressSwallowed) {
