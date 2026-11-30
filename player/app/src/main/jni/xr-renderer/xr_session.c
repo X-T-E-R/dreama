@@ -665,7 +665,7 @@ static int initSwapchain(XrCtx* ctx) {
     // Local 2D playback starts single-wide to halve video VRAM and upgrades
     // lazily via ensureVideoSwapchainStereo() if 3D or SBS/OU is enabled later.
     ctx->swapchainStereo = paletteNeedStereoSwapchain(
-            ctx->localMedia, ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat, 0);
+            sessionHasPalette(ctx), ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat, 0);
     ctx->swapchainUpgradeFailed = 0;
     ctx->swapchainHasFrame = 0;
     ctx->chainEyeW = ctx->videoWidth;
@@ -737,7 +737,7 @@ static void handleSessionStateChange(XrCtx* ctx, XrSessionState newState) {
         case XR_SESSION_STATE_FOCUSED:
             if (!ctx->everFocused) {
                 LOGEV("session focused for the first time");
-                if (ctx->localMedia) {
+                if (sessionHasPalette(ctx)) {
                     paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
                 }
             }
@@ -746,12 +746,12 @@ static void handleSessionStateChange(XrCtx* ctx, XrSessionState newState) {
             break;
         case XR_SESSION_STATE_VISIBLE:
         case XR_SESSION_STATE_SYNCHRONIZED:
-            if (ctx->localMedia) {
+            if (sessionHasPalette(ctx)) {
                 paletteOnSystemOverlay(&ctx->palette, nowNs());
             }
             break;
         case XR_SESSION_STATE_STOPPING:
-            if (ctx->localMedia) {
+            if (sessionHasPalette(ctx)) {
                 paletteOnSystemOverlay(&ctx->palette, nowNs());
             }
             checkXr(xrEndSession(ctx->session), "xrEndSession");
@@ -792,7 +792,7 @@ static void pollEvents(XrCtx* ctx) {
                         (XrEventDataReferenceSpaceChangePending*)&event;
                 if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
                     recentreScreen(ctx);
-                    if (ctx->localMedia) {
+                    if (sessionHasPalette(ctx)) {
                         paletteOnPlaybackStartOrRecenter(&ctx->palette, nowNs());
                     }
                     // The head jumps in the space when the change lands, which
@@ -1184,7 +1184,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
                                                        jint supersampleMode,
                                                        jboolean perfOverlay, jboolean ambilight,
                                                        jint ambiLevel, jboolean roomLight,
-                                                       jint envResTier, jboolean localMedia,
+                                                       jint envResTier, jint sessionKind,
                                                        jboolean startStereoLive,
                                                        jint initialSourceFormat,
                                                        jboolean depthAlignedEligible,
@@ -1235,7 +1235,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->lastScreenFovDeg = 50.0f;
     ctx->lastScreenVFovDeg = 28.125f;
     overlayToastPlacementInit(&ctx->toastPlacement);
-    ctx->localMedia = localMedia ? 1 : 0;
+    ctx->sessionKind = (sessionKind == SESSION_KIND_LOCAL_FILE
+                        || sessionKind == SESSION_KIND_DREAMA_HOST)
+            ? (int)sessionKind : SESSION_KIND_MOONLIGHT;
+    ctx->localMedia = (ctx->sessionKind == SESSION_KIND_LOCAL_FILE) ? 1 : 0;
     ctx->stereoSourceFormat = (initialSourceFormat >= STEREO_SRC_AUTO
                                && initialSourceFormat <= STEREO_SRC_OU)
             ? initialSourceFormat : STEREO_SRC_AUTO;
@@ -1253,9 +1256,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->depthRateSetting = DEPTH_RATE_DEFAULT;
     depthGovernorStart(&ctx->depthGov, DEPTH_RATE_DEFAULT);
     ctx->stereoMode = stereoMode;
-    // Streaming sessions with stereo start with it on; local playback honors
-    // initial 3D state so starting OFF or SBS/OU skips loading the depth model.
-    ctx->stereoLive = (stereoMode != DEPTH_MODE_OFF) && (!ctx->localMedia || startStereoLive);
+    // Moonlight sessions with stereo start with it on; palette sessions (local playback
+    // and Dreama Host) honor initial 3D state so starting OFF skips warping until enabled.
+    ctx->stereoLive = (stereoMode != DEPTH_MODE_OFF) && (!sessionHasPalette(ctx) || startStereoLive);
     ctx->drawnEyes = ctx->stereoLive ? 2 : 1;
     // The size the depth map runs at, from the model Java picked. Everything
     // the depth path allocates is sized from it, so it is settled before any
@@ -1288,7 +1291,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     // Dreama Host's live depth-gated ring is decided here, before initGl plans the depth
     // staging and the ring's memory with it (xr_depth.c initDepthModel)
     atomic_init(&ctx->depthAlignedEligible,
-                depthAlignInitEligible(localMedia, depthAlignedEligible, liveDepthGated));
+                depthAlignInitEligible(ctx->localMedia, depthAlignedEligible, liveDepthGated));
     atomic_init(&ctx->depthAlignedSetting, depthAlignedSetting ? 1 : 0);
     atomic_init(&ctx->depthAlignedOverride, -1);
     atomic_init(&ctx->depthAlignedPaused, 0);

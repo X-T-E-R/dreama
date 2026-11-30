@@ -280,8 +280,12 @@ int depthAlignTakeLogWindow(DepthAlignRing* r, int64_t nowNs, DepthAlignStats* o
 // On: no fixed delay, no ExoPlayer lead, isLive and the setting are ignored.
 void depthAlignSetLiveGated(DepthAlignRing* r, int on);
 // Gating off drains the buffered frames in order, one per tick, without
-// waiting for depth (the on-device model took over); on waits again.
+// waiting for depth (the on-device model or LOW_LATENCY took over); on waits again.
 void depthAlignSetGating(DepthAlignRing* r, int on);
+// 1 iff the live depth-gated ring should ingest newly latched frames right now.
+// Strictly 0 while gating is off (including during drain after switching to LOW_LATENCY)
+// so LOW_LATENCY never copies frames into the ring and takes the non-gated path.
+int depthAlignCanIngestGated(const DepthAlignRing* r);
 // Longest wait for a frame's own depth, clamped to [0, DEPTH_ALIGN_GATED_MAX_HOLD_NS].
 void depthAlignSetHoldBoundNs(DepthAlignRing* r, int64_t holdNs);
 // Ingests a frame whose own depth is (needsDepth) or is not coming. Same slot

@@ -1988,7 +1988,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeAlignIngestGated(
         JNIEnv* env, jobject thiz, jlong handle, jfloatArray texMatrixArr,
         jlong mediaPtsUs, jboolean needsDepth) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || !ctx->alignRing.liveGated || !depthAlignUseRing(&ctx->alignRing)
+    if (ctx == NULL || !depthAlignCanIngestGated(&ctx->alignRing)
             || !ctx->alignRingGlReady) {
         return -1;
     }

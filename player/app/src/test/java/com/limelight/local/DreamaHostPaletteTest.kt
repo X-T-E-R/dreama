@@ -1,0 +1,394 @@
+package com.limelight.local
+
+import com.limelight.binding.video.XrShared
+import com.limelight.local.dreamahost.DreamaDepthAlign
+import com.limelight.local.stream.DepthStrength
+import com.limelight.preferences.PreferenceConfiguration
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pure JVM unit tests for Dreama Host session-kind palette behavior and [HostSessionStrip]
+ * hit-testing / quality classification.
+ */
+class DreamaHostPaletteTest {
+
+    private fun newHostController(
+        ui: DreamaHostUiState = DreamaHostUiState(),
+        align: DreamaDepthAlign = DreamaDepthAlign.EXACT,
+        statsOverlay: Boolean = false,
+        defaultConvPct: Int = 50,
+    ): PaletteController {
+        val c = PaletteController(
+            initialGlobal = ui.toGlobalPaletteSettings(),
+            sessionKind = PaletteSessionKind.DREAMA_HOST,
+        )
+        c.seedDreamaHostState(ui, align, statsOverlay, defaultConvPct)
+        return c
+    }
+
+    private fun rowCy(row: Int): Float =
+        XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H + XrShared.PALETTE_ROW_H * 0.5f
+
+    private fun chipCenterX(count: Int, index: Int): Float {
+        val gap = PaletteController.chipGapForCount(count)
+        val w = PaletteController.chipWidthForCount(count)
+        return XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + index * (w + gap) + w * 0.5f
+    }
+
+    private val sliderRightX: Float
+        get() = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W).toFloat()
+
+    @Test
+    fun hostTab0_3d_strengthLayerConvergenceAndReadOnlyDepthSource() {
+        val c = newHostController(
+            ui = DreamaHostUiState(
+                depthStrength = DepthStrength.STANDARD,
+                depthLayer = DepthLayerLevel.OFF,
+                convergencePct = 50,
+            ),
+            defaultConvPct = 50,
+        )
+        assertEquals(XrShared.PALETTE_TAB_3D, c.activeTab)
+
+        // Row 0: 强度 -> switch to 强烈 (chip 3)
+        val r0 = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(4, 3), hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(r0.stereoChanged)
+        assertTrue(r0.saveGlobalSettings)
+        assertFalse("Host never writes per-video overrides", r0.saveVideoOverrides)
+        assertEquals(DepthStrength.STRONG, c.effectiveStrength)
+
+        // Row 1: 层次 -> switch to 深 (chip 3)
+        val r1 = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(4, 3), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(r1.stereoChanged)
+        assertTrue(r1.saveGlobalSettings)
+        assertEquals(DepthLayerLevel.DEEP, c.global.depthLayer)
+
+        // Row 2: 会聚 -> step +3 (step=2%) -> 56%, then verify computeStereoParams carries 0.56f
+        val r2 = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(2), clickState = 0,
+            rowStep = 3, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(r2.stereoChanged)
+        assertEquals(56, c.hostConvergencePct)
+        assertEquals("56%", c.formatConvergenceValue())
+        assertEquals(0.56f, c.computeStereoParams(null).convergence, 1e-5f)
+
+        // Row 2 reset -> back to default 50%
+        val r2Reset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(2), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(r2Reset.stereoChanged)
+        assertEquals(50, c.hostConvergencePct)
+
+        // Row 3: 深度来源 is read-only (not adjustable, clicking does nothing)
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_3D, 0, 3))
+        c.updateHostTelemetry(HostDepthSourceStatus.MAC, "60 fps", "1080p · 60 fps · 14 ms", HostConnectionQuality.GOOD)
+        assertEquals("Mac 深度 · 60 fps", c.formatHostDepthSourceLabel())
+
+        // Turning 3D off reflects "已关闭" on depth source label
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(4, 0), hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(DepthStrength.OFF, c.effectiveStrength)
+        assertEquals("已关闭", c.formatHostDepthSourceLabel())
+        assertFalse(c.computeStereoParams(null).on)
+    }
+
+    @Test
+    fun hostTab1_screen_cinemaRoomDefault_roomSwitchAndEnvironmentReset() {
+        val c = newHostController()
+        c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+
+        // Default environment is THEATER (cinema room), so size/dist/curve are locked to room wall
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertTrue(c.screenSizeDisabledMessage != null)
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 1))
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 2))
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 3))
+
+        // Switch environment to 调暗 (chip 1) -> unlocks screen size/dist/curve
+        val envDim = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(4, 1), hoverY = rowCy(3), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(envDim.environmentChanged)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        assertTrue(c.screenSizeDisabledMessage == null)
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 0))
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 1))
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SCREEN, 0, 2))
+
+        // Resetting 环境 row in Dreama Host returns to THEATER (cinema room), NOT passthrough
+        val envReset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(3), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(envReset.environmentChanged)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+
+        // Navigate to Screen Page 1: Hand Mode (Row 0) + 影院房间 (Row 2) + 返回 (Row 3)
+        val linkX = (PaletteController.SCREEN_MORE_BTN_X0 + PaletteController.SCREEN_MORE_BTN_X1) * 0.5f
+        val linkY = (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = linkX, hoverY = linkY, clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(1, c.activePage)
+
+        // Pick 巨幕影厅 (chip 1 on Row 2)
+        val pickGrand = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(3, 1), hoverY = rowCy(2), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(pickGrand.environmentChanged)
+        assertTrue(pickGrand.saveGlobalSettings)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.hostRoomEnvId)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+
+        // Pick 霓虹空间 (chip 2) while in DIM -> switches environment back to THEATER + synthwave
+        c.stepPage(1) // back to page 0
+        c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(4, 1), hoverY = rowCy(3), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
+        c.stepPage(-1) // page 1
+        val pickSynth = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(3, 2), hoverY = rowCy(2), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(pickSynth.environmentChanged)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_SYNTHWAVE, c.hostRoomEnvId)
+
+        // Hand mode chip on Row 0 works identically to local playback
+        c.syncControllerLook(modelOn = true, hands = true)
+        val handOff = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(handOff.handModeChanged)
+        assertFalse(c.controllerHands)
+    }
+
+    @Test
+    fun hostTab2_comfort_fourPictureSlidersDragStepAndReset() {
+        val c = newHostController()
+        c.selectTab(XrShared.PALETTE_TAB_DANMAKU) // Tab 2 = 舒适 in Dreama Host
+
+        // Default values display "原样"
+        for (row in 0..3) {
+            assertEquals("原样", c.formatHostPictureValue(row))
+            assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_DANMAKU, 0, row))
+        }
+
+        // Row 0: 亮度 +2 steps -> +10
+        val bStep = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(bStep.pictureChanged)
+        assertTrue(bStep.saveGlobalSettings)
+        assertFalse(bStep.danmakuChanged)
+        assertEquals(10, c.hostPictureBrightness)
+        assertEquals("+10", c.formatHostPictureValue(0))
+
+        // Row 1: 对比度 drag to right end -> 150%
+        val cDrag = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = sliderRightX, hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(cDrag.pictureChanged)
+        assertEquals(150, c.hostPictureContrast)
+        assertEquals("150%", c.formatHostPictureValue(1))
+
+        // Row 2: 伽马 step +4 -> 120 (1.20)
+        val gStep = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(2), clickState = 0,
+            rowStep = 4, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(gStep.pictureChanged)
+        assertEquals(120, c.hostPictureGamma)
+        assertEquals("1.20", c.formatHostPictureValue(2))
+
+        // Row 3: 饱和度 step -2 (step=10%) -> 80%
+        val sStep = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(3), clickState = 0,
+            rowStep = -2, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(sStep.pictureChanged)
+        assertEquals(80, c.hostPictureSaturation)
+        assertEquals("80%", c.formatHostPictureValue(3))
+
+        // Verify hostPictureArray matches XrShared lane order
+        val arr = c.hostPictureArray()
+        assertEquals(10, arr[XrShared.PICTURE_BRIGHTNESS])
+        assertEquals(150, arr[XrShared.PICTURE_CONTRAST])
+        assertEquals(120, arr[XrShared.PICTURE_GAMMA])
+        assertEquals(80, arr[XrShared.PICTURE_SATURATION])
+
+        // Reset Row 1 -> back to 100 ("原样")
+        val cReset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(1), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(cReset.pictureChanged)
+        assertEquals(XrShared.PICTURE_CONTRAST_DEFAULT, c.hostPictureContrast)
+        assertEquals("原样", c.formatHostPictureValue(1))
+
+        // No second page (no danmaku pages exposed!)
+        assertEquals(0, c.activePage)
+        c.stepPage(-1)
+        assertEquals(0, c.activePage)
+    }
+
+    @Test
+    fun hostTab3_stream_depthAlignStatsOverlayAndDisconnect() {
+        val c = newHostController(align = DreamaDepthAlign.EXACT, statsOverlay = false)
+        c.selectTab(XrShared.PALETTE_TAB_SUBTITLE) // Tab 3 = 串流 in Dreama Host
+
+        // Row 0: 深度对齐 -> 低延迟 (chip 1), and verify NO reset button is offered
+        val alignLow = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(0), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(alignLow.depthAlignChanged)
+        assertFalse(alignLow.subtitleTrackChanged)
+        assertEquals(DreamaDepthAlign.LOW_LATENCY, c.hostDepthAlign)
+        assertFalse("深度对齐 must not show a reset button", c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
+
+        // Row 0 reset must be a no-op since reset button is removed
+        val alignReset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(0), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(alignReset.depthAlignChanged)
+        assertEquals(DreamaDepthAlign.LOW_LATENCY, c.hostDepthAlign)
+
+        // Row 1: 统计信息 -> 开 (chip 0), and verify NO reset button is offered
+        val statsOn = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 0), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(statsOn.statsOverlayChanged)
+        assertTrue(c.hostStatsOverlay)
+        assertFalse("统计信息 must not show a reset button", c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 1))
+        val statsReset = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 500f, hoverY = rowCy(1), clickState = 0,
+            rowStep = 0, rowReset = true, tabStep = 0, pageStep = 0,
+        )
+        assertFalse(statsReset.statsOverlayChanged)
+        assertTrue(c.hostStatsOverlay)
+
+        // Verify Dreama Host Tab 2 label is 「画面」 (while local playback keeps 舒适)
+        assertEquals("画面", c.hostStrings.tabPicture)
+
+        // Row 2: 连接状态 is read-only
+        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+
+        // Row 3: 断开连接 pill click -> disconnectRequested = true
+        val disc = c.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = 512f, hoverY = rowCy(3), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(disc.disconnectRequested)
+
+        // No subtitle/audio sub-pages exposed
+        c.stepPage(-1)
+        assertEquals(0, c.activePage)
+    }
+
+    @Test
+    fun hostSessionStrip_qualityClassificationAndHitTesting() {
+        assertEquals(
+            HostConnectionQuality.GOOD,
+            HostSessionStrip.classifyQuality(connected = true, reconnecting = false, latencyMs = 14.0, lossPct = 0.0),
+        )
+        assertEquals(
+            HostConnectionQuality.FAIR,
+            HostSessionStrip.classifyQuality(connected = true, reconnecting = false, latencyMs = 30.0, lossPct = 0.0),
+        )
+        assertEquals(
+            HostConnectionQuality.FAIR,
+            HostSessionStrip.classifyQuality(connected = true, reconnecting = false, latencyMs = 12.0, lossPct = 0.8),
+        )
+        assertEquals(
+            HostConnectionQuality.POOR,
+            HostSessionStrip.classifyQuality(connected = true, reconnecting = false, latencyMs = 70.0, lossPct = 0.0),
+        )
+        assertEquals(
+            HostConnectionQuality.POOR,
+            HostSessionStrip.classifyQuality(connected = true, reconnecting = false, latencyMs = 10.0, lossPct = 3.5),
+        )
+        assertEquals(
+            HostConnectionQuality.POOR,
+            HostSessionStrip.classifyQuality(connected = false, reconnecting = true, latencyMs = 10.0, lossPct = 0.0),
+        )
+
+        // Palette-space point routing above palette top edge
+        assertTrue(HostSessionStrip.isPalettePoint(850f, -120f))
+        assertFalse(HostSessionStrip.isPalettePoint(850f, 0f))
+        assertFalse(HostSessionStrip.isPalettePoint(850f, -HostSessionStrip.TEX_H - 1f))
+        assertFalse(HostSessionStrip.isPalettePoint(-1f, -1f))
+        assertEquals(120f, HostSessionStrip.dockY(-120f), 1e-4f)
+
+        // Disconnect pill hit box
+        val btnCx = (HostSessionStrip.BTN_X0 + HostSessionStrip.BTN_X1) * 0.5f
+        val btnCy = (HostSessionStrip.BTN_Y0 + HostSessionStrip.BTN_Y1) * 0.5f
+        assertTrue(HostSessionStrip.onDisconnect(btnCx, btnCy))
+        assertFalse(HostSessionStrip.onDisconnect(200f, btnCy))
+        assertFalse(HostSessionStrip.onDisconnect(Float.NaN, btnCy))
+    }
+
+    @Test
+    fun localFileSessionKindRemainsUnchanged() {
+        val local = PaletteController(danmakuSupported = true)
+        assertFalse(local.isDreamaHost)
+        assertEquals(PaletteSessionKind.LOCAL_FILE, local.sessionKind)
+        assertEquals(PaletteEnvironment.PASSTHROUGH, local.global.environment)
+        // Tab 2 Row 1 in LOCAL_FILE still toggles danmaku (chip 0 = 开, chip 1 = 关)
+        local.selectTab(XrShared.PALETTE_TAB_DANMAKU)
+        val res = local.processFrameInput(
+            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
+            hoverX = chipCenterX(2, 1), hoverY = rowCy(1), clickState = 1,
+            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
+        )
+        assertTrue(res.danmakuChanged)
+        assertFalse(res.pictureChanged)
+        assertFalse(local.global.danmakuOn)
+    }
+}

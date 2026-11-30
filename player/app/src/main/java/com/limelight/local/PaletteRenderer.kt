@@ -11,6 +11,8 @@ import com.limelight.binding.video.ScreenReadout
 import com.limelight.binding.video.XrShared
 import com.limelight.local.danmaku.DanmakuPosition
 import com.limelight.local.danmaku.DanmakuSettings
+import com.limelight.local.dreamahost.DreamaDepthAlign
+import com.limelight.local.stream.DepthStrength
 import com.limelight.local.subtitle.SubtitlePosition
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -120,13 +122,23 @@ class PaletteRenderer {
     }
 
     private fun drawHeader(c: PaletteController) {
-        val tabLabels = arrayOf(
-            c.strings.tab3d,
-            // Round the viewer the 屏幕 tab is the 舒适 tab: there is no screen, only the eyes
-            if (c.immersiveActive) c.immersiveStrings.comfort.tab else c.strings.tabScreen,
-            c.strings.tabDanmaku,
-            c.strings.tabSubAudio,
-        )
+        val hs = c.hostStrings
+        val tabLabels = if (c.isDreamaHost) {
+            arrayOf(
+                c.strings.tab3d,
+                c.strings.tabScreen,
+                hs.tabPicture,
+                hs.tabStream,
+            )
+        } else {
+            arrayOf(
+                c.strings.tab3d,
+                // Round the viewer the 屏幕 tab is the 舒适 tab: there is no screen, only the eyes
+                if (c.immersiveActive) c.immersiveStrings.comfort.tab else c.strings.tabScreen,
+                c.strings.tabDanmaku,
+                c.strings.tabSubAudio,
+            )
+        }
         val ty = XrShared.PALETTE_TAB_Y.toFloat()
         val th = XrShared.PALETTE_TAB_H.toFloat()
         for (i in 0 until XrShared.PALETTE_TAB_COUNT) {
@@ -181,12 +193,104 @@ class PaletteRenderer {
     }
 
     private fun drawBody(c: PaletteController) {
+        if (c.isDreamaHost) {
+            when (c.activeTab) {
+                XrShared.PALETTE_TAB_3D -> drawHostTab3d(c)
+                XrShared.PALETTE_TAB_SCREEN -> drawTabScreen(c)
+                XrShared.PALETTE_TAB_DANMAKU -> drawHostTabPicture(c)
+                XrShared.PALETTE_TAB_SUBTITLE -> drawHostTabStream(c)
+            }
+            return
+        }
         when (c.activeTab) {
             XrShared.PALETTE_TAB_3D -> drawTab3d(c)
             XrShared.PALETTE_TAB_SCREEN -> if (c.immersiveActive) drawTabComfort(c) else drawTabScreen(c)
             XrShared.PALETTE_TAB_DANMAKU -> drawTabDanmaku(c)
             XrShared.PALETTE_TAB_SUBTITLE -> drawTabSubAudio(c)
         }
+    }
+
+    private fun drawHostTab3d(c: PaletteController) {
+        val s = c.strings
+        val hs = c.hostStrings
+        val strengthErr = c.strengthDisabledMessage
+        if (strengthErr != null) {
+            drawDisabledRow(c, 0, s.row3dStrength, strengthErr)
+        } else {
+            drawChipsRow(
+                c, 0, s.row3dStrength,
+                arrayOf(s.strengthOff, s.strengthSoft, s.strengthStandard, s.strengthStrong),
+                c.effectiveStrength.ordinal, enabled = true,
+            )
+        }
+        drawChipsRow(
+            c, 1, s.row3dLayer,
+            arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
+            c.global.depthLayer.ordinal, enabled = true,
+        )
+        val defaultConvFrac = ((c.hostDefaultConvergencePct - 10) / 80f).coerceIn(0f, 1f)
+        drawSliderRow(
+            c, 2, hs.row3dConvergence,
+            progress = c.sliderNormalized(XrShared.PALETTE_TAB_3D, 0, 2),
+            valueText = c.formatConvergenceValue(),
+            onDetent = c.hostConvergencePct == c.hostDefaultConvergencePct,
+            ticks = floatArrayOf(defaultConvFrac),
+            enabled = true,
+        )
+        val dotColor = when {
+            c.effectiveStrength == DepthStrength.OFF -> COLOR_TEXT3
+            c.hostDepthSourceStatus == HostDepthSourceStatus.MAC -> HostSessionStrip.COLOR_QUALITY_GOOD
+            c.hostDepthSourceStatus == HostDepthSourceStatus.CROSSFADE -> COLOR_AMBER
+            c.hostDepthSourceStatus == HostDepthSourceStatus.DEVICE -> COLOR_AMBER
+            c.hostDepthSourceStatus == HostDepthSourceStatus.DEVICE_LOADING -> COLOR_AMBER
+            else -> COLOR_TEXT3
+        }
+        drawStatusRow(3, hs.row3dDepthSource, c.formatHostDepthSourceLabel(), dotColor)
+    }
+
+    private fun drawHostTabPicture(c: PaletteController) {
+        val hs = c.hostStrings
+        val labels = arrayOf(hs.rowBrightness, hs.rowContrast, hs.rowGamma, hs.rowSaturation)
+        val defaults = floatArrayOf(0.5f, 0.5f, 50f / 150f, 0.5f)
+        val atDefaults = booleanArrayOf(
+            c.hostPictureBrightness == XrShared.PICTURE_BRIGHTNESS_DEFAULT,
+            c.hostPictureContrast == XrShared.PICTURE_CONTRAST_DEFAULT,
+            c.hostPictureGamma == XrShared.PICTURE_GAMMA_DEFAULT,
+            c.hostPictureSaturation == XrShared.PICTURE_SATURATION_DEFAULT,
+        )
+        for (row in 0..3) {
+            drawSliderRow(
+                c, row, labels[row],
+                progress = c.sliderNormalized(XrShared.PALETTE_TAB_DANMAKU, 0, row),
+                valueText = c.formatHostPictureValue(row),
+                onDetent = atDefaults[row],
+                ticks = floatArrayOf(defaults[row]),
+                enabled = true,
+            )
+        }
+    }
+
+    private fun drawHostTabStream(c: PaletteController) {
+        val s = c.strings
+        val hs = c.hostStrings
+        drawChipsRow(
+            c, 0, hs.rowDepthAlign,
+            arrayOf(hs.alignExact, hs.alignLowLatency),
+            if (c.hostDepthAlign == DreamaDepthAlign.EXACT) 0 else 1,
+            enabled = true,
+        )
+        drawChipsRow(
+            c, 1, hs.rowStatsOverlay,
+            arrayOf(s.toggleOn, s.toggleOff),
+            if (c.hostStatsOverlay) 0 else 1,
+            enabled = true,
+        )
+        val connText = c.hostConnectionSummary.ifBlank { "Mac" }
+        drawStatusRow(
+            2, hs.rowConnection, connText,
+            HostSessionStrip.qualityColor(c.hostConnectionQuality),
+        )
+        drawDangerActionRow(c, PaletteController.HOST_DISCONNECT_ROW, hs.actionDisconnect, hs.actionDisconnectSub)
     }
 
     private fun drawTab3d(c: PaletteController) {
@@ -335,7 +439,7 @@ class PaletteRenderer {
                 c, s.rowScreenEnv,
                 arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
                 c.global.environment.ordinal,
-                s.screenGestureHint,
+                if (c.isDreamaHost) c.hostStrings.hostScreenGestureHint else s.screenGestureHint,
                 screenMoreLink = true,
             )
         }
@@ -345,15 +449,29 @@ class PaletteRenderer {
      * The 屏幕 tab's second page: 「手模式」 [开] [关] (开 draws a hand at each grip, 关 the
      * controller; either way the model is shown), a dim line saying so, and "‹ 返回". With the
      * model off in the 显示 panel neither chip is chosen and the line says how to bring it back.
+     * In Dreama Host sessions, Row 2 also offers 「影院房间」 (家庭影院 / 巨幕影厅 / 霓虹空间).
      */
     private fun drawTabScreenHandMode(c: PaletteController) {
         val s = c.strings
+        val hs = c.hostStrings
         drawChipsRow(
             c, PaletteController.SCREEN_HAND_MODE_ROW, s.rowHandMode,
             arrayOf(s.toggleOn, s.toggleOff),
             c.handModeChip, enabled = true,
         )
         drawInfoRow(1, if (c.controllerModelOn) s.handModeHint else s.handModeModelOffHint, primary = false)
+        if (c.isDreamaHost) {
+            val selectedRoom = if (c.global.environment == PaletteEnvironment.THEATER) {
+                DreamaHostPaletteStore.roomIndexForEnvId(c.hostRoomEnvId)
+            } else {
+                -1
+            }
+            drawChipsRow(
+                c, PaletteController.HOST_SCREEN_ROOM_ROW, hs.rowRoomStyle,
+                arrayOf(hs.roomHomeTheater, hs.roomGrandCinema, hs.roomSynthwave),
+                selectedRoom, enabled = true,
+            )
+        }
         drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
     }
 
@@ -1660,6 +1778,88 @@ class PaletteRenderer {
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = if (primary) COLOR_TEXT else COLOR_TEXT3
         canvas.drawText(text, rx + 24f, ry + rh * 0.5f + 10f, textPaint)
+    }
+
+    /** Read-only live status row (left label + colored status dot + right value text). */
+    private fun drawStatusRow(row: Int, label: String, valueText: String, dotColor: Int) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val midY = ry + rh * 0.5f
+
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 32f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = COLOR_TEXT2
+        canvas.drawText(label, rx + XrShared.PALETTE_LABEL_OFFSET_X, midY + 11f, textPaint)
+
+        val ctrlX = rx + XrShared.PALETTE_CTRL_OFFSET_X
+        val dotCx = ctrlX + 14f
+        paint.style = Paint.Style.FILL
+        paint.color = (dotColor and 0x00FFFFFF) or 0x38000000
+        canvas.drawCircle(dotCx, midY, 14f, paint)
+        paint.color = dotColor
+        canvas.drawCircle(dotCx, midY, 8f, paint)
+
+        val textX = dotCx + 24f
+        val maxW = (rx + XrShared.PALETTE_ROW_W - 24f) - textX
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 29f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = COLOR_TEXT
+        canvas.drawText(ellipsize(valueText, maxW), textX, midY + 10f, textPaint)
+    }
+
+    /** Full-width destructive action pill (Dreama Host Tab 3 Row 3 「断开连接」). */
+    private fun drawDangerActionRow(c: PaletteController, row: Int, title: String, sub: String) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val hot = rowHover(c, row) != null
+        val pillH = 88f
+        val pillY = ry + (rh - pillH) * 0.5f
+        val leftX = rx + 12f
+        val rightX = rx + rw - 12f
+
+        paint.style = Paint.Style.FILL
+        paint.color = if (hot) COLOR_DANGER else COLOR_DANGER_BG
+        rect.set(leftX, pillY, rightX, pillY + pillH)
+        canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+
+        if (!hot) {
+            strokePaint.style = Paint.Style.STROKE
+            strokePaint.strokeWidth = 2f
+            strokePaint.color = 0x55EE8577
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, strokePaint)
+        }
+
+        val cy = pillY + pillH * 0.5f
+        val fg = if (hot) COLOR_ON_AMBER else COLOR_DANGER
+        // Power icon
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.strokeWidth = 3.5f
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        strokePaint.color = fg
+        val iconCx = leftX + 46f
+        val r = 13f
+        rect.set(iconCx - r, cy - r, iconCx + r, cy + r)
+        canvas.drawArc(rect, -55f, 290f, false, strokePaint)
+        canvas.drawLine(iconCx, cy - r - 3f, iconCx, cy - 1f, strokePaint)
+
+        textPaint.typeface = boldTypeface
+        textPaint.textSize = 31f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = fg
+        canvas.drawText(title, iconCx + 30f, cy + 11f, textPaint)
+
+        if (sub.isNotBlank()) {
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 26f
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.color = if (hot) 0xCC0E0F12.toInt() else COLOR_TEXT2
+            canvas.drawText("$sub  ›", rightX - 32f, cy + 9f, textPaint)
+        }
     }
 
     private fun drawDanmakuFailedRow(c: PaletteController) {

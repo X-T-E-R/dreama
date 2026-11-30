@@ -228,6 +228,7 @@ typedef struct {
 // Maps a pushed FrameLayers pointer to its production drop-ladder slot kind.
 static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->toast) return OVERLAY_SLOT_TOAST;
+    if (layer == &layers->overlay) return OVERLAY_SLOT_STATS;
     if (layer == &layers->groundContact) return OVERLAY_SLOT_GROUND_GLOW;
     if (layer == &layers->groundGrid) return OVERLAY_SLOT_GROUND_GRID;
     if (layer == &layers->stickBadge) return OVERLAY_SLOT_STICK_BADGE;
@@ -540,7 +541,8 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
 static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     // The environment, when it is a room. Passthrough wants the real room
     // instead, so the two never go up together.
-    if (view->roomOn && ctx->roomRendered && ctx->roomViewsValid && !ctx->passthrough) {
+    if (overlayShowRoomLayer(view->roomOn, ctx->roomRendered, ctx->roomViewsValid,
+                             ctx->passthrough)) {
         XrCompositionLayerProjection* room = &layers->room;
         memset(room, 0, sizeof(*room));
         memset(layers->roomViews, 0, sizeof(layers->roomViews));
@@ -575,8 +577,9 @@ static void addRoomLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
 // render pass, zero depth buffer). Floor always stays world-fixed in ctx->localSpace even when
 // the screen is head-locked.
 static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!ctx->localMedia || view->roomOn || !ctx->groundRefOut.visible
-            || !ctx->groundArtReady || ctx->groundSwapchain == XR_NULL_HANDLE) {
+    if (!overlayShowGroundRefLayer(ctx->sessionKind, view->roomOn, ctx->groundRefOut.visible,
+                                   ctx->groundArtReady,
+                                   ctx->groundSwapchain != XR_NULL_HANDLE)) {
         return;
     }
     XrPosef headWorld = ctx->headWorldPoseValid ? ctx->headWorldPose : (XrPosef){
@@ -628,9 +631,9 @@ static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
 }
 
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
-// the 3D room layer and strictly gated on localMedia so PC streaming is unaffected.
+// the 3D room layer and gated on palette sessions so Moonlight streaming is unaffected.
 static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (paletteShowDimmerLayer(ctx->localMedia, view->roomOn, ctx->passthrough,
+    if (paletteShowDimmerLayer(sessionHasPalette(ctx), view->roomOn, ctx->passthrough,
                                ctx->passthroughDim, ctx->dimmerArtReady)
             && ctx->dimmerSwapchain != XR_NULL_HANDLE) {
         XrPosef pose;
@@ -646,7 +649,7 @@ static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layer
 
 // depth3d G2/G5b: single-quad VR Quick Palette layer (1024x768 -> 20x15 cm, 0.96->1.0 fade-in scale).
 static void addPaletteLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
+    if (!paletteShowLayer(sessionHasPalette(ctx), ctx->palettePose.visible,
                           ctx->paletteArtReady, ctx->palettePose.alpha)
             || ctx->paletteSwapchain == XR_NULL_HANDLE) {
         return;
@@ -681,11 +684,11 @@ static void addDockLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers)
     pushLayer(ctx, layers, &layers->dock);
 }
 
-// G1: Controller-attached stick badge (9 cm round disc, 256x256, local playback only).
+// G1: Controller-attached stick badge (9 cm round disc, 256x256, palette sessions only).
 static void addStickBadgeLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!ctx->localMedia || !ctx->stickBadgeVisible || !ctx->stickBadgeArtReady
-            || ctx->stickBadgeAlpha <= 0.001f
-            || ctx->stickBadgeSwapchain == XR_NULL_HANDLE) {
+    if (!overlayShowStickBadgeLayer(ctx->sessionKind, ctx->stickBadgeVisible,
+                                    ctx->stickBadgeArtReady, ctx->stickBadgeAlpha,
+                                    ctx->stickBadgeSwapchain != XR_NULL_HANDLE)) {
         return;
     }
     const void* next = fadeNext(ctx, layers, FADE_SLOT_STICK_BADGE, 1, ctx->stickBadgeAlpha);
@@ -1331,8 +1334,8 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
     // Visibility is the gate rather than the content: switching them off
     // leaves the last text sitting in the swapchain, since nothing comes
     // along to overwrite it.
-    if (ctx->overlayHasContent && ctx->overlayVisible
-            && ctx->overlaySwapchain != XR_NULL_HANDLE) {
+    if (overlayShowStatsLayer(ctx->overlayHasContent, ctx->overlayVisible,
+                              ctx->overlaySwapchain != XR_NULL_HANDLE)) {
         float overlayW = view->screenWidth * 0.30f;
         float overlayH = overlayW * (float)OVERLAY_HEIGHT / (float)OVERLAY_WIDTH;
         float margin = view->screenWidth * 0.02f;
@@ -1359,10 +1362,10 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // it stands down while the ray is on the palette, unless Java holds it up
 // (immersiveTransportShown).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (!screenShowTransportLayer(ctx->localMedia,
-                                  ctx->screenAdjustActive || ctx->dmZoneDrag.active,
-                                  immersiveTransportShown(ctx), view->barArea,
-                                  ctx->transportHasContent)
+    if (!screenShowTransportLayerForSession(ctx->sessionKind,
+                                            ctx->screenAdjustActive || ctx->dmZoneDrag.active,
+                                            immersiveTransportShown(ctx), view->barArea,
+                                            ctx->transportHasContent)
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
     }
@@ -1424,9 +1427,11 @@ static void addHandleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     // never goes up in a room, where the wall holds the picture, though the
     // buttons beside it still come up on the same hover; the corners go up
     // in a room that lets its picture be resized, and nowhere else in one.
-    int isBar = view->barArea && !view->roomOn && !ctx->localMedia;
-    int isCorner = !view->barArea && !(ctx->localMedia && ctx->screenAdjustActive)
-            && ctx->hoverKind == HOVER_CORNER && cornerSide(ctx) > 0.0f;
+    int isBar = overlayShowHandleBar(ctx->sessionKind, view->barArea, view->roomOn);
+    int isCorner = overlayShowHandleCorner(ctx->sessionKind, view->barArea,
+                                           ctx->screenAdjustActive,
+                                           ctx->hoverKind == HOVER_CORNER,
+                                           cornerSide(ctx) > 0.0f);
     if (ctx->handleArtReady && (isBar || isCorner)) {
         Vec3 local;
         float sizeW, sizeH;
@@ -1551,7 +1556,7 @@ static int panelButton(XrCtx* ctx, const FrameView* view, FrameLayers* layers, i
 
 // The environment, settings, keyboard and exit buttons beside the move bar
 static void addBarButtonLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (ctx->localMedia) {
+    if (!sessionHasLegacyBar(ctx)) {
         return;
     }
     const void* next = NULL;
@@ -1947,7 +1952,7 @@ static void addKeyboardLayers(XrCtx* ctx, const FrameView* view, FrameLayers* la
 // locked, with the poses its image was drawn from, the ray and its dot in it
 // where the pass could draw them.
 static void addModelLayer(XrCtx* ctx, FrameLayers* layers) {
-    if (!ctx->modelsShowing || !ctx->modelRendered || ctx->passthrough) {
+    if (!overlayShowModelLayer(ctx->modelsShowing, ctx->modelRendered, ctx->passthrough)) {
         return;
     }
     XrCompositionLayerProjection* models = &layers->models;
@@ -1994,10 +1999,11 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
         sc->headPose = ctx->headWorldPose;
     }
 
+    int hasPal = sessionHasPalette(ctx);
     // The beam goes when the ray is switched off, the hands' as well, unless
     // a panel is up or C5 screen adjust is active. Only the beam: the dot stays.
     int beamShown = rayDrawn(ctx->raySetting, ctx->rayFlipped,
-                             panelUp(ctx) || (ctx->localMedia && ctx->screenAdjustActive));
+                             panelUp(ctx) || (hasPal && ctx->screenAdjustActive));
     if (beamShown != ctx->rayDrawnSaid) {
         if (ctx->rayDrawnSaid >= 0 || !beamShown) {
             LOGI("ray %s", beamShown ? (raySwitchOn(ctx->raySetting, ctx->rayFlipped)
@@ -2013,7 +2019,7 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
         Vec3 head = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         Vec3 along = vecSub(end, start);
         float length = sqrtf(vecDot(along, along));
-        int nearPalette = ctx->localMedia && ctx->paletteNearRayActive
+        int nearPalette = hasPal && ctx->paletteNearRayActive
                 && (ctx->hoverKind == HOVER_PALETTE || ctx->hoverKind == HOVER_PALETTE_DEADZONE);
         float minBeamLen = nearPalette ? 0.015f : 0.10f;
         sc->start = start;
@@ -2049,7 +2055,7 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
                 // (1.5 cm at 2 m, min 0.35 deg); otherwise constant angular width.
                 Vec3 toHeadDot = vecSub(head, end);
                 float away = sqrtf(vecDot(toHeadDot, toHeadDot));
-                sc->dotSizeM = (ctx->localMedia && ctx->screenAdjustActive)
+                sc->dotSizeM = (hasPal && ctx->screenAdjustActive)
                         ? pointerDotSizeAdjust(away) : pointerDotSize(away);
                 if (fabsf(sc->dotSizeM - ctx->dotSizeSaid) > 0.2f * ctx->dotSizeSaid) {
                     LOGI("cursor dot %.1f cm across at %.2f m", sc->dotSizeM * 100.0f, away);
@@ -2060,9 +2066,9 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
         }
     }
 
-    // The palette, held or pinned, and the dock over it (flat and immersive local playback):
-    // the panels near enough to have a hand behind them
-    int paletteUp = paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
+    // The palette, held or pinned, and the strip over it (transport dock in local playback,
+    // session strip in Dreama Host): the panels near enough to have a hand behind them
+    int paletteUp = paletteShowLayer(hasPal, ctx->palettePose.visible,
                                      ctx->paletteArtReady, ctx->palettePose.alpha)
             && ctx->paletteSwapchain != XR_NULL_HANDLE;
     if (sc->placed && pointerProxyShown(paletteUp, ctx->palettePose.alpha,
@@ -2165,7 +2171,7 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
     // swapchain/slot at exact spec dimensions (960x112 sub-region, 24 deg x 2.8 deg),
     // clearing BOTH the below-screen subtitle slot and any BELOW danmaku strip, and staying
     // latched at the elevation chosen at the start of the adjust gesture (zero mid-gesture jump).
-    int readoutUp = screenShowReadoutLayer(ctx->localMedia, anyReadout,
+    int readoutUp = screenShowReadoutLayer(sessionHasPalette(ctx), anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind);
     float readoutElevDeg = overlayStepReadoutElevDeg(
             &ctx->toastPlacement, anyReadout || readoutUp,
@@ -2196,7 +2202,7 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
     }
     int noticeMatch = ctx->toastDrawnKind == ctx->notices.current.kind
             && ctx->toastDrawnArg == ctx->notices.current.arg;
-    int shown = screenShowNoticeToastLayer(ctx->localMedia, anyReadout,
+    int shown = screenShowNoticeToastLayer(sessionHasPalette(ctx), anyReadout,
                                            ctx->toastArtReady, ctx->toastDrawnKind,
                                            noticeShowing(&ctx->notices, now), noticeMatch);
     fadeStep(&ctx->toastFade, shown, now, ctx->fadeNs, ctx->colorScaleSupported);
@@ -2725,7 +2731,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // SBS/OU is turned on mid-session, BEFORE acquiring or drawing the frame.
     int depthGaveUpNow = atomic_load_explicit(&ctx->depthGaveUp, memory_order_relaxed);
     int wantStereoChain = !imm && paletteNeedStereoSwapchain(
-            ctx->localMedia, ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
+            sessionHasPalette(ctx), ctx->stereoMode, ctx->stereoLive, ctx->stereoSourceFormat,
             depthGaveUpNow);
     // Round the viewer, the chain the sphere wants (the decoded frame's own
     // size, single wide); back on the screen, the session's again
@@ -2794,7 +2800,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Where the screen was put, as a distance: the stick's detent value while the screen sits
     // where the stick left it, else the placement's from the origin; never the head's sway
     ctx->screenSetDistM = screenSetDistRead(screenSetDistInForce(ctx), view.screenPose);
-    if (ctx->localMedia && !view.roomOn && !view.headLocked && ctx->placementValid) {
+    if (sessionHasPalette(ctx) && !view.roomOn && !view.headLocked && ctx->placementValid) {
         // What the overlays size against is the head's distance, held through its sway,
         // rather than the origin's, which is wrong by as much as the head is off it
         ctx->screenPlacedDistM = screenViewDistStep(&ctx->screenViewDist, view.screenPose,
@@ -3220,7 +3226,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Part C / R3: Step ground reference visibility (adjust + 600 ms hold + 250 ms fade).
     // Lightweight quad layers are submitted directly from the pre-rendered groundSwapchain with
     // zero per-frame eye projection pass and zero roomSwapchain allocation.
-    screenGroundRefStep(&ctx->groundRef, ctx->localMedia, view.roomOn, ctx->passthrough,
+    screenGroundRefStep(&ctx->groundRef, sessionHasPalette(ctx), view.roomOn, ctx->passthrough,
                         ctx->screenAdjustActive, frameNs, &ctx->groundRefOut);
     if (!ctx->groundRefOut.visible) {
         ctx->groundCache.valid = 0;
@@ -3236,7 +3242,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             || ctx->hoverKind == HOVER_RAYBUTTON
             || ctx->hoverKind == HOVER_AIMBUTTON
             || ctx->hoverKind == HOVER_PADBUTTON;
-    view.barArea = screenShowBarArea(ctx->localMedia, ctx->screenAdjustActive,
+    view.barArea = screenShowBarArea(sessionHasPalette(ctx), ctx->screenAdjustActive,
                                      modalOrFading, hoverInBarArea);
 
     XrFrameEndInfo endInfo = { XR_TYPE_FRAME_END_INFO };

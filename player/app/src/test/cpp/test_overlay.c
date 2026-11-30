@@ -12194,6 +12194,306 @@ static void testFlatModeDockLayerBudget(void) {
     }
 }
 
+static OverlayFlatFrameInput makeDreamaHostBaseFrame(void) {
+    OverlayFlatFrameInput in;
+    memset(&in, 0, sizeof(in));
+    in.sessionKind = SESSION_KIND_DREAMA_HOST;
+    in.everRendered = 1;
+    in.shouldRender = 1;
+    in.roomOn = 1;
+    in.roomRendered = 1;
+    in.roomViewsValid = 1;
+    in.glowOn = 1;
+    in.glowRendered = 1;
+    in.swapchainHasFrame = 1;
+    in.videoEyes = 2;
+    in.overlayHasContent = 1;
+    in.overlayVisible = 1;
+    in.overlaySwapchainReady = 1;
+    in.handleArtReady = 1;
+    in.paletteVisible = 1;
+    in.paletteArtReady = 1;
+    in.paletteAlpha = 1.0f;
+    in.paletteSwapchainReady = 1;
+    in.dockArtReady = 1;
+    in.dockSwapchainReady = 1;
+    in.modelsShowing = 1;
+    in.modelRendered = 1;
+    in.modelImagePointer = 1;
+    in.pointerBeam = 1;
+    in.pointerDot = 1;
+    in.toastArtReady = 1;
+    in.toastDrawnKind = 1; // regular notice toast
+    in.noticeShowing = 1;
+    in.noticeMatch = 1;
+    in.toastFadeLevel = 1.0f;
+    in.maxLayerCount = 32; // Quest reports 32 -> clamped to OVERLAY_HARD_MAX_LAYERS (16)
+    return in;
+}
+
+// Dreama Host streaming frame layer budget & drop policy exercised through the
+// real production xr_layers.c admission predicates and overlayAssembleFlatFrame()
+// assembly path (shared directly with xr_layers.c — no hand-written slot table).
+static void testDreamaHostLayerBudgetAndDropPolicy(void) {
+    const uint32_t M_ROOM       = 1u << OVERLAY_LAYER_ROOM;
+    const uint32_t M_DIMMER     = 1u << OVERLAY_LAYER_DIMMER;
+    const uint32_t M_GGRID      = 1u << OVERLAY_LAYER_GROUND_GRID;
+    const uint32_t M_GGLOW      = 1u << OVERLAY_LAYER_GROUND_GLOW;
+    const uint32_t M_GLOW       = 1u << OVERLAY_LAYER_GLOW;
+    const uint32_t M_VIDEO_L    = 1u << OVERLAY_LAYER_VIDEO_L;
+    const uint32_t M_VIDEO_R    = 1u << OVERLAY_LAYER_VIDEO_R;
+    const uint32_t M_DM_SHAD    = 1u << OVERLAY_LAYER_DANMAKU_SHADOW;
+    const uint32_t M_DM_0       = 1u << OVERLAY_LAYER_DANMAKU_0;
+    const uint32_t M_DM_1       = 1u << OVERLAY_LAYER_DANMAKU_1;
+    const uint32_t M_SUB        = 1u << OVERLAY_LAYER_SUBTITLE;
+    const uint32_t M_STATS      = 1u << OVERLAY_LAYER_STATS;
+    const uint32_t M_TRANSPORT  = 1u << OVERLAY_LAYER_TRANSPORT;
+    const uint32_t M_HANDLE     = 1u << OVERLAY_LAYER_HANDLE;
+    const uint32_t M_BAR_BTN    = 1u << OVERLAY_LAYER_BAR_BUTTON;
+    const uint32_t M_COG_BTN    = 1u << OVERLAY_LAYER_COG_BUTTON;
+    const uint32_t M_COG_PANEL  = 1u << OVERLAY_LAYER_COG_PANEL;
+    const uint32_t M_HINT       = 1u << OVERLAY_LAYER_HAND_HINT;
+    const uint32_t M_HINT_MARK  = 1u << OVERLAY_LAYER_HAND_HINT_MARK;
+    const uint32_t M_PALETTE    = 1u << OVERLAY_LAYER_PALETTE;
+    const uint32_t M_DOCK       = 1u << OVERLAY_LAYER_DOCK;
+    const uint32_t M_MODELS     = 1u << OVERLAY_LAYER_MODELS;
+    const uint32_t M_BADGE      = 1u << OVERLAY_LAYER_STICK_BADGE;
+    const uint32_t M_BEAM       = 1u << OVERLAY_LAYER_POINTER_BEAM;
+    const uint32_t M_DOT        = 1u << OVERLAY_LAYER_POINTER_DOT;
+    const uint32_t M_TOAST      = 1u << OVERLAY_LAYER_TOAST;
+
+    // 1. Cinema room + palette + session strip + models carrying ray + stats overlay + toast.
+    //    Also set hostile file-only and legacy-bar flags to prove real session gating strips them.
+    {
+        OverlayFlatFrameInput in = makeDreamaHostBaseFrame();
+        in.danmakuReady = 1;
+        in.danmakuShadow = 1;
+        in.danmakuEyes = 2;
+        in.subtitleVisible = 1;
+        in.subtitleReady = 1;
+        in.transportWanted = 1;
+        in.barArea = 1;
+        in.transportHasContent = 1;
+        in.transportSwapchainReady = 1;
+        in.legacyBarOtherButtons = 7;
+        in.legacyCogButton = 1;
+        in.cogOpen = 1;
+        in.cogClock = 1;
+        in.cogHover = 1;
+
+        OverlayFlatFrameResult r;
+        int kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 9);
+        CHECK(kept == 9);
+        CHECK(kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK(r.modelsUp == 1 && r.modelsCarryPointer == 1);
+        // Essential Dreama Host layers present and kept
+        uint32_t expected = M_ROOM | M_GLOW | M_VIDEO_L | M_VIDEO_R
+                          | M_STATS | M_PALETTE | M_DOCK | M_MODELS | M_TOAST;
+        CHECK(r.rawLayerMask == expected);
+        CHECK(r.keptLayerMask == expected);
+        // File-only & legacy Moonlight chrome must be completely absent
+        CHECK((r.rawLayerMask & (M_DM_SHAD | M_DM_0 | M_DM_1 | M_SUB | M_TRANSPORT
+                                 | M_HANDLE | M_BAR_BTN | M_COG_BTN | M_COG_PANEL)) == 0u);
+        // Integrated pointer suppresses separate beam/dot fallback quads
+        CHECK((r.rawLayerMask & (M_BEAM | M_DOT)) == 0u);
+
+        // Hovering a screen corner (outside barArea) adds the corner resize bracket (10 <= 16)
+        in.barArea = 0;
+        in.hoverCorner = 1;
+        in.cornerSidePositive = 1;
+        kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 10 && kept == 10 && kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.keptLayerMask & M_HANDLE) != 0u);
+    }
+
+    // 2. Cinema room + quad pointer fallback (modelImagePointer = 0): bare models + beam + dot = 11 <= 16
+    {
+        OverlayFlatFrameInput in = makeDreamaHostBaseFrame();
+        in.modelImagePointer = 0;
+        OverlayFlatFrameResult r;
+        int kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 11 && kept == 11 && kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK(r.modelsUp == 1 && r.modelsCarryPointer == 0);
+        CHECK((r.keptLayerMask & (M_MODELS | M_BEAM | M_DOT | M_PALETTE | M_DOCK
+                                  | M_STATS | M_TOAST))
+              == (M_MODELS | M_BEAM | M_DOT | M_PALETTE | M_DOCK | M_STATS | M_TOAST));
+    }
+
+    // 3. Void / dark space + grip screen adjust (groundGrid + groundGlow + stickBadge + readout toast)
+    //    for both integrated pointer (11 layers) and quad pointer fallback (13 layers).
+    {
+        OverlayFlatFrameInput in = makeDreamaHostBaseFrame();
+        in.roomOn = 0;
+        in.screenAdjustActive = 1;
+        in.hoverCorner = 1;
+        in.cornerSidePositive = 1;
+        in.groundRefVisible = 1;
+        in.groundShowGrid = 1;
+        in.groundShowLineAndGlow = 1;
+        in.groundArtReady = 1;
+        in.groundSwapchainReady = 1;
+        in.stickBadgeVisible = 1;
+        in.stickBadgeArtReady = 1;
+        in.stickBadgeAlpha = 1.0f;
+        in.stickBadgeSwapchainReady = 1;
+        in.toastDrawnKind = TOAST_SCREEN_READOUT;
+        in.noticeShowing = 0;
+
+        // 3a. Integrated pointer: 11 layers, corner handle suppressed during screenAdjustActive
+        OverlayFlatFrameResult r;
+        int kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 11 && kept == 11 && kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.rawLayerMask & (M_ROOM | M_DIMMER | M_HANDLE)) == 0u);
+        CHECK((r.keptLayerMask & (M_GGRID | M_GGLOW | M_GLOW | M_VIDEO_L | M_VIDEO_R
+                                  | M_STATS | M_PALETTE | M_DOCK | M_MODELS | M_BADGE | M_TOAST))
+              == r.keptLayerMask);
+
+        // Integrated models-with-pointer is NEVER dropped even under a tight cap (cap 7: 11 -> 7)
+        in.maxLayerCount = 7;
+        kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(kept == 7);
+        CHECK((r.keptLayerMask & (M_TOAST | M_GGLOW | M_GGRID | M_STATS)) == 0u);
+        CHECK((r.keptLayerMask & (M_MODELS | M_PALETTE | M_DOCK | M_VIDEO_L | M_VIDEO_R))
+              == (M_MODELS | M_PALETTE | M_DOCK | M_VIDEO_L | M_VIDEO_R));
+
+        // 3b. Quad pointer fallback (13 layers) + exact production drop ladder under tighter caps
+        in.modelImagePointer = 0;
+        in.maxLayerCount = OVERLAY_HARD_MAX_LAYERS;
+        kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 13 && kept == 13 && kept <= OVERLAY_HARD_MAX_LAYERS);
+
+        // Cap 12: drops toast only
+        in.maxLayerCount = 12;
+        CHECK(overlayAssembleFlatFrame(&in, &r) == 12);
+        CHECK((r.keptLayerMask & M_TOAST) == 0u);
+        CHECK((r.keptLayerMask & (M_GGLOW | M_GGRID | M_MODELS | M_STATS | M_BADGE))
+              == (M_GGLOW | M_GGRID | M_MODELS | M_STATS | M_BADGE));
+
+        // Cap 10: drops toast, groundGlow, groundGrid
+        in.maxLayerCount = 10;
+        CHECK(overlayAssembleFlatFrame(&in, &r) == 10);
+        CHECK((r.keptLayerMask & (M_TOAST | M_GGLOW | M_GGRID)) == 0u);
+        CHECK((r.keptLayerMask & (M_MODELS | M_STATS | M_BADGE))
+              == (M_MODELS | M_STATS | M_BADGE));
+
+        // Cap 9: also drops bare controller models (beam & dot quads remain!)
+        in.maxLayerCount = 9;
+        CHECK(overlayAssembleFlatFrame(&in, &r) == 9);
+        CHECK((r.keptLayerMask & M_MODELS) == 0u);
+        CHECK((r.keptLayerMask & (M_BEAM | M_DOT | M_STATS | M_BADGE))
+              == (M_BEAM | M_DOT | M_STATS | M_BADGE));
+
+        // Cap 8: also drops stats overlay (palette, strip, video, pointer, stickBadge remain!)
+        in.maxLayerCount = 8;
+        CHECK(overlayAssembleFlatFrame(&in, &r) == 8);
+        CHECK((r.keptLayerMask & M_STATS) == 0u);
+        CHECK((r.keptLayerMask & (M_VIDEO_L | M_VIDEO_R | M_PALETTE | M_DOCK
+                                  | M_BEAM | M_DOT | M_BADGE))
+              == (M_VIDEO_L | M_VIDEO_R | M_PALETTE | M_DOCK | M_BEAM | M_DOT | M_BADGE));
+
+        // Cap 7: also drops stick badge; essential desktop, palette, strip & pointer stay intact
+        in.maxLayerCount = 7;
+        CHECK(overlayAssembleFlatFrame(&in, &r) == 7);
+        CHECK((r.keptLayerMask & M_BADGE) == 0u);
+        CHECK((r.keptLayerMask & (M_GLOW | M_VIDEO_L | M_VIDEO_R | M_PALETTE | M_DOCK
+                                  | M_BEAM | M_DOT))
+              == (M_GLOW | M_VIDEO_L | M_VIDEO_R | M_PALETTE | M_DOCK | M_BEAM | M_DOT));
+
+        // 3c. Absolute worst-case Dreama Host frame: add hand-lock hint modal (+2 layers) = 15 <= 16
+        in.maxLayerCount = OVERLAY_HARD_MAX_LAYERS;
+        in.handHintVisible = 1;
+        in.handHintHover = 1;
+        kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.rawCount == 15 && kept == 15 && kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.keptLayerMask & (M_HINT | M_HINT_MARK | M_PALETTE | M_DOCK
+                                  | M_STATS | M_TOAST | M_BEAM | M_DOT))
+              == (M_HINT | M_HINT_MARK | M_PALETTE | M_DOCK | M_STATS | M_TOAST | M_BEAM | M_DOT));
+    }
+
+    // 4. Passthrough + dimmer + grip adjust: real xr_layers.c addModelLayer skips models in
+    //    passthrough, automatically falling back to beam + dot quads -> 13 layers <= 16.
+    {
+        OverlayFlatFrameInput in = makeDreamaHostBaseFrame();
+        in.roomOn = 0;
+        in.passthrough = 1;
+        in.passthroughDim = 1;
+        in.dimmerArtReady = 1;
+        in.dimmerSwapchainReady = 1;
+        in.screenAdjustActive = 1;
+        in.groundRefVisible = 1;
+        in.groundShowGrid = 1;
+        in.groundShowLineAndGlow = 1;
+        in.groundArtReady = 1;
+        in.groundSwapchainReady = 1;
+        in.stickBadgeVisible = 1;
+        in.stickBadgeArtReady = 1;
+        in.stickBadgeAlpha = 1.0f;
+        in.stickBadgeSwapchainReady = 1;
+        in.toastDrawnKind = TOAST_SCREEN_READOUT;
+        in.noticeShowing = 0;
+
+        OverlayFlatFrameResult r;
+        int kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(r.modelsUp == 0 && r.modelsCarryPointer == 0);
+        CHECK(r.rawCount == 13 && kept == 13 && kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.keptLayerMask & (M_ROOM | M_MODELS)) == 0u);
+        CHECK((r.keptLayerMask & (M_DIMMER | M_GGRID | M_GGLOW | M_VIDEO_L | M_VIDEO_R
+                                  | M_STATS | M_PALETTE | M_DOCK | M_BADGE | M_BEAM | M_DOT | M_TOAST))
+              == (M_DIMMER | M_GGRID | M_GGLOW | M_VIDEO_L | M_VIDEO_R
+                  | M_STATS | M_PALETTE | M_DOCK | M_BADGE | M_BEAM | M_DOT | M_TOAST));
+    }
+
+    // 5. Cross-session sanity check through the same real assembly function:
+    //    - MOONLIGHT suppresses palette/strip/groundRef/stickBadge/dimmer and keeps legacy bar + transport
+    //    - LOCAL_FILE admits palette/dock/danmaku/subtitle/transport and stays <= 16
+    {
+        OverlayFlatFrameInput in = makeDreamaHostBaseFrame();
+        in.sessionKind = SESSION_KIND_MOONLIGHT;
+        in.roomOn = 0;
+        in.passthrough = 0;
+        in.passthroughDim = 1;
+        in.dimmerArtReady = 1;
+        in.dimmerSwapchainReady = 1;
+        in.groundRefVisible = 1;
+        in.groundShowGrid = 1;
+        in.groundShowLineAndGlow = 1;
+        in.groundArtReady = 1;
+        in.groundSwapchainReady = 1;
+        in.stickBadgeVisible = 1;
+        in.stickBadgeArtReady = 1;
+        in.stickBadgeAlpha = 1.0f;
+        in.stickBadgeSwapchainReady = 1;
+        in.barArea = 1;
+        in.transportHasContent = 1;
+        in.transportSwapchainReady = 1;
+        in.legacyBarOtherButtons = 6;
+        in.legacyCogButton = 1;
+        in.danmakuReady = 1;
+        in.danmakuEyes = 2;
+        in.subtitleVisible = 1;
+        in.subtitleReady = 1;
+
+        OverlayFlatFrameResult r;
+        int kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.rawLayerMask & (M_PALETTE | M_DOCK | M_DIMMER | M_GGRID | M_GGLOW
+                                 | M_BADGE | M_DM_0 | M_DM_1 | M_SUB)) == 0u);
+        CHECK((r.keptLayerMask & (M_TRANSPORT | M_HANDLE | M_BAR_BTN | M_COG_BTN | M_MODELS))
+              == (M_TRANSPORT | M_HANDLE | M_BAR_BTN | M_COG_BTN | M_MODELS));
+
+        in.sessionKind = SESSION_KIND_LOCAL_FILE;
+        in.transportWanted = 1;
+        in.barArea = 0;
+        kept = overlayAssembleFlatFrame(&in, &r);
+        CHECK(kept <= OVERLAY_HARD_MAX_LAYERS);
+        CHECK((r.keptLayerMask & (M_PALETTE | M_DOCK | M_TRANSPORT | M_DM_0 | M_DM_1
+                                  | M_SUB | M_MODELS))
+              == (M_PALETTE | M_DOCK | M_TRANSPORT | M_DM_0 | M_DM_1 | M_SUB | M_MODELS));
+        CHECK((r.rawLayerMask & (M_BAR_BTN | M_COG_BTN)) == 0u);
+    }
+}
+
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
@@ -12254,5 +12554,6 @@ int main(void) {
     testSurroundBandLevelledAtHeadYaw();
     testNearScreenOverlaysSitOnTheScreenPlane();
     testFlatModeDockLayerBudget();
+    testDreamaHostLayerBudgetAndDropPolicy();
     return checksDone("xr_overlay");
 }

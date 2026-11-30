@@ -74,9 +74,9 @@ BarFrame barFrame(XrCtx* ctx) {
 static int barSlotShown(XrCtx* ctx, int slot) {
     switch (slot) {
         case BAR_SLOT_PAD:
-            return ctx->padButtonReady && !ctx->localMedia;
+            return ctx->padButtonReady && sessionHasLegacyBar(ctx);
         case BAR_SLOT_KB:
-            return !ctx->localMedia;
+            return sessionHasLegacyBar(ctx);
         case BAR_SLOT_AIM:
             return ctx->aimButtonReady && headAimCanAct(ctx);
         case BAR_SLOT_RAY:
@@ -547,9 +547,9 @@ int cogRowLive(XrCtx* ctx, int face, int row) {
     if (face == COG_TAB_3D) {
         return ctx->stereoMode != DEPTH_MODE_OFF;
     }
-    // Tab 4's streaming quick-menu options are only live in PC streaming mode
+    // Tab 4's streaming quick-menu options are only live in Moonlight PC streaming mode
     if (face == COG_TAB_ABOUT) {
-        return !ctx->localMedia;
+        return sessionHasLegacyBar(ctx);
     }
     // A room built around its picture keeps it at the whole of its anchor
     if (face == COG_FACE_ROOM && row == COG_ROOM_ROW_SIZE) {
@@ -612,7 +612,7 @@ float cogSliderValue(XrCtx* ctx, int face, int slider) {
     }
     else if (slider == COG_SLIDER_TILT) {
         // Level (or zero offset when G2 auto-facing is active) sits at the middle of the track
-        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+        int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
         float tilt = screenCogReadTiltRad(ctx->screenPose, ctx->screenFaceRef,
                                           faceActive, COG_TILT_MAX);
@@ -745,7 +745,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
             ctx->screenPose.position.z = headRef.z - wanted;
         }
         // Preserve angular width and keep R = D / c consistent across distance changes
-        if (ctx->localMedia) {
+        if (sessionHasPalette(ctx)) {
             screenPlacementForLocal(fovDeg, wanted, curve, ctx->cylinderSupported,
                                     &ctx->screenWidth, &ctx->screenRadius);
         }
@@ -761,7 +761,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         // (the head a drag left it facing, else the placement origin) preserving
         // both cog Tilt offset and Rotate roll (A1).
         float newY = COG_HEIGHT_MIN + t * (COG_HEIGHT_MAX - COG_HEIGHT_MIN);
-        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+        int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
         screenCogApplyHeightY(&ctx->screenPose, ctx->screenFaceRef, faceActive,
                               newY, &ctx->screenTiltOffset);
@@ -777,7 +777,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         // and would swing it round instead of tipping it. Identical result on
         // a level screen, and it lands on the target in one step.
         // A1: When G2 auto-facing is active in local playback, Tilt is an offset on autoPitch.
-        int faceActive = screenFaceViewerActive(ctx->localMedia, roomEffective(ctx) > 0,
+        int faceActive = screenFaceViewerActive(sessionHasPalette(ctx), roomEffective(ctx) > 0,
                                                 ctx->screenFaceViewer);
         screenCogApplyTiltRad(&ctx->screenPose, ctx->screenFaceRef, faceActive,
                               target, &ctx->screenTiltOffset);
@@ -809,7 +809,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         float fovDeg = screenFovFromPlacement(ctx->screenWidth, d, ctx->screenRadius, wasCurved);
         float newCurve = screenQuantizeCurve(t);
         ctx->panelCurve = newCurve;
-        if (ctx->localMedia) {
+        if (sessionHasPalette(ctx)) {
             screenPlacementForLocal(fovDeg, d, newCurve, ctx->cylinderSupported,
                                     &ctx->screenWidth, &ctx->screenRadius);
         }
@@ -825,7 +825,7 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         float d = screenDistanceFrom(ctx->screenPose, headRef);
         float curve = effectiveCurvature(ctx);
-        if (ctx->localMedia) {
+        if (sessionHasPalette(ctx)) {
             float fovDeg;
             if (ctx->cogDragSizeActive) {
                 fovDeg = screenSizeSliderTargetFov(ctx->cogDragStartFov, ctx->cogDragStartT, t, 1);
@@ -1225,7 +1225,7 @@ void cogStepTrack(XrCtx* ctx, int face, int row, int dir, float* out) {
         return;
     }
     float before = cogSliderValue(ctx, face, row);
-    if (ctx->localMedia && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
+    if (sessionHasPalette(ctx) && face == COG_TAB_SCREEN && row == COG_SLIDER_SIZE) {
         Vec3 headRef = { ctx->headPos.x, ctx->headPos.y, ctx->headPos.z };
         float d = screenDistanceFrom(ctx->screenPose, headRef);
         float curve = effectiveCurvature(ctx);

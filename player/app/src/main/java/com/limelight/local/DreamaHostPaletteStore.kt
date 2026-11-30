@@ -1,0 +1,298 @@
+package com.limelight.local
+
+import com.limelight.binding.video.EnvironmentIds
+import com.limelight.binding.video.ScreenReadout
+import com.limelight.binding.video.XrShared
+import com.limelight.headset.HeadsetProfile
+import com.limelight.local.stream.DepthStrength
+import com.limelight.local.stream.PrefsStore
+import com.limelight.local.stream.StreamSettingsMapper
+import com.limelight.preferences.PreferenceConfiguration
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Per-kind persisted VR UI settings for Dreama Host Mac streaming sessions.
+ *
+ * Isolation & sharing policy:
+ * - **Dreama Host per-kind**: environment (defaults to [PaletteEnvironment.THEATER] /
+ *   [PreferenceConfiguration.VR_ENV_HOME_THEATER], never passthrough), cinema room choice
+ *   (家庭影院 / 巨幕影厅 / 霓虹空间), flat desktop screen size/distance/curvature/巨幕,
+ *   3D strength / depth layer / convergence, and desktop picture adjustments
+ *   (`vr_dreama_host_picture_*`: brightness / contrast / gamma / saturation). Never overwrites
+ *   local-film or Moonlight keys.
+ * - **Shared device-wide**: palette hand mount (`VR_PALETTE_HAND_RIGHT`), raise-to-show
+ *   (`VR_PALETTE_HIDDEN`), hand mode (`VR_CONTROLLER_*`), and Dreama Host streaming settings
+ *   (`DreamaHostSettings.depthAlign` / `statsOverlay`).
+ */
+data class DreamaHostUiState(
+    val environment: PaletteEnvironment = PaletteEnvironment.THEATER,
+    val roomEnvId: Int = PreferenceConfiguration.VR_ENV_HOME_THEATER,
+    val screenFovDeg: Float = PaletteController.DEFAULT_FOV_DEG,
+    val screenDistM: Float = PaletteController.DEFAULT_DIST_M,
+    val screenCurvaturePct: Int = 0,
+    val screenNominalWidthM: Float = 0f,
+    val screenGiant: Boolean = false,
+    val giantPrevFovDeg: Float = PaletteController.DEFAULT_FOV_DEG,
+    val giantPrevDistM: Float = PaletteController.DEFAULT_DIST_M,
+    val giantPrevNominalWidthM: Float = 0f,
+    val depthStrength: DepthStrength = DepthStrength.STANDARD,
+    val depthLayer: DepthLayerLevel = DepthLayerLevel.OFF,
+    val convergencePct: Int = DreamaHostPaletteStore.DEFAULT_CONVERGENCE_PCT,
+    val pictureBrightness: Int = XrShared.PICTURE_BRIGHTNESS_DEFAULT,
+    val pictureContrast: Int = XrShared.PICTURE_CONTRAST_DEFAULT,
+    val pictureGamma: Int = XrShared.PICTURE_GAMMA_DEFAULT,
+    val pictureSaturation: Int = XrShared.PICTURE_SATURATION_DEFAULT,
+    val paletteOnRightHand: Boolean = PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
+) {
+    /** Native `ENV_CELL_*` index for this state's environment & room choice. */
+    fun envCell(): Int = when (environment) {
+        PaletteEnvironment.PASSTHROUGH,
+        PaletteEnvironment.DIM -> EnvironmentIds.cellForId(PreferenceConfiguration.VR_ENV_PASSTHROUGH)
+        PaletteEnvironment.THEATER -> EnvironmentIds.cellForId(
+            if (PreferenceConfiguration.isRoomEnvironment(roomEnvId)) roomEnvId
+            else PreferenceConfiguration.VR_ENV_HOME_THEATER,
+        )
+        PaletteEnvironment.VOID -> EnvironmentIds.cellForId(PreferenceConfiguration.VR_ENV_VOID)
+    }
+
+    /** Whether passthrough dimmer layer should be active for this environment. */
+    val passthroughDim: Boolean
+        get() = environment == PaletteEnvironment.DIM
+
+    /** Picture grade array in `XrShared.PICTURE_*` lane order for `XrRenderer.setPicture`. */
+    fun pictureArray(): IntArray = intArrayOf(
+        PreferenceConfiguration.clampPicture(XrShared.PICTURE_BRIGHTNESS, pictureBrightness),
+        PreferenceConfiguration.clampPicture(XrShared.PICTURE_CONTRAST, pictureContrast),
+        PreferenceConfiguration.clampPicture(XrShared.PICTURE_GAMMA, pictureGamma),
+        PreferenceConfiguration.clampPicture(XrShared.PICTURE_SATURATION, pictureSaturation),
+    )
+
+    /** Builds a [GlobalPaletteSettings] view for driving the shared [PaletteController]. */
+    fun toGlobalPaletteSettings(): GlobalPaletteSettings = GlobalPaletteSettings(
+        defaultStrength = depthStrength,
+        depthLayer = depthLayer,
+        screenFovDeg = screenFovDeg,
+        screenDistM = screenDistM,
+        screenCurvaturePct = screenCurvaturePct,
+        screenGiant = screenGiant,
+        giantPrevFovDeg = giantPrevFovDeg,
+        giantPrevDistM = giantPrevDistM,
+        screenNominalWidthM = screenNominalWidthM,
+        giantPrevNominalWidthM = giantPrevNominalWidthM,
+        environment = environment,
+        paletteOnRightHand = paletteOnRightHand,
+    )
+}
+
+object DreamaHostPaletteStore {
+    const val DEFAULT_CONVERGENCE_PCT = 50
+
+    const val KEY_ENV = "vr_dreama_host_env"
+    const val KEY_ROOM_ENV_ID = "vr_dreama_host_room_env_id"
+    const val KEY_SCREEN_FOV_TENTHS = "vr_dreama_host_screen_fov_tenths"
+    const val KEY_SCREEN_DIST_CM = "vr_dreama_host_screen_dist_cm"
+    const val KEY_SCREEN_NOMINAL_MM = "vr_dreama_host_screen_nominal_mm"
+    const val KEY_SCREEN_CURVATURE = "vr_dreama_host_screen_curvature"
+    const val KEY_SCREEN_GIANT = "vr_dreama_host_screen_giant"
+    const val KEY_GIANT_PREV_FOV_TENTHS = "vr_dreama_host_giant_prev_fov_tenths"
+    const val KEY_GIANT_PREV_DIST_CM = "vr_dreama_host_giant_prev_dist_cm"
+    const val KEY_GIANT_PREV_NOMINAL_MM = "vr_dreama_host_giant_prev_nominal_mm"
+    const val KEY_3D_STRENGTH = "vr_dreama_host_3d_strength"
+    const val KEY_DEPTH_LAYER = "vr_dreama_host_depth_layer"
+    const val KEY_CONVERGENCE = "vr_dreama_host_convergence"
+    const val KEY_PICTURE_BRIGHTNESS = "vr_dreama_host_picture_brightness"
+    const val KEY_PICTURE_CONTRAST = "vr_dreama_host_picture_contrast"
+    const val KEY_PICTURE_GAMMA = "vr_dreama_host_picture_gamma"
+    const val KEY_PICTURE_SATURATION = "vr_dreama_host_picture_saturation"
+
+    /** Ordered list of selectable 3D room environment IDs for Dreama Host's room picker. */
+    @JvmField
+    val ROOM_ENV_IDS: IntArray = intArrayOf(
+        PreferenceConfiguration.VR_ENV_HOME_THEATER,
+        PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+        PreferenceConfiguration.VR_ENV_SYNTHWAVE,
+    )
+
+    @JvmStatic
+    fun roomIndexForEnvId(envId: Int): Int {
+        val idx = ROOM_ENV_IDS.indexOf(envId)
+        return if (idx >= 0) idx else 0
+    }
+
+    @JvmStatic
+    fun roomEnvIdForIndex(index: Int): Int =
+        ROOM_ENV_IDS.getOrElse(index) { PreferenceConfiguration.VR_ENV_HOME_THEATER }
+
+    @JvmStatic
+    @JvmOverloads
+    fun read(
+        store: PrefsStore,
+        headset: HeadsetProfile = HeadsetProfile.STANDARD,
+        depthModel: String? = null,
+    ): DreamaHostUiState {
+        val env = if (store.contains(KEY_ENV)) {
+            PaletteEnvironment.fromOrdinal(store.getInt(KEY_ENV, PaletteEnvironment.THEATER.ordinal))
+        } else {
+            // Default to the cinema room (影院), never passthrough.
+            PaletteEnvironment.THEATER
+        }
+        val rawRoom = store.getInt(KEY_ROOM_ENV_ID, PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        val roomEnvId = if (PreferenceConfiguration.isRoomEnvironment(rawRoom)) {
+            rawRoom
+        } else {
+            PreferenceConfiguration.VR_ENV_HOME_THEATER
+        }
+
+        val fovDeg = ScreenReadout.clampDistFov(
+            store.getInt(KEY_SCREEN_FOV_TENTHS, (PaletteController.DEFAULT_FOV_DEG * 10f).roundToInt()) / 10f,
+        )
+        val distM = ScreenReadout.clampDist(
+            store.getInt(KEY_SCREEN_DIST_CM, (PaletteController.DEFAULT_DIST_M * 100f).roundToInt()) / 100f,
+        )
+        val storedNominalMm = store.getInt(KEY_SCREEN_NOMINAL_MM, 0)
+        val nominalW = ScreenReadout.keptNominalWidth(storedNominalMm / 1000f, fovDeg, distM)
+        val curvePct = ScreenReadout.quantizeCurvature(store.getInt(KEY_SCREEN_CURVATURE, 0))
+
+        val savedGiant = store.getBoolean(KEY_SCREEN_GIANT, false)
+        val screenGiant = savedGiant &&
+            abs(fovDeg - ScreenReadout.GIANT_FOV_DEG) < 0.5f &&
+            abs(distM - ScreenReadout.GIANT_DIST_M) < 0.5f
+        val giantPrevFov = ScreenReadout.clampDistFov(
+            store.getInt(KEY_GIANT_PREV_FOV_TENTHS, (PaletteController.DEFAULT_FOV_DEG * 10f).roundToInt()) / 10f,
+        )
+        val giantPrevDist = ScreenReadout.clampDist(
+            store.getInt(KEY_GIANT_PREV_DIST_CM, (PaletteController.DEFAULT_DIST_M * 100f).roundToInt()) / 100f,
+        )
+        val giantPrevNominal = ScreenReadout.keptNominalWidth(
+            store.getInt(KEY_GIANT_PREV_NOMINAL_MM, 0) / 1000f,
+            giantPrevFov,
+            giantPrevDist,
+        )
+
+        val defaultStrength = StreamSettingsMapper.read(store, headset).depthStrength
+        val strength = if (store.contains(KEY_3D_STRENGTH)) {
+            val ord = store.getInt(KEY_3D_STRENGTH, defaultStrength.ordinal)
+            DepthStrength.entries.getOrElse(ord) { defaultStrength }
+        } else {
+            defaultStrength
+        }
+        val depthLayer = DepthLayerLevel.fromOrdinal(
+            store.getInt(KEY_DEPTH_LAYER, DepthLayerLevel.OFF.ordinal),
+        )
+        val defaultConv = PreferenceConfiguration.defaultConvergence(depthModel).coerceIn(10, 90)
+        val convergencePct = store.getInt(KEY_CONVERGENCE, defaultConv).coerceIn(10, 90)
+
+        val brightness = PreferenceConfiguration.clampPicture(
+            XrShared.PICTURE_BRIGHTNESS,
+            store.getInt(KEY_PICTURE_BRIGHTNESS, XrShared.PICTURE_BRIGHTNESS_DEFAULT),
+        )
+        val contrast = PreferenceConfiguration.clampPicture(
+            XrShared.PICTURE_CONTRAST,
+            store.getInt(KEY_PICTURE_CONTRAST, XrShared.PICTURE_CONTRAST_DEFAULT),
+        )
+        val gamma = PreferenceConfiguration.clampPicture(
+            XrShared.PICTURE_GAMMA,
+            store.getInt(KEY_PICTURE_GAMMA, XrShared.PICTURE_GAMMA_DEFAULT),
+        )
+        val saturation = PreferenceConfiguration.clampPicture(
+            XrShared.PICTURE_SATURATION,
+            store.getInt(KEY_PICTURE_SATURATION, XrShared.PICTURE_SATURATION_DEFAULT),
+        )
+        val rightHand = store.getBoolean(
+            PreferenceConfiguration.VR_PALETTE_HAND_RIGHT_PREF_STRING,
+            PreferenceConfiguration.DEFAULT_VR_PALETTE_HAND_RIGHT,
+        )
+
+        return DreamaHostUiState(
+            environment = env,
+            roomEnvId = roomEnvId,
+            screenFovDeg = fovDeg,
+            screenDistM = distM,
+            screenCurvaturePct = curvePct,
+            screenNominalWidthM = nominalW,
+            screenGiant = screenGiant,
+            giantPrevFovDeg = giantPrevFov,
+            giantPrevDistM = giantPrevDist,
+            giantPrevNominalWidthM = giantPrevNominal,
+            depthStrength = strength,
+            depthLayer = depthLayer,
+            convergencePct = convergencePct,
+            pictureBrightness = brightness,
+            pictureContrast = contrast,
+            pictureGamma = gamma,
+            pictureSaturation = saturation,
+            paletteOnRightHand = rightHand,
+        )
+    }
+
+    @JvmStatic
+    fun save(store: PrefsStore, state: DreamaHostUiState) {
+        val clampedFov = ScreenReadout.clampDistFov(state.screenFovDeg)
+        val clampedDist = ScreenReadout.clampDist(state.screenDistM)
+        val nominalW = ScreenReadout.keptNominalWidth(state.screenNominalWidthM, clampedFov, clampedDist)
+        val curvePct = ScreenReadout.quantizeCurvature(state.screenCurvaturePct)
+        val roomId = if (PreferenceConfiguration.isRoomEnvironment(state.roomEnvId)) {
+            state.roomEnvId
+        } else {
+            PreferenceConfiguration.VR_ENV_HOME_THEATER
+        }
+        val prevFov = ScreenReadout.clampDistFov(state.giantPrevFovDeg)
+        val prevDist = ScreenReadout.clampDist(state.giantPrevDistM)
+        val prevNominal = ScreenReadout.keptNominalWidth(state.giantPrevNominalWidthM, prevFov, prevDist)
+
+        store.batch { b ->
+            b.putInt(KEY_ENV, state.environment.ordinal)
+            b.putInt(KEY_ROOM_ENV_ID, roomId)
+            b.putInt(KEY_SCREEN_FOV_TENTHS, (clampedFov * 10f).roundToInt())
+            b.putInt(KEY_SCREEN_DIST_CM, (clampedDist * 100f).roundToInt())
+            b.putInt(KEY_SCREEN_NOMINAL_MM, (nominalW * 1000f).roundToInt())
+            b.putInt(KEY_SCREEN_CURVATURE, curvePct)
+            b.putBoolean(KEY_SCREEN_GIANT, state.screenGiant)
+            b.putInt(KEY_GIANT_PREV_FOV_TENTHS, (prevFov * 10f).roundToInt())
+            b.putInt(KEY_GIANT_PREV_DIST_CM, (prevDist * 100f).roundToInt())
+            b.putInt(KEY_GIANT_PREV_NOMINAL_MM, (prevNominal * 1000f).roundToInt())
+            b.putInt(KEY_3D_STRENGTH, state.depthStrength.ordinal)
+            b.putInt(KEY_DEPTH_LAYER, state.depthLayer.ordinal)
+            b.putInt(KEY_CONVERGENCE, state.convergencePct.coerceIn(10, 90))
+
+            // Dreama Host per-kind picture adjustments (never change local films or Moonlight)
+            b.putInt(
+                KEY_PICTURE_BRIGHTNESS,
+                PreferenceConfiguration.clampPicture(XrShared.PICTURE_BRIGHTNESS, state.pictureBrightness),
+            )
+            b.putInt(
+                KEY_PICTURE_CONTRAST,
+                PreferenceConfiguration.clampPicture(XrShared.PICTURE_CONTRAST, state.pictureContrast),
+            )
+            b.putInt(
+                KEY_PICTURE_GAMMA,
+                PreferenceConfiguration.clampPicture(XrShared.PICTURE_GAMMA, state.pictureGamma),
+            )
+            b.putInt(
+                KEY_PICTURE_SATURATION,
+                PreferenceConfiguration.clampPicture(XrShared.PICTURE_SATURATION, state.pictureSaturation),
+            )
+        }
+    }
+
+    /**
+     * Persists desktop screen dimensions committed externally by grip+stick adjust or corner resize
+     * without touching local-film or Moonlight screen keys.
+     */
+    @JvmStatic
+    fun saveScreenDimensions(store: PrefsStore, fovDeg: Float, distM: Float, nominalWidthM: Float) {
+        val clampedFov = ScreenReadout.clampDistFov(fovDeg)
+        val clampedDist = ScreenReadout.clampDist(distM)
+        val nominalW = ScreenReadout.keptNominalWidth(nominalWidthM, clampedFov, clampedDist)
+        val stillGiant = store.getBoolean(KEY_SCREEN_GIANT, false) &&
+            abs(clampedFov - ScreenReadout.GIANT_FOV_DEG) < 0.5f &&
+            abs(clampedDist - ScreenReadout.GIANT_DIST_M) < 0.5f
+        store.batch { b ->
+            b.putInt(KEY_SCREEN_FOV_TENTHS, (clampedFov * 10f).roundToInt())
+            b.putInt(KEY_SCREEN_DIST_CM, (clampedDist * 100f).roundToInt())
+            b.putInt(KEY_SCREEN_NOMINAL_MM, (nominalW * 1000f).roundToInt())
+            b.putBoolean(KEY_SCREEN_GIANT, stillGiant)
+        }
+    }
+}

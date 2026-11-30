@@ -938,6 +938,10 @@ void depthAlignSetGating(DepthAlignRing* r, int on) {
     refreshSchedule(r);
 }
 
+int depthAlignCanIngestGated(const DepthAlignRing* r) {
+    return (r != NULL && r->liveGated && r->gatingOn && depthAlignActive(r)) ? 1 : 0;
+}
+
 void depthAlignSetHoldBoundNs(DepthAlignRing* r, int64_t holdNs) {
     if (r == NULL) {
         return;

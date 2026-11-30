@@ -5980,6 +5980,66 @@ static void testFarthestStaysFarthestAcrossResize(void) {
     CHECK_NEAR(res.fovDeg, SCREEN_DIST_FOV_MIN_DEG, 1e-3f);
 }
 
+static void testDreamaHostSessionGatingAndInputRouting(void) {
+    // Transport bar visibility by session kind:
+    // - LOCAL_FILE shows transport strip when visible and not adjusting
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_LOCAL_FILE, 0, 1, 0, 1) == 1);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_LOCAL_FILE, 1, 1, 0, 1) == 0);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_LOCAL_FILE, 0, 0, 1, 1) == 0);
+    // - DREAMA_HOST NEVER shows a file transport bar (nothing to seek in a live desktop)
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_DREAMA_HOST, 0, 1, 1, 1) == 0);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_DREAMA_HOST, 0, 1, 0, 1) == 0);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_DREAMA_HOST, 1, 1, 1, 1) == 0);
+    // - MOONLIGHT stays unchanged (shows on transportVisible || barArea)
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 0, 1, 1) == 1);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 1, 0, 1, 1) == 1);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 1, 0, 1) == 1);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 0, 0, 1) == 0);
+    CHECK(screenShowTransportLayerForSession(SESSION_KIND_MOONLIGHT, 0, 1, 1, 0) == 0);
+
+    // Remote desktop mouse routing (Dreama Host, hasPalette=1):
+    // allowed on screen/corner, strictly blocked on palette/deadzone/adjust/grab
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 0, GRAB_NONE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_CORNER, 0, 0, 0, 0, GRAB_NONE) == 1);
+    // Hovering palette or its deadzone MUST NOT drive Mac mouse or click through
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_PALETTE, 1, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_PALETTE_DEADZONE, 1, 0, 0, 0, GRAB_NONE) == 0);
+    // Busy palette drag / slider drag, screen adjust, grab, rayHidden, or gaze block Mac mouse
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 1, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 1, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 0, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, 1, 1, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_SCREEN, SRC_GAZE, 0, 0, 0, GRAB_NONE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(1, HOVER_NONE, 1, 0, 0, 0, GRAB_NONE) == 0);
+
+    // Moonlight (hasPalette=0): behavior is identical to main — grabMode active still reports
+    // screen/corner hits, and only rayHidden / SRC_GAZE / non-screen hovers clear hit.
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_NONE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_SPHERE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 0, 0, 0, GRAB_MOVE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_CORNER, 1, 0, 0, 0, GRAB_RESIZE) == 1);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, SRC_GAZE, 0, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_SCREEN, 1, 1, 0, 0, GRAB_SPHERE) == 0);
+    CHECK(screenRemoteDesktopMouseAllowed(0, HOVER_BAR, 1, 0, 0, 0, GRAB_NONE) == 0);
+
+    // Remote desktop scroll hand routing:
+    // - Moonlight (!hasPalette): always either hand (-1)
+    CHECK(screenRemoteDesktopScrollHand(0, 0, 1, HOVER_SCREEN, 0, 0) == -1);
+    CHECK(screenRemoteDesktopScrollHand(0, 1, 1, HOVER_PALETTE, 0, 0) == -1);
+    // - Dreama Host palette closed on screen: either hand (-1)
+    CHECK(screenRemoteDesktopScrollHand(1, 0, 1, HOVER_SCREEN, 0, 0) == -1);
+    // - Dreama Host palette open on left hand (opHand=1) while pointing at screen:
+    //   only operating hand (1) scrolls Mac; left palette stick switches palette tabs/pages
+    CHECK(screenRemoteDesktopScrollHand(1, 1, 1, HOVER_SCREEN, 0, 0) == 1);
+    // - Dreama Host palette mounted on right hand (opHand=0): only left hand (0) scrolls Mac
+    CHECK(screenRemoteDesktopScrollHand(1, 1, 0, HOVER_SCREEN, 0, 0) == 0);
+    // - Hovering palette / deadzone, dragging palette, or adjusting screen: suppress scroll (-2)
+    CHECK(screenRemoteDesktopScrollHand(1, 1, 1, HOVER_PALETTE, 0, 0) == -2);
+    CHECK(screenRemoteDesktopScrollHand(1, 1, 1, HOVER_PALETTE_DEADZONE, 0, 0) == -2);
+    CHECK(screenRemoteDesktopScrollHand(1, 1, 1, HOVER_SCREEN, 1, 0) == -2);
+    CHECK(screenRemoteDesktopScrollHand(1, 0, 1, HOVER_SCREEN, 0, 1) == -2);
+}
+
 int main(void) {
     testInchesAndNorms();
     testCurvatureFormulaAndAngularInvariance();
@@ -6030,5 +6090,6 @@ int main(void) {
     testNominalWidthSurvivesTheHead();
     testCornerResizeKeepsWAcrossRestart();
     testMoveRechecksNominalWidth();
+    testDreamaHostSessionGatingAndInputRouting();
     return checksDone("xr_screen_ctrl");
 }

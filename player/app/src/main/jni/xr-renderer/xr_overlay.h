@@ -1482,7 +1482,10 @@ typedef enum {
     // (xr_pointer_geom.h): the pointer would go with it, so a short frame
     // never gives it up, as it never gave up the ray's own two quads, where
     // the models alone go early
-    OVERLAY_SLOT_MODELS_POINTER = 13
+    OVERLAY_SLOT_MODELS_POINTER = 13,
+    // Informational stats overlay quad (top-left of screen): droppable under
+    // tight layer limits ahead of essential UI (palette, session strip, video).
+    OVERLAY_SLOT_STATS = 14
 } OverlayLayerSlotKind;
 
 // Evaluates the real production drop ladder against min(maxLayers, OVERLAY_HARD_MAX_LAYERS).
@@ -1501,6 +1504,146 @@ int overlayApplyLayerBudget(const int* slotKinds, int count, int maxLayers, int*
 // each layer kept, 0 else; returns how many are kept.
 int overlayKeepSphereAlone(const int* slotKinds, int count, int sphereFrom, int sphereTo,
                            int* keepOut);
+
+// ============================================================================
+// Pure-C flat-frame composition layer admission predicates and real assembly
+// planner shared directly between xr_layers.c (production frame submission) and
+// host unit tests (zero drift between runtime gating and layer-budget tests).
+// ============================================================================
+
+#define OVERLAY_FRAME_MAX_LAYERS 24
+
+typedef enum {
+    OVERLAY_LAYER_ROOM           = 0,
+    OVERLAY_LAYER_DIMMER         = 1,
+    OVERLAY_LAYER_GROUND_GRID    = 2,
+    OVERLAY_LAYER_GROUND_GLOW    = 3,
+    OVERLAY_LAYER_GLOW           = 4,
+    OVERLAY_LAYER_VIDEO_L        = 5,
+    OVERLAY_LAYER_VIDEO_R        = 6,
+    OVERLAY_LAYER_DANMAKU_SHADOW = 7,
+    OVERLAY_LAYER_DANMAKU_0      = 8,
+    OVERLAY_LAYER_DANMAKU_1      = 9,
+    OVERLAY_LAYER_SUBTITLE       = 10,
+    OVERLAY_LAYER_STATS          = 11,
+    OVERLAY_LAYER_TRANSPORT      = 12,
+    OVERLAY_LAYER_HANDLE         = 13,
+    OVERLAY_LAYER_BAR_BUTTON     = 14,
+    OVERLAY_LAYER_COG_BUTTON     = 15,
+    OVERLAY_LAYER_COG_PANEL      = 16,
+    OVERLAY_LAYER_COG_CLOCK      = 17,
+    OVERLAY_LAYER_COG_HOVER      = 18,
+    OVERLAY_LAYER_HAND_HINT      = 19,
+    OVERLAY_LAYER_HAND_HINT_MARK = 20,
+    OVERLAY_LAYER_PALETTE        = 21,
+    OVERLAY_LAYER_DOCK           = 22,
+    OVERLAY_LAYER_MODELS         = 23,
+    OVERLAY_LAYER_STICK_BADGE    = 24,
+    OVERLAY_LAYER_POINTER_BEAM   = 25,
+    OVERLAY_LAYER_POINTER_DOT    = 26,
+    OVERLAY_LAYER_TOAST          = 27
+} OverlayFlatLayerId;
+
+// Shared session-kind and per-layer admission predicates called directly by xr_layers.c.
+int overlaySessionIsLocalFile(int sessionKind);
+int overlaySessionHasPalette(int sessionKind);
+int overlaySessionHasLegacyBar(int sessionKind);
+int overlayShowRoomLayer(int roomOn, int roomRendered, int roomViewsValid, int passthrough);
+int overlayShowGroundRefLayer(int sessionKind, int roomOn, int groundRefVisible,
+                              int groundArtReady, int groundSwapchainReady);
+int overlayShowStatsLayer(int overlayHasContent, int overlayVisible, int overlaySwapchainReady);
+int overlayShowHandleBar(int sessionKind, int barArea, int roomOn);
+int overlayShowHandleCorner(int sessionKind, int barArea, int screenAdjustActive,
+                            int hoverCorner, int cornerSidePositive);
+int overlayShowModelLayer(int modelsShowing, int modelRendered, int passthrough);
+int overlayShowStickBadgeLayer(int sessionKind, int visible, int artReady,
+                               float alpha, int swapchainReady);
+
+typedef struct {
+    int sessionKind;            // SESSION_KIND_MOONLIGHT / LOCAL_FILE / DREAMA_HOST
+    int splashUp;
+    int everRendered;
+    int shouldRender;
+    int pictureHidden;
+    int roomOn;
+    int roomRendered;
+    int roomViewsValid;
+    int passthrough;
+    int passthroughDim;
+    int dimmerArtReady;
+    int dimmerSwapchainReady;
+    int groundRefVisible;
+    int groundShowGrid;
+    int groundShowLineAndGlow;
+    int groundArtReady;
+    int groundSwapchainReady;
+    int glowOn;
+    int glowRendered;
+    int swapchainHasFrame;
+    int videoEyes;              // 1 (mono) or 2 (stereo)
+    int danmakuReady;
+    int danmakuShadow;
+    int danmakuEyes;            // 0..2
+    int subtitleVisible;
+    int subtitleReady;
+    int overlayHasContent;
+    int overlayVisible;
+    int overlaySwapchainReady;
+    int screenAdjustActive;
+    int dmZoneDragActive;
+    int transportWanted;
+    int barArea;
+    int transportHasContent;
+    int transportSwapchainReady;
+    int handleArtReady;
+    int hoverCorner;
+    int cornerSidePositive;
+    int legacyBarOtherButtons;  // count of non-cog legacy bar buttons up (0..7)
+    int legacyCogButton;        // 1 if cogButton is up
+    int cogOpen;
+    int cogClock;
+    int cogHover;
+    int handHintVisible;
+    int handHintHover;
+    int paletteVisible;
+    int paletteArtReady;
+    float paletteAlpha;
+    int paletteSwapchainReady;
+    int dockArtReady;
+    int dockSwapchainReady;
+    int modelsShowing;
+    int modelRendered;
+    int modelImagePointer;
+    int stickBadgeVisible;
+    int stickBadgeArtReady;
+    float stickBadgeAlpha;
+    int stickBadgeSwapchainReady;
+    int pointerBeam;
+    int pointerDot;
+    int toastArtReady;
+    int toastDrawnKind;         // TOAST_* (e.g. TOAST_SCREEN_READOUT or notice)
+    int noticeShowing;
+    int noticeMatch;
+    float toastFadeLevel;
+    int maxLayerCount;          // runtime cap passed to overlayApplyLayerBudget
+} OverlayFlatFrameInput;
+
+typedef struct {
+    int rawCount;
+    int keptCount;
+    int modelsUp;
+    int modelsCarryPointer;
+    int rawSlotKind[OVERLAY_FRAME_MAX_LAYERS];
+    int rawLayerId[OVERLAY_FRAME_MAX_LAYERS];
+    int keep[OVERLAY_FRAME_MAX_LAYERS];
+    uint32_t rawLayerMask;
+    uint32_t keptLayerMask;
+} OverlayFlatFrameResult;
+
+// Assembles a flat frame in xr_layers.c's exact draw order using the shared
+// production admission predicates (overlayShow*, paletteShow*, screenShow*,
+// pointerInModels) and applies overlayApplyLayerBudget against in->maxLayerCount.
+int overlayAssembleFlatFrame(const OverlayFlatFrameInput* in, OverlayFlatFrameResult* out);
 
 // ============================================================================
 // Pure-C G3 static subtitle stereoscopic depth tracker (decoupled from danmaku

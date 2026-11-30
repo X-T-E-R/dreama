@@ -174,10 +174,13 @@ $(OUT)/test_palette: test_palette.c check.h hand_bounds.c hand_bounds.h \
 # Shared G4/G3 curved overlay surface geometry, layered-float depth math,
 # 64-bin depth histogram 98th percentile, and §6.5 layer budget accounting
 $(OUT)/test_overlay: test_overlay.c check.h $(SRC)/xr_overlay.c $(SRC)/xr_overlay.h \
+                     $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
+                     $(SRC)/xr_pointer_geom.c $(SRC)/xr_pointer_geom.h \
                      $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h \
                      $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_overlay.c $(SRC)/xr_overlay.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_overlay.c $(SRC)/xr_overlay.c $(SRC)/xr_palette.c \
+		$(SRC)/xr_pointer_geom.c $(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c -lm
 
 # The audio module ships at -O2 and this test prints what its kernels cost, so
 # it is built the way the app builds it

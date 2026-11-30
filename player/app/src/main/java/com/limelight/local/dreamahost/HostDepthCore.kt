@@ -80,6 +80,9 @@ class HostDepthCore(
 
     /** Media thread: a Mac depth frame arrived. */
     fun onDepthFrame(frame: DepthFrame) {
+        if (frame.width <= 0 || frame.height <= 0 || frame.q.size != frame.width * frame.height) {
+            return
+        }
         ring.put(frame)
         lastDepthArrivalNs = frame.receivedAtNs
     }
@@ -97,7 +100,7 @@ class HostDepthCore(
      * no new map (the renderer then keeps the one it has).
      */
     fun estimate(ptsUs: Long, out: FloatArray, local: LocalDepthModel, gated: Boolean = false): Boolean {
-        require(out.size == mapWidth * mapHeight)
+        if (out.size != mapWidth * mapHeight) return false
         val start = clock.nowNs()
         lastEstimateNs = start
         val src = tickHealth(start)
@@ -157,7 +160,7 @@ class HostDepthCore(
         val frame = ring.exact(id) ?: return false
         record(id, frame)
         val fading = fadeActive()
-        fillFrom(frame, hostMap)
+        if (!fillFrom(frame, hostMap)) return false
         lastHostFrameId = frame.frameId
         if (fading && fadeFromSource == HostDepthHealth.Source.LOCAL) {
             val from = if (local.loaded && local.run(localMap)) localMap else lastOutOrNull()
@@ -191,7 +194,7 @@ class HostDepthCore(
             // Same map as last time: nothing new to upload.
             return false
         }
-        fillFrom(frame, hostMap)
+        if (!fillFrom(frame, hostMap)) return false
         lastHostFrameId = frame.frameId
         if (fading && fadeFromSource == HostDepthHealth.Source.LOCAL) {
             val from = if (local.loaded && local.run(localMap)) localMap else lastOutOrNull()
@@ -214,8 +217,8 @@ class HostDepthCore(
         if (!local.run(localMap)) return false
         if (fadeActive() && fadeFromSource == HostDepthHealth.Source.HOST) {
             val frame = pickHostNoWait(ptsUs)
-            val from = if (frame != null) {
-                fillFrom(frame, hostMap); hostMap
+            val from = if (frame != null && fillFrom(frame, hostMap)) {
+                hostMap
             } else {
                 lastOutOrNull()
             }
@@ -276,8 +279,11 @@ class HostDepthCore(
     }
 
     /** Dequantises [frame] and resamples it (bilinear, pixel centres) to the map size. */
-    fun fillFrom(frame: DepthFrame, out: FloatArray) {
+    fun fillFrom(frame: DepthFrame, out: FloatArray): Boolean {
+        if (out.size != mapWidth * mapHeight) return false
+        if (frame.width <= 0 || frame.height <= 0 || frame.q.size != frame.width * frame.height) return false
         resample(frame, mapWidth, mapHeight, out, lut)
+        return true
     }
 
     companion object {

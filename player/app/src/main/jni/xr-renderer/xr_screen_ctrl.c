@@ -1686,6 +1686,45 @@ int screenShowTransportLayer(int localMedia, int screenAdjustActive,
     return localMedia ? (transportVisible ? 1 : 0) : ((transportVisible || barArea) ? 1 : 0);
 }
 
+int screenShowTransportLayerForSession(int sessionKind, int screenAdjustActive,
+                                       int transportVisible, int barArea, int hasContent) {
+    if (sessionKind == SESSION_KIND_DREAMA_HOST) {
+        // Dreama Host has no seekable playback timeline and no bottom transport bar.
+        return 0;
+    }
+    return screenShowTransportLayer(sessionKind == SESSION_KIND_LOCAL_FILE ? 1 : 0,
+                                    screenAdjustActive, transportVisible, barArea, hasContent);
+}
+
+int screenRemoteDesktopMouseAllowed(int hasPalette, int hoverKind, int hand, int rayHidden,
+                                    int paletteBusy, int adjustActive, int grabMode) {
+    if (rayHidden || hand == SRC_GAZE) {
+        return 0;
+    }
+    if (hasPalette) {
+        if (paletteBusy || adjustActive || grabMode != 0) {
+            return 0;
+        }
+        if (hoverKind == HOVER_PALETTE || hoverKind == HOVER_PALETTE_DEADZONE) {
+            return 0;
+        }
+    }
+    return (hoverKind == HOVER_SCREEN || hoverKind == HOVER_CORNER) ? 1 : 0;
+}
+
+int screenRemoteDesktopScrollHand(int hasPalette, int paletteOpen, int paletteOpHand,
+                                  int hoverKind, int paletteBusy, int adjustActive) {
+    if (hasPalette && (adjustActive || paletteBusy
+                       || hoverKind == HOVER_PALETTE
+                       || hoverKind == HOVER_PALETTE_DEADZONE)) {
+        return -2;
+    }
+    if (hasPalette && paletteOpen && (paletteOpHand == 0 || paletteOpHand == 1)) {
+        return paletteOpHand;
+    }
+    return -1;
+}
+
 int screenShowBarArea(int localMedia, int screenAdjustActive,
                       int modalOrFading, int hoverInBarArea) {
     if (modalOrFading) {
