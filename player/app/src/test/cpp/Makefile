@@ -140,7 +140,7 @@ $(OUT)/test_screen_ctrl: test_screen_ctrl.c check.h $(SRC)/xr_screen_ctrl.c $(SR
 # edge deadzone, hover hysteresis, grip/hand drag, and fade/dimming (§6.3-§6.5)
 $(OUT)/test_palette: test_palette.c check.h $(SRC)/xr_palette.c $(SRC)/xr_palette.h \
                      $(SRC)/xr_math.c $(SRC)/xr_math.h $(SRC)/xr_shared.h \
-                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h
+                     $(SRC)/xr_screen_ctrl.c $(SRC)/xr_screen_ctrl.h $(SRC)/xr_immersive_math.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_palette.c $(SRC)/xr_palette.c $(SRC)/xr_screen_ctrl.c \
 		$(SRC)/xr_math.c -lm

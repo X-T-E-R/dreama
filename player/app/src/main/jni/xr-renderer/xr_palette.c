@@ -540,11 +540,38 @@ static float effectiveMountScale(const PaletteState* st) {
     return clampf(st->mount.sizeScale, PALETTE_MOUNT_SCALE_MIN, PALETTE_MOUNT_SCALE_MAX);
 }
 
+// Pinned, the size it was pinned at; flying between the hand and a pin, the
+// size on the way; on the hand, its own. Every hit test and the drawing go by
+// it (paletteWidthM), so what is pointed at is what is seen.
 static float pinnedScale(const PaletteState* st) {
-    if (st == NULL || !st->pinned || !(st->pinScale > 0.0f) || !(st->pinScale < 1.0f)) {
+    if (st == NULL) {
+        return 1.0f;
+    }
+    if ((st->animMode == PALETTE_ANIM_TO_PINNED || st->animMode == PALETTE_ANIM_TO_HAND)
+            && st->animScale > 0.0f && isfinite(st->animScale)) {
+        return st->animScale;
+    }
+    if (!st->pinned || !(st->pinScale > 0.0f) || !isfinite(st->pinScale)) {
         return 1.0f;
     }
     return st->pinScale;
+}
+
+static float easeOutCubic(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+// A flight begins at the size shown now
+static void startScaleFlight(PaletteState* st, float fromScale) {
+    st->animFromScale = fromScale > 0.0f && isfinite(fromScale) ? fromScale : 1.0f;
+    st->animScale = st->animFromScale;
+}
+
+static void stepScaleFlight(PaletteState* st, float toScale, float frac) {
+    float to = toScale > 0.0f && isfinite(toScale) ? toScale : 1.0f;
+    st->animScale = st->animFromScale + (to - st->animFromScale) * easeOutCubic(frac);
 }
 
 float paletteWidthM(const PaletteState* st) {
@@ -598,11 +625,21 @@ static int pastNearScreen(const PaletteState* st, Vec3 pos, Vec3 head) {
     return st->screenViewDistM > 0.0f && screenHeadUiDistM(len, st->screenViewDistM) < len - 1e-4f;
 }
 
-// Opening pinned in front of the eyes: as near as a near picture asks, the size
-// following so it covers the same angle as at PALETTE_PIN_DIST_M
-static XrPosef pinInFront(PaletteState* st, XrPosef headPose) {
-    float distM = palettePinDistM(st);
+// Whether a palette opened pinned in front now goes out to farPinDistM: round
+// the viewer with a controller, never with the fingers
+static int farPinWanted(const PaletteState* st, int handTracking) {
+    return !handTracking && st->farPinDistM > PALETTE_PIN_DIST_M + 1e-3f;
+}
+
+// Opening pinned in front of the eyes: as near as a near picture asks, or out
+// at farPinDistM round the viewer with a controller, the size following so it
+// covers the same angle as at PALETTE_PIN_DIST_M
+static XrPosef pinInFront(PaletteState* st, XrPosef headPose, int handTracking) {
+    int far = farPinWanted(st, handTracking);
+    float distM = far ? screenHeadUiDistM(st->farPinDistM, st->screenViewDistM)
+                      : palettePinDistM(st);
     st->pinScale = distM / PALETTE_PIN_DIST_M;
+    st->pinFar = far;
     return paletteComputeBarOpenPoseAt(headPose, distM);
 }
 
@@ -1245,9 +1282,12 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
     Vec3 lastPin = { st->pinnedPose.position.x, st->pinnedPose.position.y,
                      st->pinnedPose.position.z };
     // The last pinned spot is reused when it is still in view, and still in front of
-    // the picture: one the picture has since come nearer than is not
+    // the picture: one the picture has since come nearer than is not. Nor is one
+    // put out far round the viewer, once the picture is flat or the fingers are
+    // what points: it is out of their reach and sized for there.
     int reuse = st->hasLastPinned && paletteWithinReopenCone(st->pinnedPose, headPose)
-            && !pastNearScreen(st, lastPin, openHead);
+            && !pastNearScreen(st, lastPin, openHead)
+            && (!st->pinFar || farPinWanted(st, handTracking));
     if (handTracking || !gripValid) {
         st->pinned = 1;
         if (reuse) {
@@ -1257,7 +1297,7 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
             st->pinnedPose = paletteComputeUprightPose(pinPos, headPos);
         }
         else {
-            st->pinnedPose = pinInFront(st, headPose);
+            st->pinnedPose = pinInFront(st, headPose, handTracking);
         }
         st->hasLastPinned = 1;
         st->currentPose = st->pinnedPose;
@@ -1283,8 +1323,10 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
 }
 
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
+    float shownScale = pinnedScale(st);
     float keepScale = st->pinScale;
-    XrPosef target = pinInFront(st, headPose);
+    int keepFar = st->pinFar;
+    XrPosef target = pinInFront(st, headPose, handTracking);
     if (st->open && st->pinned) {
         Vec3 curPos = { st->currentPose.position.x, st->currentPose.position.y,
                         st->currentPose.position.z };
@@ -1292,6 +1334,7 @@ void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, in
         if (vecLen(vecSub(curPos, tgtPos)) > 0.15f) {
             // §6.3: already pinned elsewhere -> smoothly fly to in-front-of-user pose
             st->animFromPose = st->currentPose;
+            startScaleFlight(st, shownScale);
             st->pinnedPose = target;
             st->hasLastPinned = 1;
             st->animMode = PALETTE_ANIM_TO_PINNED;
@@ -1304,6 +1347,7 @@ void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, in
         else {
             // Closing where it is: it keeps the size it was shown at
             st->pinScale = keepScale;
+            st->pinFar = keepFar;
             paletteClose(st, nowNs);
         }
         return;
@@ -1324,6 +1368,7 @@ void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, in
     st->hasLastPinned = 1;
     if (wasOpenOnHand) {
         st->animFromPose = st->currentPose;
+        startScaleFlight(st, shownScale);
         st->animMode = PALETTE_ANIM_TO_PINNED;
         st->animStartNs = nowNs;
     }
@@ -1351,12 +1396,15 @@ void paletteTogglePin(PaletteState* st, Vec3 headPos, int handTracking, int64_t 
         st->shownByRaise = 0;
         st->pinnedPose = st->currentPose;
         st->pinScale = 1.0f;
+        st->pinFar = 0;
         st->hasLastPinned = 1;
         st->animMode = PALETTE_ANIM_NONE;
         st->raiseExitTracking = 0;
     }
     else {
-        // Unpin: fly back smoothly from pinned spot to palette hand over 200 ms
+        // Unpin: fly back smoothly from pinned spot to palette hand over 200 ms,
+        // from the size it was pinned at to its own
+        startScaleFlight(st, pinnedScale(st));
         st->pinned = 0;
         st->hasLastPinned = 0;
         st->dragging = 0;
@@ -1504,6 +1552,7 @@ void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGri
         st->shownByRaise = 0;
         st->pinnedPose = paletteComputeUprightPose(curPos, headPos);
         st->pinScale = 1.0f;
+        st->pinFar = 0;
         st->hasLastPinned = 1;
         st->animMode = PALETTE_ANIM_NONE;
     }
@@ -1511,6 +1560,8 @@ void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGri
     st->dragByGrip = byGrip ? 1 : 0;
     st->dragStartAim = aimPose;
     st->dragStartPose = st->pinnedPose;
+    st->dragStartScale = st->pinFar && st->pinScale > 1.0f && isfinite(st->pinScale)
+            ? st->pinScale : 1.0f;
     (void)nowNs;
 }
 
@@ -1539,6 +1590,13 @@ void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos) {
         newPos.y = headPos.y + out.y * keep;
         newPos.z = headPos.z + out.z * keep;
     }
+    // A far pin keeps its angle on the way: brought in towards the eyes it
+    // shrinks to its own size, not 4 times it at arm's length
+    if (st->pinFar) {
+        float dist = vecLen(vecSub(newPos, headPos));
+        float most = st->dragStartScale > 1.0f ? st->dragStartScale : 1.0f;
+        st->pinScale = clampf(dist / PALETTE_PIN_DIST_M, 1.0f, most);
+    }
     st->pinnedPose = paletteComputeUprightPose(newPos, headPos);
     st->currentPose = st->pinnedPose;
     st->hasLastPinned = 1;
@@ -1546,6 +1604,42 @@ void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos) {
 
 void paletteEndDrag(PaletteState* st) {
     st->dragging = 0;
+    // Left at its own size it is a near pin now, reused as any other
+    if (st->pinFar && !(st->pinScale > 1.0f + 1e-3f)) {
+        st->pinFar = 0;
+        st->pinScale = 1.0f;
+    }
+}
+
+void paletteFollowFarPin(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
+    if (st == NULL) {
+        return;
+    }
+    // Round the viewer a far pin is where it belongs; once the picture is
+    // flat it is left over, and checked every frame rather than on the switch
+    // alone, as the flat distance may not be known yet then, or the screen
+    // be brought in past it later. Brought in it is a near pin, so once only.
+    if (st->farPinDistM > PALETTE_PIN_DIST_M + 1e-3f) {
+        return;
+    }
+    if (!st->open || !st->pinned || !st->pinFar || st->dragging) {
+        return;
+    }
+    Vec3 head = { headPose.position.x, headPose.position.y, headPose.position.z };
+    Vec3 pin = { st->pinnedPose.position.x, st->pinnedPose.position.y,
+                 st->pinnedPose.position.z };
+    if (!pastNearScreen(st, pin, head)) {
+        return;
+    }
+    // Past the flat picture come back: in front of it as if opened now, the
+    // size easing down on the way
+    float shownScale = pinnedScale(st);
+    st->animFromPose = st->currentPose;
+    startScaleFlight(st, shownScale);
+    st->pinnedPose = pinInFront(st, headPose, handTracking);
+    st->hasLastPinned = 1;
+    st->animMode = PALETTE_ANIM_TO_PINNED;
+    st->animStartNs = nowNs;
 }
 
 static void stepFadeValue(PaletteState* st, int wantVisible, int64_t nowNs,
@@ -1595,6 +1689,7 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                 }
                 else {
                     st->currentPose = poseLerp(st->animFromPose, st->pinnedPose, frac);
+                    stepScaleFlight(st, st->pinScale, frac);
                 }
             }
             else {
@@ -1633,6 +1728,7 @@ void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose
                 }
                 else {
                     st->currentPose = poseLerp(st->animFromPose, handTarget, frac);
+                    stepScaleFlight(st, 1.0f, frac);
                 }
             }
             else {
@@ -2286,6 +2382,7 @@ void paletteGluePreStep(PaletteState* st, PaletteSuppressLatch* latch,
     memset(out, 0, sizeof(*out));
     Vec3 head = { in->headPose.position.x, in->headPose.position.y, in->headPose.position.z };
 
+    paletteFollowFarPin(st, in->headPose, in->handTracking, in->nowNs);
     if (in->closeRequested) {
         paletteClose(st, in->nowNs);
         out->clearActiveDrags = 1;

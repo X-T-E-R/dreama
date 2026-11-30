@@ -229,8 +229,13 @@ void displayRateChanged(XrCtx* ctx, float from, float to) {
     ctx->displayRate = to;
     rateBudgetStart(&ctx->rateBudget, nowNs(), RATE_SETTLE_WINDOWS);
     // Said on the toast as well, whoever moved it, once the session's own
-    // first rate has landed: the session start is no news
-    if (ctx->rateSettled) {
+    // first rate has landed: the session start is no news. Not with a picture
+    // round the viewer, where a notice nothing was asked for dims the picture
+    // and pulls the eyes off it to read a number they can do nothing with.
+    if (ctx->rateSettled && immersiveActive(ctx)) {
+        LOGI("display rate change not toasted, the picture is round the viewer");
+    }
+    else if (ctx->rateSettled) {
         noticePush(&ctx->notices, TOAST_RATE, (int)roundf(to));
     }
     else {

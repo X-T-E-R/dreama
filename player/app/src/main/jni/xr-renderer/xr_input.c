@@ -1532,6 +1532,16 @@ static void swallowTrigger(XrCtx* ctx, int src) {
     }
 }
 
+// The local bar's scale as the layers draw it: round the viewer against the
+// panel it hangs from there, not the flat screen it will go back to after
+static float localBarScale(const XrCtx* ctx) {
+    if (immersiveActive(ctx)) {
+        return screenTransportScaleForDistance(immersiveUiPanelWidthM(ctx),
+                                               immersiveUiDistM(ctx));
+    }
+    return screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM);
+}
+
 // Whether a hover is one of the pieces hung against the furniture's frame
 // rather than the picture itself
 static int onFurniture(int hover) {
@@ -1908,9 +1918,8 @@ static void roomHover(XrCtx* ctx, InputFrame* f, int h) {
                       f->radius, f->curved, &pu, &pv)) {
         picture = hoverTest(pu, pv, f->width, f->height, f->cornerSide,
                             &f->corners[h]);
-        if (picture != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
-            float barScale = screenTransportScaleForDistance(ctx->screenWidth,
-                                                             ctx->screenPlacedDistM);
+        if (picture != HOVER_SCREEN && ctx->localMedia && immersiveTransportShown(ctx)) {
+            float barScale = localBarScale(ctx);
             if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
                 float vHOverW = screenHOverW(ctx);
                 float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
@@ -1983,9 +1992,8 @@ static void hoverSource(XrCtx* ctx, InputFrame* f, int h) {
                           f->radius, f->curved, &f->hitU[h], &f->hitV[h])) {
             int hover = hoverTest(f->hitU[h], f->hitV[h], f->width, f->height,
                                   f->cornerSide, &f->corners[h]);
-            if (hover != HOVER_SCREEN && ctx->localMedia && ctx->transportVisible) {
-                float barScale = screenTransportScaleForDistance(ctx->screenWidth,
-                                                                 ctx->screenPlacedDistM);
+            if (hover != HOVER_SCREEN && ctx->localMedia && immersiveTransportShown(ctx)) {
+                float barScale = localBarScale(ctx);
                 if (ctx->transportYieldVFrac > 0.0f || barScale > 1.001f) {
                     float vHOverW = screenHOverW(ctx);
                     float vAspect = vHOverW > 1e-4f ? (1.0f / vHOverW) : (16.0f / 9.0f);
@@ -4132,9 +4140,9 @@ static void updateLocalDanmakuZoneDrag(XrCtx* ctx, InputFrame* f, int handTracki
     // Exclude rays landing on the visible (possibly yielded/scaled) transport bar
     float videoHOverW = screenHOverW(ctx);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
-    float barScale = ctx->localMedia
-            ? screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM) : 1.0f;
-    int onTransportBar = ctx->transportVisible && f->hand >= 0 && f->hover == HOVER_SCREEN
+    float barScale = ctx->localMedia ? localBarScale(ctx) : 1.0f;
+    int onTransportBar = immersiveTransportShown(ctx) && f->hand >= 0
+            && f->hover == HOVER_SCREEN
             && screenTransportBarHitScaled(f->hitU[f->hand], f->hitV[f->hand],
                                            videoAspect, ctx->transportYieldVFrac, barScale);
 
@@ -4363,12 +4371,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
 
     float videoHOverW = screenHOverW(ctx);
     float videoAspect = videoHOverW > 1e-4f ? (1.0f / videoHOverW) : (16.0f / 9.0f);
-    float barScale = screenTransportScaleForDistance(ctx->screenWidth, ctx->screenPlacedDistM);
+    float barScale = localBarScale(ctx);
     float hitU = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitU[f->hand] : -1.0f;
     float hitV = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hitV[f->hand] : -1.0f;
+    int barUp = immersiveTransportShown(ctx) && f->hand >= 0;
     in.target = screenClassifyLocalTargetWithPaletteScaled(modalOpen, f->hover,
                                                            ctx->paletteHit.rowAdjustable,
-                                                           ctx->transportVisible && f->hand >= 0,
+                                                           barUp,
                                                            hitU, hitV, videoAspect,
                                                            ctx->transportYieldVFrac, barScale);
 
@@ -5066,6 +5075,70 @@ static void handBack(JNIEnv* env, XrCtx* ctx, float* out, jfloatArray outArr) {
     (*env)->SetFloatArrayRegion(env, outArr, 0, IN_SLOTS, out);
 }
 
+// Round the viewer, whether something is up to point at (immersiveUiStep):
+// the ray and its dot are drawn only then, since a laser across the far
+// scene the eyes rest on pulls them in for nothing, and the dim over the
+// picture follows the same word. With nothing up a trigger or a pinch is
+// spent bringing the bar, not on the picture behind it, and from the bar's
+// first frame the ray is back to point with. f is NULL on a frame the
+// controllers are not read on, which goes by what is open alone and asks for
+// nothing. Out of local playback or with the picture flat it is all as ever.
+_Static_assert((int)IMMERSIVE_PALETTE_HELD_LOOK_DEG == (int)PALETTE_CULL_ANGLE_DEG,
+               "a palette held in view counts out to the angle it is culled at");
+static void updateImmersiveUi(XrCtx* ctx, InputFrame* f, int handTracking) {
+    XrImmersive* im = &ctx->imm;
+    if (!ctx->localMedia || !immersiveActive(ctx)) {
+        immersiveUiReset(&im->ui);
+        im->uiShown = 0;
+        im->uiShownSaid = 0;
+        return;
+    }
+    ImmersiveUiIn in;
+    memset(&in, 0, sizeof(in));
+    in.transportShown = ctx->transportVisible;
+    in.modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->kbOpen || ctx->exitConfirmOpen
+            || ctx->reportOpen || ctx->hintOpen;
+    in.grabbing = ctx->grabMode != GRAB_NONE;
+    in.paletteShown = ctx->palette.open && ctx->palettePose.visible;
+    in.palettePinned = ctx->palette.pinned;
+    in.paletteDragging = ctx->palette.dragging || ctx->paletteSliderDragging;
+    in.paletteHandMode = handTracking;
+    in.paletteGazeDeg = -1.0f;
+    if (f != NULL) {
+        in.paletteHovered = f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE;
+        if (f->headValid) {
+            in.paletteGazeDeg = paletteGazeAngleDeg(ctx->palettePose.pose, f->headPose);
+        }
+    }
+    im->uiShown = immersiveUiStep(&im->ui, &in);
+    if (f != NULL) {
+        int asked = 0;
+        for (int s = 0; s < SRC_COUNT; s++) {
+            if (immersiveSummonPress(im->uiShown, ctx->triggerEdge[s], ctx->triggerSwallowed[s])) {
+                swallowTrigger(ctx, s);
+                asked = 1;
+            }
+        }
+        if (asked) {
+            f->out[IN_LOCAL_SUMMON] = 1.0f;
+            LOGI("immersive: a press with nothing up brings the bar");
+        }
+    }
+    int said = im->uiShown ? 2 : 1;
+    if (said != im->uiShownSaid) {
+        LOGI("immersive: %s", im->uiShown
+             ? "something is up over the picture, the ray is drawn"
+             : "nothing is up over the picture, the ray is not drawn");
+        im->uiShownSaid = said;
+    }
+}
+
+// Whether the ray, the dot and the pointer stand down this frame: round the
+// viewer with nothing up to point at
+static int immersiveRayHidden(const XrCtx* ctx) {
+    return ctx->localMedia && immersiveActive(ctx) && !ctx->imm.uiShown;
+}
+
 // Reads the controllers and works out where they are pointing on the screen.
 // Java turns the result into host mouse events, so nothing here knows about
 // the connection.
@@ -5119,6 +5192,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
             releaseInput(ctx, out);
             restPad(ctx, "the session is not focused");
             updateRumble(ctx, 0);
+            updateImmersiveUi(ctx, NULL, 0);
         }
         handBack(env, ctx, out, outArr);
         return;
@@ -5156,6 +5230,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         // the switch to it are read
         releaseInput(ctx, out);
         padPutPanelsAway(ctx, out);
+        updateImmersiveUi(ctx, NULL, 0);
         handBack(env, ctx, out, outArr);
         return;
     }
@@ -5185,6 +5260,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // the viewing distance the layers settled last frame, kept only where the picture
     // can come that near (local playback, world locked, out of a room)
     ctx->palette.screenViewDistM = ctx->screenViewDist.valid ? ctx->screenViewDist.heldM : 0.0f;
+    // Round the viewer, a palette pinned in front for a controller goes out
+    // to 2 m, nearer the far picture the eyes are on than half a metre, and
+    // the flat screen it would stay in front of is not drawn: the panel is
+    int immPalette = ctx->localMedia && immersiveActive(ctx);
+    ctx->palette.farPinDistM = immPalette ? IMMERSIVE_PALETTE_PIN_DIST_M : 0.0f;
+    if (immPalette) {
+        ctx->palette.screenViewDistM = immersiveUiDistM(ctx);
+    }
     float videoHOverW = screenHOverW(ctx);
     f.width = ctx->screenWidth;
     f.height = ctx->screenWidth * videoHOverW;
@@ -5196,7 +5279,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // bar hang from, at its fixed distance and size, as endFrame draws them
     if (immersiveActive(ctx)) {
         f.screenPose = immersivePanelPose(ctx, f.xform.toHead);
-        f.width = immersivePanelWidthM();
+        f.width = immersiveUiPanelWidthM(ctx);
         f.height = f.width * videoHOverW;
         f.curved = 0;
     }
@@ -5286,6 +5369,10 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         updateLocalPalettePost(ctx, &f, paletteHandTracking);
         updateLocalDanmakuZoneDrag(ctx, &f, paletteHandTracking);
     }
+    // After the palette has had its presses and before the picture has its
+    // own, so a press with nothing up round the viewer goes on the bar alone
+    updateImmersiveUi(ctx, &f, paletteHandTracking);
+    int rayHidden = immersiveRayHidden(ctx);
 
     // Where the handle is clear of the picture, so a trigger press there cannot
     // have been meant as a click
@@ -5350,7 +5437,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     if (!ctx->pointerOn) {
         // The ray still shows on the handles and the grid, so the screen can
         // be tidied and the environment changed with the mouse switched off
-        if (f.hand >= 0 && f.hover != HOVER_NONE && f.hover != HOVER_SCREEN) {
+        if (f.hand >= 0 && f.hover != HOVER_NONE && f.hover != HOVER_SCREEN && !rayHidden) {
             beamToFurniture(ctx, &f);
         }
         updateStickBadgePose(ctx, &f);
@@ -5363,7 +5450,13 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     // The bar, the button and the picker all sit off the picture, so pointing
     // at them must not drag the host cursor to the edge
     int hit = (f.hover == HOVER_SCREEN || f.hover == HOVER_CORNER) && f.hand != SRC_GAZE;
-    if ((f.hover == HOVER_BAR || f.hover == HOVER_ENVBUTTON || f.hover == HOVER_PICKER
+    // Round the viewer with nothing up there is nothing to point at: no ray,
+    // no dot, and no pointer for Java to wake the bar with by a wave of the
+    // hand, which only a press brings now
+    if (rayHidden) {
+        hit = 0;
+    }
+    if (!rayHidden && (f.hover == HOVER_BAR || f.hover == HOVER_ENVBUTTON || f.hover == HOVER_PICKER
             || f.hover == HOVER_HINT || f.hover == HOVER_HALO || f.hover == HOVER_COGBUTTON
             || f.hover == HOVER_COGPANEL || f.hover == HOVER_KBBUTTON
             || f.hover == HOVER_KBPANEL || f.hover == HOVER_EXITBUTTON
@@ -5410,6 +5503,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
         updateScroll(ctx, &f, hit);
     }
     beamIntoRoom(ctx, &f);
+    if (rayHidden) {
+        ctx->beamVisible = 0;
+        ctx->beamFree = 0;
+        ctx->beamDotOnly = 0;
+    }
     updateStickBadgePose(ctx, &f);
 
     writeInputPose(ctx, out);

@@ -26,7 +26,7 @@ XrPosef furniturePose(XrCtx* ctx) {
 
 float furnitureWidth(XrCtx* ctx) {
     if (immersiveActive(ctx)) {
-        return immersivePanelWidthM();
+        return immersiveUiPanelWidthM(ctx);
     }
     return furnitureOnStandIn(ctx) ? STAND_IN_WIDTH_M : ctx->screenWidth;
 }
@@ -55,7 +55,7 @@ BarFrame barFrame(XrCtx* ctx) {
         frame.pose = immersivePanelPose(ctx, ctx->headLockedPref);
         frame.curved = 0;
         frame.radius = 0.0f;
-        frame.width = immersivePanelWidthM();
+        frame.width = immersiveUiPanelWidthM(ctx);
         frame.height = frame.width * aspect;
         return frame;
     }
