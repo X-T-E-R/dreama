@@ -2060,7 +2060,7 @@ static void buildPointerScene(XrCtx* ctx, const FrameView* view) {
         }
     }
 
-    // The palette, held or pinned, and the dock over it round the viewer:
+    // The palette, held or pinned, and the dock over it (flat and immersive local playback):
     // the panels near enough to have a hand behind them
     int paletteUp = paletteShowLayer(ctx->localMedia, ctx->palettePose.visible,
                                      ctx->paletteArtReady, ctx->palettePose.alpha)
