@@ -1320,6 +1320,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      * The palette's 兼容 for a picture round the viewer: our own sphere pass rather than the
      * compositor's equirect layer, for a runtime that takes the layer and shows nothing. Kept.
      */
+    public void setImmersiveOwnPass(boolean on) {
+        synchronized (nativeLock) {
+            immersiveOwnPass = on;
+            if (nativeCtx != 0) {
+                nativeSetImmersiveOwnPass(nativeCtx, on);
+            }
+        }
+    }
+
     /**
      * What the viewer set round the viewer for their own eyes, any thread, taken from the next
      * frame: the panel's distance (0 for the default), the two eyes' pictures apart and the
@@ -1338,15 +1347,6 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             if (nativeCtx != 0) {
                 nativeSetImmersiveComfort(nativeCtx, uiDistM, parallaxDeg, verticalDeg, pitchDeg,
                         rollDeg, dimPct);
-            }
-        }
-    }
-
-    public void setImmersiveOwnPass(boolean on) {
-        synchronized (nativeLock) {
-            immersiveOwnPass = on;
-            if (nativeCtx != 0) {
-                nativeSetImmersiveOwnPass(nativeCtx, on);
             }
         }
     }

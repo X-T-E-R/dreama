@@ -49,9 +49,9 @@
 //     the head locked screen tab to 20.
 // So a frame over the runtime's limit sheds, in this order, the toast, the
 // controller models when the quads draw the pointer, the hover ring, the cog
-// button and the clock strip (see nativeEndFrame), and the models carrying
-// the pointer only after everything else optional, since the ray and the
-// cursor go with them. That brings every case above to 16 or under with the
+// button and the clock strip (see nativeEndFrame), and never the models
+// carrying the pointer, since the ray and the cursor would go with them, as
+// their own quads never go. That brings every case above to 16 or under with the
 // toast up. The head locked screen tab at its fullest, models and toast
 // included, is 19 with the models carrying the pointer and comes down to 16
 // shedding the toast, the hover ring and the cog button; 21 with the quads,
@@ -153,8 +153,8 @@ typedef struct {
     // The controller models, over the picture and the panels, with the beam
     // and the dot drawn into them where they can be (xr_pointer_geom.h) and
     // as the two quads above, over them, where not. Whether the layer went up
-    // this frame, and whether it carries the ray, which keeps it to the very
-    // end of the drop ladder (OVERLAY_SLOT_MODELS_POINTER).
+    // this frame, and whether it carries the ray, which keeps it off the
+    // drop ladder as the ray's own quads are (OVERLAY_SLOT_MODELS_POINTER).
     XrCompositionLayerProjection models;
     XrCompositionLayerProjectionView modelViews[ROOM_EYES];
     int modelsUp;
@@ -3351,8 +3351,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
 
     // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
     // the shared host-tested production drop ladder: toast -> immersive dim ->
-    // models -> cogHover -> cogButton -> cogClock -> danmaku -> ... -> the
-    // models carrying the ray, last. Never let xrEndFrame receive > 16 layers.
+    // models -> cogHover -> cogButton -> cogClock -> danmaku -> ... -> stick
+    // badge. The ray is never dropped, as its own quads or in the models'
+    // layer carrying it. Never let xrEndFrame receive > 16 layers.
     int effectiveLimit = ctx->maxLayerCount;
     if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
         effectiveLimit = OVERLAY_HARD_MAX_LAYERS;

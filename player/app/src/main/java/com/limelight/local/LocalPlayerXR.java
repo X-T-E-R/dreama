@@ -230,9 +230,10 @@ public class LocalPlayerXR extends Activity
     private boolean dockLastOpen;
     private boolean dockErrorSummoned;
     private boolean dockLastPlayWhenReady;
-    // The pointer on the dock in its own texels (NaN off it), written by the render thread
-    private volatile float dockHoverX = Float.NaN;
-    private volatile float dockHoverY = Float.NaN;
+    // The pointer on the dock in its own texels (NaN off it), written by the render thread:
+    // x and y in one word (TransportDock.packPoint), so the main thread never draws the x of
+    // one point with the y of the next
+    private volatile long dockHover = TransportDock.NO_POINT;
     // Render thread only: the last point published, and a track press held
     private float rtDockHoverX = Float.NaN;
     private float rtDockHoverY = Float.NaN;
@@ -2554,6 +2555,11 @@ public class LocalPlayerXR extends Activity
      * the last one posted is not drawn again.
      */
     private void drawDock() {
+        // Main thread, which is the one that sets it (under life), so it reads it as it stands:
+        // a redraw the render thread posted on its way out finds the dock gone
+        if (destroyed) {
+            return;
+        }
         XrRenderer r = renderer;
         ExoPlayer p = player;
         if (r == null || p == null || !r.isImmersiveDock()) {
@@ -2572,8 +2578,9 @@ public class LocalPlayerXR extends Activity
             d = new TransportDock();
             dock = d;
         }
-        float hx = dockHoverX;
-        float hy = dockHoverY;
+        long point = dockHover;
+        float hx = TransportDock.pointX(point);
+        float hy = TransportDock.pointY(point);
         boolean primary = errorSwitchQuality || errorCanRetry;
         int hot = TransportDock.hotAt(hx, hy, errored, primary);
         long dur = duration();
@@ -2649,8 +2656,7 @@ public class LocalPlayerXR extends Activity
                 || Math.abs(y - rtDockHoverY) >= step))) {
             rtDockHoverX = x;
             rtDockHoverY = y;
-            dockHoverX = x;
-            dockHoverY = y;
+            dockHover = TransportDock.packPoint(x, y);
             if (dockRedrawPending.compareAndSet(false, true)) {
                 main.post(dockRedrawTask);
             }
@@ -4480,6 +4486,9 @@ public class LocalPlayerXR extends Activity
             r.prepareForStop();
             r.cleanup();
         }
+        // A dock redraw the render thread posted after the queue was emptied above, before it
+        // stopped (drawDock would find the activity destroyed and do nothing in any case)
+        main.removeCallbacks(dockRedrawTask);
 
         // Close and clear danmaku & subtitle managers and their bridges so nothing holds XrRenderer
         DanmakuSessionManager dm = danmakuManager;

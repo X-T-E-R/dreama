@@ -235,8 +235,23 @@ class ImmersiveComfortTest {
         assertEquals(PaletteHover.ScreenMoreFooter, c.hitTest(linkX, footerY))
         assertEquals(PaletteHover.Row(index = ImmersiveComfortRow.NAV_ROW),
             c.hitTest(navX, rowCentreY(ImmersiveComfortRow.NAV_ROW)))
+        // What native is told of the page's rows: three sliders on full tracks, and row 3,
+        // which the link's upper part lies over, nothing to adjust or drag, so native hands a
+        // press on the link up as a click where it was (test_palette.c
+        // testHandModeLinkPressIsAClickWherePressed presses it with this mask)
+        assertEquals(0x077, c.nativeRowMask())
 
-        val open = click(c, linkX, footerY)
+        // As the render thread's drain hands it over: the click where native resolved it, the
+        // cursor since gone on to the 更多 row (a press held and let go a little off)
+        val d = PaletteDrainedInput()
+        d.open = true
+        d.inputFresh = true
+        d.clickState = 1
+        d.clickX = linkX
+        d.clickY = footerY
+        d.hoverX = navX
+        d.hoverY = rowCentreY(ImmersiveComfortRow.NAV_ROW)
+        val open = applyDrainedPaletteInput(c, d)!!
         assertTrue(open.changed)
         assertFalse(open.handModeChanged)
         assertEquals(PaletteController.COMFORT_PAGE_HAND_MODE, c.comfortPage)

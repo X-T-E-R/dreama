@@ -31,6 +31,22 @@ class TransportDockTest {
     }
 
     @Test
+    fun aPointGoesAcrossAsOneWord() {
+        val p = TransportDock.packPoint(512.25f, -0.5f)
+        assertEquals(512.25f, TransportDock.pointX(p), 0f)
+        assertEquals(-0.5f, TransportDock.pointY(p), 0f)
+        val q = TransportDock.packPoint(-3f, 95.75f)
+        assertEquals(-3f, TransportDock.pointX(q), 0f)
+        assertEquals(95.75f, TransportDock.pointY(q), 0f)
+        assertTrue(TransportDock.pointX(TransportDock.NO_POINT).isNaN())
+        assertTrue(TransportDock.pointY(TransportDock.NO_POINT).isNaN())
+        // Off the dock as hotAt reads it
+        assertEquals(TransportDock.HOT_NONE, TransportDock.hotAt(
+            TransportDock.pointX(TransportDock.NO_POINT), TransportDock.pointY(TransportDock.NO_POINT),
+            false, false))
+    }
+
+    @Test
     fun theThreeButtons() {
         assertEquals(TransportDock.HOT_PLAY, TransportDock.buttonAt(btnCx(XrShared.DOCK_PLAY_X), btnCy))
         assertEquals(TransportDock.HOT_BACK, TransportDock.buttonAt(btnCx(XrShared.DOCK_BACK_X), btnCy))

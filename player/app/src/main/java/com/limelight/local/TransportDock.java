@@ -104,6 +104,27 @@ final class TransportDock {
         return py + TEX_H;
     }
 
+    /** No point on the dock: both of {@link #packPoint}'s halves NaN. */
+    static final long NO_POINT = packPoint(Float.NaN, Float.NaN);
+
+    /**
+     * A dock point (x, y) as one word, so one thread can hand it to another in a single write
+     * and the reader never takes the x of one point with the y of the next. NaN goes through.
+     */
+    static long packPoint(float x, float y) {
+        return ((long) Float.floatToRawIntBits(x) << 32) | (Float.floatToRawIntBits(y) & 0xffffffffL);
+    }
+
+    /** The x of a point {@link #packPoint} packed. */
+    static float pointX(long point) {
+        return Float.intBitsToFloat((int) (point >>> 32));
+    }
+
+    /** The y of a point {@link #packPoint} packed. */
+    static float pointY(long point) {
+        return Float.intBitsToFloat((int) point);
+    }
+
     private static boolean inButton(float x, float y, float bx) {
         return y >= XrShared.DOCK_BTN_Y0 - BTN_PAD && y <= XrShared.DOCK_BTN_Y1 + BTN_PAD
                 && x >= bx - BTN_PAD && x <= bx + XrShared.DOCK_BTN_W + BTN_PAD;

@@ -2592,11 +2592,13 @@ static void testKeepSphereAlone(void) {
 }
 
 // The models' layer with the ray drawn into it has a slot of its own: the ray
-// and the cursor go with it, which as quads of their own were never dropped,
-// so it is the very last optional layer a short frame gives up, after the
-// stick badge. The models alone still go where they always did. The probe of
-// the sphere alone leaves it out like everything else outside the sphere.
-static void testModelsCarryingPointerDropLast(void) {
+// and the cursor would go with it, which as quads of their own are never
+// dropped, so a short frame never gives it up either, down to the last drop
+// level; the pass that drew the ray into it left the quads out, so dropping
+// it would leave no ray at all. The models alone still go where they always
+// did. The probe of the sphere alone leaves it out like everything else
+// outside the sphere.
+static void testRayKeptAtEveryDropLevel(void) {
     enum {
         I_SPHERE_L = 0, I_SPHERE_R, I_DIM, I_SUBTITLE, I_PALETTE, I_DOCK, I_TOAST, I_MODELS,
         I_BADGE, I_COUNT
@@ -2618,11 +2620,39 @@ static void testModelsCarryingPointerDropLast(void) {
     CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_SUBTITLE] == 0
           && keep[I_BADGE] == 0);
     CHECK(keep[I_MODELS] == 1);
-    // Five short: the models with the ray, the only optional layer left
-    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 5, keep) == I_COUNT - 5);
-    CHECK(keep[I_MODELS] == 0);
-    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_PALETTE] == 1
-          && keep[I_DOCK] == 1);
+    // Every limit down to one, the last drop level and past it: every
+    // optional layer goes, the models with the ray never do, and what is
+    // left over the limit is only what is never dropped (the sphere, the
+    // palette, the dock, the models with the ray)
+    const int neverDropped = 5;
+    for (int limit = I_COUNT; limit >= 1; limit--) {
+        int kept = overlayApplyLayerBudget(frame, I_COUNT, limit, keep);
+        CHECK(keep[I_MODELS] == 1);
+        CHECK(kept == (limit > neverDropped ? limit : neverDropped));
+        CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_PALETTE] == 1
+              && keep[I_DOCK] == 1);
+    }
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0 && keep[I_SUBTITLE] == 0
+          && keep[I_BADGE] == 0);
+
+    // Where the models could not carry it the ray is its own two quads, never
+    // dropped either, and the models alone go: at every level there is a ray,
+    // and at the last the quads cost one layer more than the models with it
+    enum { Q_BEAM = I_COUNT, Q_DOT, Q_COUNT };
+    int quads[Q_COUNT];
+    for (int i = 0; i < I_COUNT; i++) {
+        quads[i] = frame[i];
+    }
+    quads[I_MODELS] = OVERLAY_SLOT_MODELS;
+    quads[Q_BEAM] = OVERLAY_SLOT_OTHER;
+    quads[Q_DOT] = OVERLAY_SLOT_OTHER;
+    int keepQ[Q_COUNT];
+    for (int limit = Q_COUNT; limit >= 1; limit--) {
+        int kept = overlayApplyLayerBudget(quads, Q_COUNT, limit, keepQ);
+        CHECK(keepQ[Q_BEAM] == 1 && keepQ[Q_DOT] == 1);
+        CHECK(kept == (limit > neverDropped + 1 ? limit : neverDropped + 1));
+    }
+    CHECK(keepQ[I_MODELS] == 0);
     // One short: the toast, never the models
     CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
     CHECK(keep[I_TOAST] == 0 && keep[I_MODELS] == 1 && keep[I_BADGE] == 1);
@@ -11983,7 +12013,7 @@ static void testSurroundNearLatchSurvivesARestart(void) {
 int main(void) {
     testImmersiveDimDropsAfterToast();
     testKeepSphereAlone();
-    testModelsCarryingPointerDropLast();
+    testRayKeptAtEveryDropLevel();
     testBandLevelAtGazeAndThroughPole();
     testSurroundBandDroppedInFrontOfNearScreen();
     testSurroundNearFallbackReadsWherePutAndIsLatched();

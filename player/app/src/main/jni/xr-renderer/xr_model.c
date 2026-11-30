@@ -633,6 +633,15 @@ static void pointerArrays(const float* verts) {
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, verts + 3);
 }
 
+// The vertices pointerArrays pointed the two inputs at are on the stack of
+// the draw that built them, so the arrays are turned off before it returns:
+// nothing drawn after it can read through a pointer to them. Every pass
+// points the two at its own vertices and turns them on before it draws.
+static void pointerArraysOff(void) {
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+}
+
 // The near panels' depth before the models, so a hand behind the palette is
 // hidden by it as it would be, and a beam going behind it. Depth alone, the
 // colour masked off, and pushed a hair back so the beam's end and the dot on
@@ -673,6 +682,7 @@ static void drawPointerProxies(XrCtx* ctx, const PointerScene* sc) {
     glPolygonOffset(0.0f, 0.0f);
     glDisable(GL_POLYGON_OFFSET_FILL);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    pointerArraysOff();
 }
 
 // The beam and then the dot over the models, where the depth the models and
@@ -738,6 +748,7 @@ static void drawPointer(XrCtx* ctx, const PointerScene* sc) {
     }
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
+    pointerArraysOff();
 }
 
 // The models' own pass, every display frame one shows, picture or not: a
@@ -827,7 +838,9 @@ void renderControllerModels(XrCtx* ctx) {
     }
 
     // Handed back as the other passes expect to find it: no buffers bound and
-    // only the first two attribute arrays on
+    // none of the attribute arrays past the first two on. The first two are
+    // on where the models drew last and off where the ray did, its vertices
+    // gone with its draw (pointerArraysOff); every pass turns them on itself.
     glDisable(GL_DEPTH_TEST);
     glDisableVertexAttribArray(2);
     glBindBuffer(GL_ARRAY_BUFFER, 0);

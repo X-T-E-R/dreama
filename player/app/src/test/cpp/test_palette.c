@@ -2845,14 +2845,15 @@ static void testPaletteFarPinGoneFlat(void) {
     CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
 }
 
-// A right-controller trigger press by ray at localX along palette row `row`, rows as `mask`
-// packs them, on a freshly opened palette; pin is left as it was for the frames after
-static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn* pin, int mask,
-                                           int row, float localX) {
+// A right-hand press by ray at the palette's (px, py), rows as `mask` packs them, on a freshly
+// opened palette: the controller's trigger, or with `hands` a tracked hand's pinch. pin is left
+// as it was for the frames after
+static PalettePostGlueOut pressPaletteAt(PaletteState* st, PalettePostGlueIn* pin, int mask,
+                                        int hands, float px, float py) {
     paletteInit(st);
     XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
     XrPosef panel = identityPose(0.0f, 0.0f, -0.50f);
-    paletteOpenFromBar(st, head, 0, MS(1000));
+    paletteOpenFromBar(st, head, hands, MS(1000));
     st->pinnedPose = panel;
     st->currentPose = panel;
     st->poseValid = 1;
@@ -2864,13 +2865,14 @@ static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn*
     rp.pose = panel;
     rp.alpha = 1.0f;
 
-    float u = (PALETTE_ROW_X + localX) / (float)PALETTE_TEX_W;
-    float v = (PALETTE_ROW_Y0 + (row + 0.5f) * PALETTE_ROW_H) / (float)PALETTE_TEX_H;
+    float u = px / (float)PALETTE_TEX_W;
+    float v = py / (float)PALETTE_TEX_H;
     Vec3 eye = { 0.0f, 0.0f, 0.0f };
     Vec3 dir = { (u - 0.5f) * PALETTE_W_M, (0.5f - v) * PALETTE_H_M, -0.50f };
 
     memset(pin, 0, sizeof(*pin));
     pin->headPose = head;
+    pin->handTracking = hands;
     pin->activeRowMask = mask;
     pin->dt = 0.016f;
     pin->nowNs = MS(1200);
@@ -2888,6 +2890,64 @@ static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn*
     PalettePostGlueOut pout;
     paletteGluePostStep(st, pin, &pout);
     return pout;
+}
+
+// A right-controller trigger press by ray at localX along palette row `row`, rows as `mask`
+// packs them, on a freshly opened palette; pin is left as it was for the frames after
+static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn* pin, int mask,
+                                           int row, float localX) {
+    return pressPaletteAt(st, pin, mask, 0, PALETTE_ROW_X + localX,
+                          PALETTE_ROW_Y0 + (row + 0.5f) * PALETTE_ROW_H);
+}
+
+// The 「手模式 ›」 link on the first page of 舒适 round the viewer (and of 屏幕 on a flat
+// screen): PaletteController.SCREEN_MORE_BTN_X0..X1 = 804..984 across, SUB_MORE_FOOTER_Y0..Y1 =
+// 714..764 down, its upper part over row 3 (600..744) and its lower part under the rows. The
+// page's rows as PaletteController.nativeRowMask packs them, 0x077: rows 0..2 sliders on full
+// tracks, row 3 (更多 ›) nothing to adjust. Native hands the press to Java as a click at the
+// point pressed, as with any other button, where Java's hit test finds the link: never a drag
+// of row 3's slider, which it has none of, nor a step of its value.
+static void testHandModeLinkPressIsAClickWherePressed(void) {
+    PaletteState st;
+    PalettePostGlueIn pin;
+    PalettePostGlueOut pout;
+    const int comfortPage0 = 0x077;
+    const float linkX[3] = { 810.0f, 894.0f, 978.0f };
+    const float linkY[3] = { 720.0f, 740.0f, 758.0f };
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            // The trigger: held on the link, nothing yet; let go there, a click where it went down
+            pout = pressPaletteAt(&st, &pin, comfortPage0, 0, linkX[i], linkY[j]);
+            CHECK(pout.claimed == 1);
+            CHECK(pout.clickState == 0);
+            CHECK(pout.nextSliderDragging == 0);
+            CHECK(pout.rowStep == 0);
+            CHECK(st.pressLockActive == 1);
+            CHECK(st.pressLockZone == (linkY[j] < PALETTE_ROW_Y0 + 4 * PALETTE_ROW_H
+                                       ? PALETTE_HIT_ROW : PALETTE_HIT_OTHER));
+            pin.triggerDown[1] = 0;
+            pin.triggerEdge[1] = 0;
+            pin.nowNs = MS(1220);
+            paletteGluePostStep(&st, &pin, &pout);
+            CHECK(pout.clickState == 1);
+            CHECK(pout.nextSliderDragging == 0);
+            CHECK_NEAR(pout.clickPx, linkX[i], 1.0f);
+            CHECK_NEAR(pout.clickPy, linkY[j], 1.0f);
+
+            // A tracked hand's pinch: a click at once, where it pinched, and no step of row 3
+            pout = pressPaletteAt(&st, &pin, comfortPage0, 1, linkX[i], linkY[j]);
+            CHECK(pout.claimed == 1);
+            CHECK(pout.clickState == 1);
+            CHECK(pout.nextSliderDragging == 0);
+            CHECK(pout.rowStep == 0);
+            CHECK_NEAR(pout.clickPx, linkX[i], 1.0f);
+            CHECK_NEAR(pout.clickPy, linkY[j], 1.0f);
+        }
+    }
+    // Were row 3 a slider the left of the link over it would take hold as its track instead,
+    // which is why the page's mask must keep row 3's bits clear (ImmersiveComfortTest)
+    pout = pressPaletteAt(&st, &pin, comfortPage0 | 0x088, 0, linkX[0], linkY[0]);
+    CHECK(pout.nextSliderDragging == 1);
 }
 
 static void testFloatSliderShortTrackAndPressLandsGlide(void) {
@@ -3364,6 +3424,7 @@ int main(void) {
     testF1TrackingLossFadeRestoreAndHandSuppressionSafety();
     testS9NearBeamOrientationIndependent();
     testFloatSliderShortTrackAndPressLandsGlide();
+    testHandModeLinkPressIsAClickWherePressed();
     testPaletteSummon();
     testDockGeometryAndHit();
     testDockPressScrubAndTap();
