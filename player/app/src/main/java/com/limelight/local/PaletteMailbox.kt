@@ -92,8 +92,9 @@ class PaletteInputMailbox {
     private val drainScheduled = AtomicBoolean(false)
     // The screen adjust's last saved size and distance not yet drained, or NO_DIMS, and the
     // nominal width saved with them (written first, read after: see drainOnWorker)
+    // (size, distance and nominal width in one long, so a drain never pairs one save's
+    // dimensions with another's width)
     private val pendingSavedDims = AtomicLong(NO_DIMS)
-    private val pendingSavedNominalW = AtomicInteger(0)
 
     /**
      * Called on the XR render thread when a screen adjust is saved, before that frame's palette
@@ -102,8 +103,7 @@ class PaletteInputMailbox {
      */
     @JvmOverloads
     fun offerSavedScreenDims(fovDeg: Float, distM: Float, nominalWidthM: Float = 0f): Boolean {
-        pendingSavedNominalW.set(java.lang.Float.floatToRawIntBits(nominalWidthM))
-        pendingSavedDims.set(packCoords(fovDeg, distM))
+        pendingSavedDims.set(packSaved(fovDeg, distM, nominalWidthM))
         return drainScheduled.compareAndSet(false, true)
     }
 
@@ -190,12 +190,9 @@ class PaletteInputMailbox {
         }
         out.screenDimsSaved = hasDims
         if (hasDims) {
-            out.savedFovDeg = unpackX(dims)
-            out.savedDistM = unpackY(dims)
-            // Written ahead of the dimensions, so it is theirs (or, with a save landing in
-            // between, the next one's, which comes in the next drain with its own dimensions and
-            // sets it right; syncExternalScreen keeps none that does not fit what is shown)
-            out.savedNominalWidthM = java.lang.Float.intBitsToFloat(pendingSavedNominalW.get())
+            out.savedFovDeg = unpackFov(dims)
+            out.savedDistM = unpackDist(dims)
+            out.savedNominalWidthM = unpackNominal(dims)
         }
         out.inputFresh = hasInput
         if (!hasInput) {
@@ -259,8 +256,32 @@ class PaletteInputMailbox {
     }
 
     companion object {
-        // Both halves NaN: never a size or distance the native side saves
-        private val NO_DIMS: Long = packCoords(Float.NaN, Float.NaN)
+        // A save packs into the low 56 bits, so all ones is never one
+        private const val NO_DIMS: Long = -1L
+
+        // Size in thousandths of a degree (17 bits), distance in millimetres (17 bits), nominal
+        // width in tenths of a millimetre (22 bits, 0 for none): finer than the native side saves
+        private const val FOV_SCALE = 1000f
+        private const val DIST_SCALE = 1000f
+        private const val NOMINAL_SCALE = 10000f
+        private const val MASK17 = 0x1FFFFL
+        private const val MASK22 = 0x3FFFFFL
+
+        private fun quantize(v: Float, scale: Float, mask: Long): Long {
+            if (!v.isFinite() || v <= 0f) return 0L
+            return Math.round(v.toDouble() * scale).coerceIn(0L, mask)
+        }
+
+        private fun packSaved(fovDeg: Float, distM: Float, nominalWidthM: Float): Long =
+            (quantize(fovDeg, FOV_SCALE, MASK17) shl 39) or
+                (quantize(distM, DIST_SCALE, MASK17) shl 22) or
+                quantize(nominalWidthM, NOMINAL_SCALE, MASK22)
+
+        private fun unpackFov(packed: Long): Float = ((packed ushr 39) and MASK17) / FOV_SCALE
+
+        private fun unpackDist(packed: Long): Float = ((packed ushr 22) and MASK17) / DIST_SCALE
+
+        private fun unpackNominal(packed: Long): Float = (packed and MASK22) / NOMINAL_SCALE
 
         private fun packCoords(x: Float, y: Float): Long {
             val hi = java.lang.Float.floatToRawIntBits(x).toLong() shl 32

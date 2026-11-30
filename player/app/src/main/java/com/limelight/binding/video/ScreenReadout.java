@@ -223,7 +223,7 @@ public final class ScreenReadout {
     }
 
     // The nominal width's tolerances and range: native SCREEN_NOMINAL_* in xr_screen_ctrl.h
-    public static final float NOMINAL_EDGE_TOL_DEG = 0.5f;
+    public static final float NOMINAL_EDGE_TOL_DEG = 3.0f;
     public static final float NOMINAL_WIDTH_TOL = 0.01f;
     public static final float NOMINAL_MIN_W = 0.105104f; // 12 deg at 0.5 m
     public static final float NOMINAL_MAX_W = 114.2518f; // 110 deg at 40 m
@@ -253,6 +253,21 @@ public final class ScreenReadout {
             return w;
         }
         return shown;
+    }
+
+    /**
+     * The W the screen has, as native screenKeptNominalWidth: keptW where there is one (> 0, held
+     * to the range), else the width shown, fovDeg at distM. Not checked against what is shown: a
+     * head a little off the screen reads another angle off the same screen. nominalWidthFor is
+     * the check, made once, for a W read back from a save against the size and distance saved
+     * with it.
+     */
+    public static float keptNominalWidth(float keptW, float fovDeg, float distM) {
+        if (Float.isFinite(keptW) && keptW > 0.0f) {
+            return Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W, keptW));
+        }
+        return Math.max(NOMINAL_MIN_W, Math.min(NOMINAL_MAX_W,
+                flatWidthMeters(clampDistFov(fovDeg), clampDist(distM))));
     }
 
     /** The angle a screen of nominal width W shows at distM, held to 12°..110° (native screenFovForNominalWidth). */

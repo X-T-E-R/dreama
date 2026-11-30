@@ -144,6 +144,14 @@ float screenNominalWidthFor(float keptW, float fovDeg, float distM) {
     return shown;
 }
 
+float screenKeptNominalWidth(float keptW, float fovDeg, float distM) {
+    if (isfinite(keptW) && keptW > 0.0f) {
+        return clampf(keptW, SCREEN_NOMINAL_MIN_W, SCREEN_NOMINAL_MAX_W);
+    }
+    return clampf(screenFlatWidth(screenClampDistFov(fovDeg), screenClampDist(distM)),
+                  SCREEN_NOMINAL_MIN_W, SCREEN_NOMINAL_MAX_W);
+}
+
 float screenFovForNominalWidth(float nominalW, float distM) {
     return screenClampDistFov(screenFovFromFlatWidth(nominalW, screenClampDist(distM)));
 }
@@ -2099,8 +2107,10 @@ static void startAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     st->adjustDistM = screenClampDist(in->curDistM);
     st->preAdjustFovDeg = st->adjustFovDeg;
     st->preAdjustDistM = st->adjustDistM;
-    st->adjustNominalW = screenNominalWidthFor(in->curNominalWidthM, st->adjustFovDeg,
-                                               st->adjustDistM);
+    // The screen's own W, not checked against the angle read off the head: a head 5 mm back
+    // from a 0.5 m, 110 deg screen reads 109.5 deg and is still that screen
+    st->adjustNominalW = screenKeptNominalWidth(in->curNominalWidthM, st->adjustFovDeg,
+                                                st->adjustDistM);
     st->preAdjustNominalW = st->adjustNominalW;
     st->detentHoldUntilNs = 0;
     st->detentHoldAxis = ADJUST_AXIS_NONE;
@@ -2907,8 +2917,8 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     if (!st->adjustActive && !st->adjustGliding) {
         st->adjustFovDeg = screenClampDistFov(in->curFovDeg);
         st->adjustDistM = screenClampDist(in->curDistM);
-        st->adjustNominalW = screenNominalWidthFor(in->curNominalWidthM, st->adjustFovDeg,
-                                                   st->adjustDistM);
+        st->adjustNominalW = screenKeptNominalWidth(in->curNominalWidthM, st->adjustFovDeg,
+                                                    st->adjustDistM);
     }
     if (st->restSavePending) {
         // A glide a recentre stopped: saved as the screen now reads, as this frame's numbers

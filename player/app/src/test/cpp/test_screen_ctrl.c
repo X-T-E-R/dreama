@@ -5667,6 +5667,76 @@ static void testNominalWidthRoundTrip(void) {
     CHECK_NEAR(res.nominalWidthM, w0, 1e-4f);
 }
 
+// Review: at 0.5 m and 110 deg a head 5 mm back reads 109.5 deg off the same screen, which the
+// adjust used to take for a screen of that width (W dropped: back at 3 m it was 26.8 deg). The
+// W the caller keeps is the screen's whatever the head reads; only a save is checked, once.
+static void headOffKeepsW(float setDist, float headDist, float pushTo) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    float shownFov = screenFovForNominalWidth(w0, setDist);
+    float physical = screenFlatWidth(shownFov, setDist);
+    ScreenInputState st;
+    ScreenInputResult res;
+    screenInputInit(&st);
+    ScreenInputFrame f = baseFrame(MS(900000), 1.0f / 72.0f);
+    f.curDistM = headDist;
+    f.curFovDeg = screenClampDistFov(screenFovFromFlatWidth(physical, headDist));
+    f.curNominalWidthM = w0;
+    for (int i = 0; i < 5; i++) { // idle frames with the head off: W stays
+        f.nowNs += MS(14);
+        screenInputStep(&st, &f, &res);
+        CHECK_NEAR(screenInputNominalWidth(&st), w0, 1e-5f);
+    }
+    // A recentre's save in place, read off the head: W with it
+    st.restSavePending = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK(res.adjustSavedInPlace == 1);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    // The stick from there: the angle is W's wherever it goes
+    f.triggerDown = 1;
+    f.nowNs += MS(14);
+    screenInputStep(&st, &f, &res);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    holdStick(&st, &f, &res, 0.0f, pushTo > headDist ? 1.0f : -1.0f, 1.5f);
+    CHECK(fabsf(res.distM - headDist) > 0.3f);
+    CHECK_NEAR(res.fovDeg, screenFovForNominalWidth(w0, res.distM), 1e-2f);
+    CHECK_NEAR(res.nominalWidthM, w0, 1e-5f);
+    // ...and on to 3 m, the way the palette takes it: 50 deg, as it left
+    float fov = 0.0f, dist = 0.0f;
+    screenApplyDistanceNominal(res.nominalWidthM, res.distM, 3.0f, &fov, &dist);
+    CHECK_NEAR(fov, 50.0f, 1e-3f);
+}
+
+static void testNominalWidthSurvivesTheHead(void) {
+    const float w0 = screenFlatWidth(50.0f, 3.0f);
+    // 0.5 m, 110 deg, head 5 mm back
+    headOffKeepsW(0.5f, 0.505f, 3.0f);
+    // 0.8 m (still 110 deg for W0), head 1 cm back
+    headOffKeepsW(0.8f, 0.81f, 3.0f);
+    // 14 m, 12 deg, head 0.6 m forward
+    headOffKeepsW(14.0f, 13.4f, 3.0f);
+    // 40 m, 12 deg, head 0.6 m forward
+    headOffKeepsW(40.0f, 39.4f, 3.0f);
+
+    // screenKeptNominalWidth: the one kept, as it is; none, the width shown
+    CHECK_NEAR(screenKeptNominalWidth(w0, 109.5f, 0.505f), w0, 1e-6f);
+    CHECK_NEAR(screenKeptNominalWidth(w0, 40.0f, 3.0f), w0, 1e-6f);
+    CHECK_NEAR(screenKeptNominalWidth(0.0f, 40.0f, 3.0f), screenFlatWidth(40.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenKeptNominalWidth(NAN, 40.0f, 3.0f), screenFlatWidth(40.0f, 3.0f), 1e-5f);
+    CHECK_NEAR(screenKeptNominalWidth(1000.0f, 40.0f, 3.0f), SCREEN_NOMINAL_MAX_W, 1e-3f);
+    CHECK_NEAR(screenKeptNominalWidth(0.01f, 40.0f, 3.0f), SCREEN_NOMINAL_MIN_W, 1e-6f);
+
+    // The one check, of a save: one saved in place reads its angle off the head too, and keeps W
+    float p05 = screenFlatWidth(110.0f, 0.5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p05, 0.505f), 0.505f), w0, 1e-5f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p05, 0.52f), 0.52f), w0, 1e-5f);
+    float p14 = screenFlatWidth(12.0f, 14.0f);
+    CHECK_NEAR(screenNominalWidthFor(w0, screenFovFromFlatWidth(p14, 13.4f), 13.4f), w0, 1e-5f);
+    // ...while one that does not fit the size saved with it is still the width that size makes
+    CHECK_NEAR(screenNominalWidthFor(w0, 20.0f, 40.0f), screenFlatWidth(20.0f, 40.0f), 1e-4f);
+    CHECK_NEAR(screenNominalWidthFor(w0, 100.0f, 0.5f), screenFlatWidth(100.0f, 0.5f), 1e-4f);
+}
+
 // Headset report: pushed as far as it goes, then made bigger or smaller, the screen was no longer
 // as far as it goes (the far end was where the screen got to 12 deg wide, so it moved with the
 // size). Now the far end is 40 m and the near end 0.5 m for every size, and a resize never
@@ -5839,5 +5909,6 @@ int main(void) {
     testGiantToggleSnapshotAndLocalCmdOrder();
     testFarthestStaysFarthestAcrossResize();
     testNominalWidthRoundTrip();
+    testNominalWidthSurvivesTheHead();
     return checksDone("xr_screen_ctrl");
 }

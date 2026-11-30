@@ -1238,7 +1238,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
 
     /**
      * The palette's size, distance and curve, with the nominal width that goes with them
-     * (ScreenReadout.nominalWidthFor; 0 for none, the width they make): what the stick's distance
+     * (ScreenReadout.keptNominalWidth; 0 for none, the width they make): what the stick's distance
      * keeps from here, so a screen the palette pushed out past 12 deg comes back as it was.
      */
     public void setLocalScreenDimensions(float fovDeg, float distM, float curvature,
@@ -1278,7 +1278,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // and the nominal width that goes with it (millimetres; 0 for none)
     private static void setLocalPrefDimensions(PreferenceConfiguration config, float fovDeg,
                                                float distM, float nominalWidthM) {
-        float w = ScreenReadout.nominalWidthFor(nominalWidthM, fovDeg, distM);
+        float w = ScreenReadout.keptNominalWidth(nominalWidthM, fovDeg, distM);
         config.vrLocalNominalWidthMm = Math.round(w * 1000.0f);
         float flatW = ScreenReadout.flatWidthMeters(fovDeg, distM);
         config.vrLocalDistance = Math.max(ScreenReadout.MIN_SCREEN_DIST_DM,
@@ -2249,11 +2249,16 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (localMedia) {
             distance = prefs.vrLocalDistanceCm / 100.0f;
             quadWidth = prefs.vrLocalScreenSizeCm / 100.0f;
-            // The nominal width kept with the stored placement, for the stick's distance to keep
-            // (native reads it against the placement and drops one that no longer fits)
+            // The nominal width kept with the stored placement, for the stick's distance to keep:
+            // checked here, once, against the size and distance stored with it (none, or one that
+            // does not fit them, is the width they make). Native takes it as it is from then on
+            float storedFov = ScreenReadout.clampDistFov(
+                    ScreenReadout.fovDegFromFlatWidth(quadWidth, distance));
+            float nominalW = ScreenReadout.nominalWidthFor(prefs.vrLocalNominalWidthMm / 1000.0f,
+                    storedFov, distance);
             synchronized (nativeLock) {
                 if (nativeCtx != 0) {
-                    nativeSetLocalScreenNominalWidth(nativeCtx, prefs.vrLocalNominalWidthMm / 1000.0f);
+                    nativeSetLocalScreenNominalWidth(nativeCtx, nominalW);
                 }
             }
         } else {
@@ -4485,9 +4490,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 ? PreferenceConfiguration.VR_LOCAL_SCREEN_POSE_PREF_STRING
                 : PreferenceConfiguration.VR_SCREEN_POSE_PREF_STRING;
 
-        PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
-                .putString(key, encoded)
-                .apply();
+        android.content.SharedPreferences.Editor editor =
+                PreferenceManager.getDefaultSharedPreferences(prefsContext).edit()
+                        .putString(key, encoded);
+        // The nominal width the screen has goes with it (a corner resize sets a new one); none
+        // yet (0, before the stored one reached native) leaves the stored one
+        float nominalW = inputState[IN_ADJUST_NOMINAL_W_MM] / 1000.0f;
+        if (localMedia && nominalW > 0.0f) {
+            com.limelight.local.stream.LocalScreenDims.putNominalWidthM(editor, nominalW);
+            if (prefConfig != null) {
+                prefConfig.vrLocalNominalWidthMm = Math.round(
+                        ScreenReadout.keptNominalWidth(nominalW, 50.0f, 3.0f) * 1000.0f);
+            }
+        }
+        editor.apply();
     }
 
     private void restoreScreenPose() {

@@ -1174,6 +1174,8 @@ static void writeInputPose(XrCtx* ctx, float* out) {
     out[IN_POSE + 7] = ctx->screenWidth;
     out[IN_POSE + 8] = ctx->screenRadius;
     out[IN_POSE + 9] = ctx->panelCurve;
+    // The nominal width goes with the pose (0: none set yet, which Java does not write)
+    out[IN_ADJUST_NOMINAL_W_MM] = roundf(ctx->screenNominalW * 1000.0f);
     out[IN_POSE_FACE_REF + 0] = ctx->screenFaceRef.x;
     out[IN_POSE_FACE_REF + 1] = ctx->screenFaceRef.y;
     out[IN_POSE_FACE_REF + 2] = ctx->screenFaceRef.z;
@@ -1427,8 +1429,6 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         ctx->grabRoomPercent = roomStyle > 0 ? roomScreenPercent(ctx, roomStyle) : 0;
         ctx->grabRoomReach = ctx->grabByGaze ? 1.0f : diagonalReach(ctx, u, v);
         ctx->grabMode = GRAB_RESIZE;
-        // A new size, set here: the width it is shown at is the screen's from now on
-        ctx->screenNominalW = 0.0f;
         return;
     }
 
@@ -1515,6 +1515,9 @@ static void applyGrab(XrCtx* ctx, XrPosef* aims, const int* valid, const float* 
         float clampedFov = screenClampLocalSizeTarget(startFov, targetFov);
         screenPlacementForLocal(clampedFov, d, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
+        // A new size, set here: its width is the screen's nominal width from now on (saved with
+        // the pose, so a restart does not bring back the one from before)
+        ctx->screenNominalW = screenKeptNominalWidth(0.0f, clampedFov, d);
     }
     else {
         // R1: PC streaming corner resize matches main strictly (30..90 deg, max width 16 m)
@@ -4737,7 +4740,8 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     f->out[IN_ADJUST_AXIS] = (float)res.adjustAxis;
     f->out[IN_ADJUST_FOV_TENTHS] = roundf(res.fovDeg * 10.0f);
     f->out[IN_ADJUST_DIST_CM] = roundf(res.distM * 100.0f);
-    f->out[IN_ADJUST_NOMINAL_W_MM] = roundf(res.nominalWidthM * 1000.0f);
+    // The screen's, set by the adjust above on its frames; 0 until one is (Java writes none then)
+    f->out[IN_ADJUST_NOMINAL_W_MM] = roundf(ctx->screenNominalW * 1000.0f);
     f->out[IN_ADJUST_INCHES] = (float)res.diagonalInches;
     f->out[IN_ADJUST_PRESET] = (float)res.sizePresetIdx;
     if (res.adjustSavedInPlace && !res.adjustActive && !res.adjustGliding && !res.adjustUndone) {

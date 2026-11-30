@@ -446,7 +446,7 @@ object PaletteStore {
             LocalScreenDims.putDistM(b, clampedDist)
             LocalScreenDims.putSizeM(b, flatW)
             LocalScreenDims.putNominalWidthM(b,
-                ScreenReadout.nominalWidthFor(settings.screenNominalWidthM, clampedFov, clampedDist))
+                ScreenReadout.keptNominalWidth(settings.screenNominalWidthM, clampedFov, clampedDist))
             b.putInt(PreferenceConfiguration.VR_CURVATURE_PREF_STRING, curvePct)
             b.putBoolean(KEY_SCREEN_GIANT, settings.screenGiant)
             b.putBoolean(KEY_IMMERSIVE_OWN_PASS, settings.immersiveOwnPass)
@@ -454,7 +454,7 @@ object PaletteStore {
                 (ScreenReadout.clampDistFov(settings.giantPrevFovDeg) * 10f).roundToInt())
             b.putInt(KEY_GIANT_PREV_DIST_CM,
                 (ScreenReadout.clampDist(settings.giantPrevDistM) * 100f).roundToInt())
-            b.putInt(KEY_GIANT_PREV_NOMINAL_MM, (ScreenReadout.nominalWidthFor(
+            b.putInt(KEY_GIANT_PREV_NOMINAL_MM, (ScreenReadout.keptNominalWidth(
                 settings.giantPrevNominalWidthM,
                 ScreenReadout.clampDistFov(settings.giantPrevFovDeg),
                 ScreenReadout.clampDist(settings.giantPrevDistM),

@@ -449,6 +449,51 @@ class ScreenReadoutAndPrefsTest {
     }
 
     @Test
+    fun aKeptNominalWidthIsTheScreensWhateverTheHeadReads() {
+        // The same numbers as native testNominalWidthSurvivesTheHead
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        assertEquals(3.0f, ScreenReadout.NOMINAL_EDGE_TOL_DEG, 0f)
+        assertEquals(w0, ScreenReadout.keptNominalWidth(w0, 109.5f, 0.505f), 1e-6f)
+        assertEquals(w0, ScreenReadout.keptNominalWidth(w0, 40f, 3f), 1e-6f)
+        assertEquals(ScreenReadout.flatWidthMeters(40f, 3f), ScreenReadout.keptNominalWidth(0f, 40f, 3f), 1e-5f)
+        assertEquals(ScreenReadout.flatWidthMeters(40f, 3f), ScreenReadout.keptNominalWidth(Float.NaN, 40f, 3f), 1e-5f)
+        assertEquals(ScreenReadout.NOMINAL_MAX_W, ScreenReadout.keptNominalWidth(1000f, 40f, 3f), 1e-3f)
+        assertEquals(ScreenReadout.NOMINAL_MIN_W, ScreenReadout.keptNominalWidth(0.01f, 40f, 3f), 1e-6f)
+        // A save in place reads the angle off the head: the check of a save still keeps W
+        val p05 = ScreenReadout.flatWidthMeters(110f, 0.5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, ScreenReadout.fovDegFromFlatWidth(p05, 0.505f), 0.505f), 1e-5f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, ScreenReadout.fovDegFromFlatWidth(p05, 0.52f), 0.52f), 1e-5f)
+        val p14 = ScreenReadout.flatWidthMeters(12f, 14f)
+        assertEquals(w0, ScreenReadout.nominalWidthFor(w0, ScreenReadout.fovDegFromFlatWidth(p14, 13.4f), 13.4f), 1e-5f)
+        // ...and one that does not fit the size saved with it is the width that size makes
+        assertEquals(ScreenReadout.flatWidthMeters(20f, 40f), ScreenReadout.nominalWidthFor(w0, 20f, 40f), 1e-4f)
+        assertEquals(ScreenReadout.flatWidthMeters(100f, 0.5f), ScreenReadout.nominalWidthFor(w0, 100f, 0.5f), 1e-4f)
+    }
+
+    @Test
+    fun twoDSettingsSizesKeepNoNominalWidth() {
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        val store = MapPrefsStore()
+        com.limelight.local.stream.LocalScreenDims.putDistM(store, 40f)
+        com.limelight.local.stream.LocalScreenDims.putSizeM(store, ScreenReadout.flatWidthMeters(12f, 40f))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(store, w0)
+        StreamSettingsMapper.setScreenFovDeg(store, 60f)
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(store as com.limelight.local.stream.PrefsStore))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(store, w0)
+        StreamSettingsMapper.setScreenDistanceMeters(store, 4f)
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(store as com.limelight.local.stream.PrefsStore))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(store, w0)
+        StreamSettingsMapper.setScreenSize(store, com.limelight.local.stream.ScreenSizePreset.values().first())
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(store as com.limelight.local.stream.PrefsStore))
+        com.limelight.local.stream.LocalScreenDims.putNominalWidthM(store, w0)
+        StreamSettingsMapper.setScreenDistance(store, com.limelight.local.stream.ScreenDistancePreset.values().first())
+        assertEquals(0, com.limelight.local.stream.LocalScreenDims.nominalWidthMm(store as com.limelight.local.stream.PrefsStore))
+        // ...so the size 2D Settings set is the one read back
+        val back = com.limelight.local.PaletteStore.readGlobal(store)
+        assertEquals(ScreenReadout.flatWidthMeters(back.screenFovDeg, back.screenDistM), back.screenNominalWidthM, 0.01f)
+    }
+
+    @Test
     fun distanceRoundTripInSmallStepsComesBackToTheAngleItLeft() {
         // Review: 50 deg at 3 m out to 40 m and back came back 109 deg, in to 0.5 m and back 26.8
         val w0 = ScreenReadout.flatWidthMeters(50f, 3f)

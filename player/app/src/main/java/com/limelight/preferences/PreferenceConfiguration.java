@@ -839,7 +839,7 @@ public class PreferenceConfiguration {
 
     /**
      * The same, with the nominal width that goes with them (metres; 0 for none: the width they
-     * show), kept where it still fits them (ScreenReadout.nominalWidthFor).
+     * show), written as it is (ScreenReadout.keptNominalWidth; checked once when read back).
      */
     public static void saveLocalScreenDimensions(SharedPreferences prefs,
                                                  float fovDeg, float distM, float nominalWidthM) {
@@ -851,7 +851,7 @@ public class PreferenceConfiguration {
         com.limelight.local.stream.LocalScreenDims.putDistM(editor, clampedDist);
         com.limelight.local.stream.LocalScreenDims.putSizeM(editor, flatW);
         com.limelight.local.stream.LocalScreenDims.putNominalWidthM(editor,
-                com.limelight.binding.video.ScreenReadout.nominalWidthFor(nominalWidthM,
+                com.limelight.binding.video.ScreenReadout.keptNominalWidth(nominalWidthM,
                         clampedFov, clampedDist));
         editor.apply();
     }

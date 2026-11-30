@@ -295,7 +295,7 @@ typedef struct {
     Vec3 headForward;
     float curFovDeg;
     float curDistM;
-    // The nominal width the screen keeps (screenNominalWidthFor), 0 for none: the width shown
+    // The nominal width the screen keeps (screenKeptNominalWidth), 0 for none: the width shown
     float curNominalWidthM;
 } ScreenInputFrame;
 
@@ -349,7 +349,7 @@ typedef struct {
     float adjustDistM;
     float preAdjustFovDeg;
     float preAdjustDistM;
-    // The nominal width the adjust keeps (screenNominalWidthFor): the distance axis keeps it,
+    // The nominal width the adjust keeps (screenKeptNominalWidth): the distance axis keeps it,
     // the size axis and the hand adjust set it from the angle they leave; and from before it, for B
     float adjustNominalW;
     float preAdjustNominalW;
@@ -553,17 +553,24 @@ float screenHeadUiDistM(float baseM, float screenViewerDistM);
 // pushed out past 12 deg (or pulled in past 110) shows 12 (110) while it keeps W, and comes back
 // to the angle it had when it is brought back: a distance round trip changes nothing.
 //
-// A W the caller kept is the screen's while it still accounts for what is shown: at the 12 deg
-// edge (within SCREEN_NOMINAL_EDGE_TOL_DEG, which a leaning head reads off a clamped screen) one
-// no wider than what is shown, at the 110 deg edge one no narrower, and in between one within
-// SCREEN_NOMINAL_WIDTH_TOL of it. Anything else (no W kept, 0; or the size changed somewhere that
-// does not keep one, such as 2D Settings or a stored placement from before W was kept) is the
-// width shown. The result lies in SCREEN_NOMINAL_MIN_W..SCREEN_NOMINAL_MAX_W.
-#define SCREEN_NOMINAL_EDGE_TOL_DEG 0.5f
+// screenNominalWidthFor checks a W read back from a save against the size and distance saved
+// with it, once, when a playback starts (Java does it before nativeSetLocalScreenNominalWidth):
+// the W is the screen's while it still accounts for them: at the 12 deg edge (within
+// SCREEN_NOMINAL_EDGE_TOL_DEG: a save in place reads the angle off a head a little nearer or
+// farther than the screen was set, 0.6 m at 14 m or 2 cm at 0.5 m) one no wider than what they
+// make, at the 110 deg edge one no narrower, and in between one within SCREEN_NOMINAL_WIDTH_TOL
+// of it. Anything else (no W kept, 0; or a save from before W was) is the width they make. The
+// result lies in SCREEN_NOMINAL_MIN_W..SCREEN_NOMINAL_MAX_W.
+// While playing nothing checks W against the head again: every path that changes the size sets
+// W itself (screenKeptNominalWidth only fills in a missing one).
+#define SCREEN_NOMINAL_EDGE_TOL_DEG 3.0f
 #define SCREEN_NOMINAL_WIDTH_TOL    0.01f
 #define SCREEN_NOMINAL_MIN_W        0.105104f // 12 deg at 0.5 m
 #define SCREEN_NOMINAL_MAX_W        114.2518f // 110 deg at 40 m
 float screenNominalWidthFor(float keptW, float fovDeg, float distM);
+// The W the screen has: keptW where there is one (> 0, held to the range), else the width shown,
+// fovDeg at distM. No check against what is shown, which the head moving changes.
+float screenKeptNominalWidth(float keptW, float fovDeg, float distM);
 // The angular width a screen of nominal width W shows at distM: clamped to 12..110 deg
 float screenFovForNominalWidth(float nominalW, float distM);
 // F4/C2: Applies a distance change to a screen of nominal width W. The distance is limited only by

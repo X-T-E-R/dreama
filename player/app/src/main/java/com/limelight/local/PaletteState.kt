@@ -328,9 +328,9 @@ data class GlobalPaletteSettings(
     // The screen's nominal flat width (ScreenReadout.nominalWidthFor): set by the size row, the
     // stick's size axis, the 巨幕 preset and the resets; kept by a distance change, which shows
     // it at fovForNominalWidth (held to 12..110 deg), so a distance round trip changes nothing.
-    // Read through nominalWidthFor against the size and distance, so one that no longer fits
-    // them (the size changed in 2D Settings) is the width shown; 0 for none, the width shown.
-    // And the one the preset replaced.
+    // Checked against the stored size and distance once, when read from a save
+    // (PaletteStore.readGlobal); from then on taken as it is (ScreenReadout.keptNominalWidth: 0
+    // for none, the width shown). And the one the preset replaced.
     val screenNominalWidthM: Float = 0f,
     val giantPrevNominalWidthM: Float = 0f,
     // The 3D tab's 显示方式 with the picture round the viewer: 兼容 (true) draws the sphere in the
@@ -1120,14 +1120,16 @@ class PaletteController(
         global = global.copy(
             screenFovDeg = fov,
             screenDistM = dist,
-            screenNominalWidthM = ScreenReadout.nominalWidthFor(nominalWidthM, fov, dist),
+            // The native side's own (it sets W on every path that changes the size), not checked
+            // against these numbers, which a save in place reads off the head
+            screenNominalWidthM = ScreenReadout.keptNominalWidth(nominalWidthM, fov, dist),
             screenGiant = global.screenGiant && !moved,
         )
     }
 
-    /** The screen's nominal width as it stands (the kept one where it still fits, else the width shown). */
+    /** The screen's nominal width as it stands (the kept one, else the width shown). */
     val screenNominalWidthM: Float
-        get() = ScreenReadout.nominalWidthFor(global.screenNominalWidthM, global.screenFovDeg, global.screenDistM)
+        get() = ScreenReadout.keptNominalWidth(global.screenNominalWidthM, global.screenFovDeg, global.screenDistM)
 
     /** Syncs palette native open/pinned/hand/dim-fallback state from IN_PALETTE_* slots. */
     fun syncNativeVisualState(
@@ -2601,7 +2603,7 @@ class PaletteController(
                 screenGiant = false,
                 screenFovDeg = prevFov,
                 screenDistM = prevDist,
-                screenNominalWidthM = ScreenReadout.nominalWidthFor(
+                screenNominalWidthM = ScreenReadout.keptNominalWidth(
                     global.giantPrevNominalWidthM, prevFov, prevDist,
                 ),
             )

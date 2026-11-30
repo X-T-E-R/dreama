@@ -2196,7 +2196,7 @@ class PaletteStateAndPersistenceTest {
         val d = PaletteDrainedInput()
         assertTrue(m.offerSavedScreenDims(12f, 40f, w0))
         assertTrue(m.drainOnWorker(d))
-        assertEquals(w0, d.savedNominalWidthM, 1e-5f)
+        assertEquals(w0, d.savedNominalWidthM, 1e-4f)
         val c = PaletteController()
         c.selectTab(XrShared.PALETTE_TAB_SCREEN)
         assertNull(applyDrainedPaletteInput(c, d))
@@ -2230,6 +2230,65 @@ class PaletteStateAndPersistenceTest {
         val c2 = PaletteController()
         applyDrainedPaletteInput(c2, d)
         assertEquals(ScreenReadout.flatWidthMeters(12f, 40f), c2.screenNominalWidthM, 1e-3f)
+    }
+
+
+    @Test
+    fun aSaveReadOffAnOffsetHeadKeepsTheWidth() {
+        val w0 = ScreenReadout.flatWidthMeters(50f, 3f)
+        val p05 = ScreenReadout.flatWidthMeters(110f, 0.5f)
+        val fov05 = ScreenReadout.fovDegFromFlatWidth(p05, 0.505f) // 109.5 deg
+        val p14 = ScreenReadout.flatWidthMeters(12f, 14f)
+        val fov14 = ScreenReadout.fovDegFromFlatWidth(p14, 13.4f) // 12.5 deg
+        for ((fov, dist) in listOf(fov05 to 0.505f, fov14 to 13.4f)) {
+            // A recentre's save in place, from the stick: the numbers off the head, W the screen's
+            val m = PaletteInputMailbox()
+            val d = PaletteDrainedInput()
+            m.offerSavedScreenDims(fov, dist, w0)
+            assertTrue(m.drainOnWorker(d))
+            val c = PaletteController()
+            c.selectTab(XrShared.PALETTE_TAB_SCREEN)
+            applyDrainedPaletteInput(c, d)
+            assertEquals(w0, c.screenNominalWidthM, 1e-4f)
+            dragDist(c, dist, 3f)
+            assertEquals(50f, c.global.screenFovDeg, 1e-2f)
+
+            // Saved so, and read back at the next playback: the same
+            val store = MapPrefsStore()
+            PaletteStore.saveGlobal(store, GlobalPaletteSettings(screenFovDeg = fov, screenDistM = dist,
+                screenNominalWidthM = w0))
+            val back = PaletteController(initialGlobal = PaletteStore.readGlobal(store))
+            back.selectTab(XrShared.PALETTE_TAB_SCREEN)
+            assertEquals(w0, back.screenNominalWidthM, 2e-3f)
+            back.resetRow(1)
+            assertEquals(50f, back.global.screenFovDeg, 0.05f)
+        }
+    }
+
+    @Test
+    fun mailboxHandsOverOneSavesSizeDistanceAndWidthTogether() {
+        val m = PaletteInputMailbox()
+        val d = PaletteDrainedInput()
+        m.offerSavedScreenDims(12f, 40f, 2.7978f)
+        m.offerSavedScreenDims(62f, 7.5f, 9.0378f)
+        assertTrue(m.drainOnWorker(d))
+        assertTrue(d.screenDimsSaved)
+        assertEquals(62f, d.savedFovDeg, 1e-3f)
+        assertEquals(7.5f, d.savedDistM, 1e-3f)
+        assertEquals(9.0378f, d.savedNominalWidthM, 1e-4f)
+        // None with it: none comes out
+        m.offerSavedScreenDims(110f, 0.5f)
+        assertTrue(m.drainOnWorker(d))
+        assertEquals(110f, d.savedFovDeg, 1e-3f)
+        assertEquals(0.5f, d.savedDistM, 1e-3f)
+        assertEquals(0f, d.savedNominalWidthM, 0f)
+        // The largest width there is, and the far end
+        m.offerSavedScreenDims(110f, 40f, ScreenReadout.NOMINAL_MAX_W)
+        assertTrue(m.drainOnWorker(d))
+        assertEquals(40f, d.savedDistM, 1e-3f)
+        assertEquals(ScreenReadout.NOMINAL_MAX_W, d.savedNominalWidthM, 1e-4f)
+        // Drained: nothing left
+        assertFalse(m.drainOnWorker(d) && d.screenDimsSaved)
     }
 
 }

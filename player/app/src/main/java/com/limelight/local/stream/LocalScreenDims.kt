@@ -87,7 +87,8 @@ object LocalScreenDims {
     /**
      * The nominal width stored with the placement (ScreenReadout.nominalWidthFor), in millimetres;
      * 0 where none is (a save from before it was kept, or 2D Settings' own), for the width stored
-     * above to stand for it. Read it through nominalWidthFor against the size and distance.
+     * above to stand for it. Checked once when a playback starts, through nominalWidthFor against
+     * the size and distance stored with it.
      */
     @JvmStatic
     fun nominalWidthMm(store: PrefsStore): Int =
