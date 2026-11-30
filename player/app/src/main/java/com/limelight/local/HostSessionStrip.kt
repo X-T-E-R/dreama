@@ -141,14 +141,18 @@ class HostSessionStrip(
 
         val btnFg = if (hotDisconnect) COLOR_ON_AMBER else COLOR_DANGER
         val btnCy = (BTN_Y0 + BTN_Y1) * 0.5f
-        val iconCx = BTN_X0 + 54f
-        drawPowerIcon(canvas, iconCx, btnCy, btnFg)
-
         textPaint.typeface = bold
         textPaint.textSize = 30f
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = btnFg
-        canvas.drawText(disconnectLabel, iconCx + 28f, btnCy + 11f, textPaint)
+        val labelW = textPaint.measureText(disconnectLabel)
+        val iconD = 26f
+        val iconGap = 14f
+        val groupW = iconD + iconGap + labelW
+        val groupX0 = (BTN_X0 + BTN_X1 - groupW) * 0.5f
+        val iconCx = groupX0 + iconD * 0.5f
+        drawPowerIcon(canvas, iconCx, btnCy, btnFg)
+        canvas.drawText(disconnectLabel, groupX0 + iconD + iconGap, btnCy + 11f, textPaint)
 
         canvas.restoreToCount(saveCount)
 
