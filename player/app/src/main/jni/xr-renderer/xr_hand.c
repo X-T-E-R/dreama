@@ -344,6 +344,13 @@ void handSkinVertex(const float* vertex, const float skin[HAND_BONE_COUNT][16], 
 // ---------------------------------------------------------------------------
 // From the controller to the pose
 
+void handThumbPresses(int stick, int lowerButton, int upperButton, int menu,
+                      int press[HAND_SPOTS]) {
+    press[HAND_SPOT_STICK] = stick || menu;
+    press[HAND_SPOT_LOWER] = lowerButton != 0;
+    press[HAND_SPOT_UPPER] = upperButton != 0;
+}
+
 void handPoseTarget(const HandInput* in, HandPose* out) {
     memset(out, 0, sizeof(*out));
     float trigger = clamp01(in->trigger);
@@ -410,8 +417,13 @@ void handPoseTarget(const HandInput* in, HandPose* out) {
     out->squeeze = smoothstepf(0.90f, 1.0f, grip);
 }
 
+// Within this of its target a weight is there: it lands on it exactly
+// rather than creeping on toward it for ever
+#define HAND_FOLLOW_SNAP 1e-6f
+
 static float follow(float from, float to, float dt, float tau) {
-    return from + (to - from) * (1.0f - expf(-dt / tau));
+    float next = from + (to - from) * (1.0f - expf(-dt / tau));
+    return fabsf(to - next) < HAND_FOLLOW_SNAP ? to : next;
 }
 
 void handPoseFilterStep(HandPoseFilter* filter, const HandPose* target, float dt) {

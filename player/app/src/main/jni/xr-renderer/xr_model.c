@@ -308,12 +308,12 @@ static void readHandInput(XrCtx* ctx, int hand, HandInput* in) {
     }
     // The stick pushed over or clicked; A or X, the right click, is the
     // lower button and B or Y, the middle click, the upper. The left menu
-    // button has no pose of its own, so the thumb pressing it is drawn on
-    // the lower button.
-    in->thumbPress[HAND_SPOT_STICK] = stick || handPressed(ctx, ctx->toggleAction, hand);
-    in->thumbPress[HAND_SPOT_LOWER] = handPressed(ctx, ctx->rightClickAction, hand)
-            || (ctx->menuBound && handPressed(ctx, ctx->menuAction, hand));
-    in->thumbPress[HAND_SPOT_UPPER] = handPressed(ctx, ctx->middleClickAction, hand);
+    // button puts the thumb on the stick, not on X (handThumbPresses).
+    handThumbPresses(stick || handPressed(ctx, ctx->toggleAction, hand),
+                     handPressed(ctx, ctx->rightClickAction, hand),
+                     handPressed(ctx, ctx->middleClickAction, hand),
+                     ctx->menuBound && handPressed(ctx, ctx->menuAction, hand),
+                     in->thumbPress);
 }
 
 // One hand's pose this frame: the controller read, the weights smoothed,

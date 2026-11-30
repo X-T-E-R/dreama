@@ -296,16 +296,17 @@ class PaletteRenderer {
 
     /**
      * The 屏幕 tab's second page: 「手模式」 [开] [关] (开 draws a hand at each grip, 关 the
-     * controller; either way the model is shown), a dim line saying so, and "‹ 返回".
+     * controller; either way the model is shown), a dim line saying so, and "‹ 返回". With the
+     * model off in the 显示 panel neither chip is chosen and the line says how to bring it back.
      */
     private fun drawTabScreenHandMode(c: PaletteController) {
         val s = c.strings
         drawChipsRow(
             c, PaletteController.SCREEN_HAND_MODE_ROW, s.rowHandMode,
             arrayOf(s.toggleOn, s.toggleOff),
-            if (c.handModeOn) 0 else 1, enabled = true,
+            c.handModeChip, enabled = true,
         )
-        drawInfoRow(1, s.handModeHint, primary = false)
+        drawInfoRow(1, if (c.controllerModelOn) s.handModeHint else s.handModeModelOffHint, primary = false)
         drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
     }
 

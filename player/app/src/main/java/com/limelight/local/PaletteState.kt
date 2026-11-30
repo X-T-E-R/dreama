@@ -300,6 +300,8 @@ data class PaletteStrings(
     val screenMoreHandMode: String = "手模式",
     val rowHandMode: String = "手模式",
     val handModeHint: String = "开：手代替手柄 · 关：显示手柄",
+    // In place of the hint while the 显示 panel has the controller model off
+    val handModeModelOffHint: String = "手柄模型已在显示面板关闭，点开或关恢复显示",
 )
 
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
@@ -534,6 +536,16 @@ class PaletteController(
     /** 「手模式」 reads 开 only when hands are what is drawn: the look is hands and the model is on. */
     val handModeOn: Boolean
         get() = controllerHands && controllerModelOn
+    /**
+     * The 「手模式」 chip shown chosen: 开 (0) for hands, 关 (1) for the controller, and neither
+     * (-1) while the 显示 panel has the model off, when nothing is drawn at all.
+     */
+    val handModeChip: Int
+        get() = when {
+            !controllerModelOn -> -1
+            controllerHands -> 0
+            else -> 1
+        }
     var subtitleLoadFailed: Boolean = false
     var subtitleGlUnavailable: Boolean = false
         set(value) {

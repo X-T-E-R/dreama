@@ -151,6 +151,31 @@ static void testInputMapping(void) {
         p = targetOf(slid);
         checkThumbOn(&p, want[0], want[1], want[2]);
     }
+    // Each control the thumb presses has its spot: the stick pushed or
+    // clicked, A or X, B or Y. The left menu button, with no pose of its own,
+    // puts it on the stick and never on X.
+    int press[HAND_SPOTS];
+    handThumbPresses(0, 0, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(1, 0, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 1 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(0, 1, 0, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 1 && press[HAND_SPOT_UPPER] == 0);
+    handThumbPresses(0, 0, 1, 0, press);
+    CHECK(press[HAND_SPOT_STICK] == 0 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 1);
+    handThumbPresses(0, 0, 0, 1, press);
+    CHECK(press[HAND_SPOT_STICK] == 1 && press[HAND_SPOT_LOWER] == 0 && press[HAND_SPOT_UPPER] == 0);
+    // Truth is truth, whatever value the action read gave
+    handThumbPresses(0, 7, 0, 0, press);
+    CHECK(press[HAND_SPOT_LOWER] == 1);
+    // The menu pressed with nothing felt: the thumb on the stick, so a pull
+    // meanwhile clicks rather than pinches
+    HandInput menu = inputOf(1.0f, 0.0f, 1, 0, 0);
+    handThumbPresses(0, 0, 0, 1, menu.thumbPress);
+    p = targetOf(menu);
+    checkThumbOn(&p, 1.0f, 0.0f, 0.0f);
+    CHECK_NEAR(p.pinch, 0.0, 1e-6);
+
     // Lying across two, or all three, it is shared between them, never more
     // than one in all
     HandInput across = onSpot(0.0f, 0.0f, HAND_SPOT_STICK);
@@ -311,6 +336,38 @@ static void testFilter(void) {
         CHECK(thumbDown(&f.pose) <= 1.0f + 1e-5f);
     }
     CHECK(f.pose.thumbOn[HAND_SPOT_UPPER] > 0.97f);
+
+    // Within 1e-6 of its target a weight lands on it exactly, rather than
+    // creeping on for ever; further off it only moves part of the way
+    HandPose near = fist;
+    near.middle = fist.middle - 5e-7f;
+    near.thumbOn[HAND_SPOT_STICK] = fist.thumbOn[HAND_SPOT_STICK] + 9e-7f;
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &near, 0.0f);
+    handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    for (int i = 0; i < HAND_POSE_FIELDS; i++) {
+        CHECK(poseField(&f.pose, i) == poseField(&fist, i));
+    }
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &open, 0.0f);
+    handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    CHECK(f.pose.middle != fist.middle);
+    // Held, every weight comes to rest on its target exactly
+    for (int k = 0; k < 2 * 90; k++) {
+        handPoseFilterStep(&f, &fist, 1.0f / 90.0f);
+    }
+    for (int i = 0; i < HAND_POSE_FIELDS; i++) {
+        CHECK(poseField(&f.pose, i) == poseField(&fist, i));
+    }
+    // And sliding between spots the weights still never come to more than
+    // one, snapping included
+    memset(&f, 0, sizeof(f));
+    handPoseFilterStep(&f, &onStick, 0.0f);
+    for (int k = 0; k < 3 * 90; k++) {
+        handPoseFilterStep(&f, &onUpper, 1.0f / 90.0f);
+        CHECK(thumbDown(&f.pose) <= 1.0f + 2e-6f);
+    }
+    CHECK(f.pose.thumbOn[HAND_SPOT_UPPER] == 1.0f && f.pose.thumbOn[HAND_SPOT_STICK] == 0.0f);
 
     // The grip's three close one after another: the first frame of a full
     // grip takes the middle furthest and the little finger least

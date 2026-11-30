@@ -3268,7 +3268,8 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_screen_giant),
                 getString(R.string.vr_palette_screen_more_hand_mode),
                 getString(R.string.vr_palette_row_hand_mode),
-                getString(R.string.vr_palette_hand_mode_hint));
+                getString(R.string.vr_palette_hand_mode_hint),
+                getString(R.string.vr_palette_hand_mode_model_off_hint));
     }
 
     private TrackLabelStrings buildTrackLabelStrings() {

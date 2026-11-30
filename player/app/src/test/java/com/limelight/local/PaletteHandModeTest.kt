@@ -57,15 +57,21 @@ class PaletteHandModeTest {
         val c = PaletteController()
         // A new install: hands, the model on
         assertTrue(c.handModeOn)
+        assertEquals(0, c.handModeChip)
         c.syncControllerLook(modelOn = true, hands = false)
         assertFalse(c.handModeOn)
-        // Hands chosen but the 显示 panel switched the model off: nothing is drawn, so 关
+        assertEquals(1, c.handModeChip)
+        // The 显示 panel switched the model off: nothing is drawn, so neither 开 nor 关 is chosen,
+        // whichever look is set
         c.syncControllerLook(modelOn = false, hands = true)
         assertFalse(c.handModeOn)
+        assertEquals(-1, c.handModeChip)
         c.syncControllerLook(modelOn = false, hands = false)
         assertFalse(c.handModeOn)
+        assertEquals(-1, c.handModeChip)
         c.syncControllerLook(modelOn = true, hands = true)
         assertTrue(c.handModeOn)
+        assertEquals(0, c.handModeChip)
     }
 
     @Test
@@ -194,12 +200,15 @@ class PaletteHandModeTest {
 
     @Test
     fun withTheModelSwitchedOffEitherChipSwitchesItBackOn() {
-        // Hands chosen, model off in the 显示 panel: the row reads 关, and 关 shows the controller
+        // Hands chosen, model off in the 显示 panel: neither chip is chosen, and 关 shows the
+        // controller
         val c = onHandModePage(modelOn = false, hands = true)
+        assertEquals(-1, c.handModeChip)
         val off = frame(c, offChipX, row0Y, click = 1)
         assertTrue(off.handModeChanged)
         assertTrue(c.controllerModelOn)
         assertFalse(c.controllerHands)
+        assertEquals(1, c.handModeChip)
 
         val c2 = onHandModePage(modelOn = false, hands = false)
         val off2 = frame(c2, offChipX, row0Y, click = 1)
@@ -266,7 +275,7 @@ class PaletteHandModeTest {
     fun aRendererChangeIsRedrawn() {
         val c = onHandModePage()
         val before = c.renderHash()
-        // The 显示 panel switched the model off mid-session; the row now reads 关
+        // The 显示 panel switched the model off mid-session; the row now has neither chosen
         c.syncControllerLook(modelOn = false, hands = true)
         assertNotEquals(before, c.renderHash())
         c.syncControllerLook(modelOn = true, hands = true)
@@ -290,6 +299,8 @@ class PaletteHandModeTest {
         assertEquals(d.screenMoreHandMode, XmlStringLookup.get(R.string.vr_palette_screen_more_hand_mode))
         assertEquals(d.rowHandMode, XmlStringLookup.get(R.string.vr_palette_row_hand_mode))
         assertEquals(d.handModeHint, XmlStringLookup.get(R.string.vr_palette_hand_mode_hint))
+        assertEquals(d.handModeModelOffHint, XmlStringLookup.get(R.string.vr_palette_hand_mode_model_off_hint))
+        assertEquals("手柄模型已在显示面板关闭，点开或关恢复显示", d.handModeModelOffHint)
         assertEquals("手模式", d.rowHandMode)
         assertEquals("开", d.toggleOn)
         assertEquals("关", d.toggleOff)

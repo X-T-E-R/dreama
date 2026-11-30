@@ -1386,4 +1386,7 @@
     <string name="vr_palette_screen_more_hand_mode">手模式</string>
     <string name="vr_palette_row_hand_mode">手模式</string>
     <string name="vr_palette_hand_mode_hint">开：手代替手柄 · 关：显示手柄</string>
+    <!-- In place of the hint while the 显示 panel has the controller model off; neither chip is
+         chosen then, and either switches the model back on -->
+    <string name="vr_palette_hand_mode_model_off_hint">手柄模型已在显示面板关闭，点开或关恢复显示</string>
 </resources>

@@ -121,6 +121,15 @@ typedef struct {
     HandPose pose;
 } HandPoseFilter;
 
+// Which spot each control the thumb presses puts it on, for
+// HandInput.thumbPress: the stick pushed over or clicked on the stick, A or X
+// on the lower button, B or Y on the upper. The left menu button has no pose
+// of its own; a thumb pressing it is drawn on the stick, its place at rest on
+// the face, and never on X, which it is not pressing. Either way it is busy,
+// so a pull meanwhile clicks rather than pinches.
+void handThumbPresses(int stick, int lowerButton, int upperButton, int menu,
+                      int press[HAND_SPOTS]);
+
 // The pose the controller asks for this frame
 void handPoseTarget(const HandInput* in, HandPose* out);
 

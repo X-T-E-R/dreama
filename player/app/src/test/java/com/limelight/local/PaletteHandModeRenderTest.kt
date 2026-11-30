@@ -11,6 +11,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 
 /**
  * Off-screen render of the 屏幕 tab through the real [PaletteRenderer]: the 「手模式 ›」 link at
@@ -73,9 +74,41 @@ class PaletteHandModeRenderTest {
         val back = XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H
         assertTrue("‹ 返回 is drawn", brightPixels(on, XrShared.PALETTE_ROW_X, back + 20, 400, back + 120, 90) > 50)
 
-        // The 显示 panel switched the model off: the row reads 关
+        val rowBottom = rowTop + XrShared.PALETTE_ROW_H
+        val hintTop = rowTop + XrShared.PALETTE_ROW_H
+        val hintBottom = hintTop + XrShared.PALETTE_ROW_H
+        assertTrue("开 is chosen", amberPixels(on, rowTop, rowBottom) > 2000)
+
+        // 关: the controller drawn, 关 chosen, the same hint
+        c.syncControllerLook(modelOn = true, hands = false)
+        val controller = render(c, "hand-mode-off")
+        assertTrue("关 is chosen", amberPixels(controller, rowTop, rowBottom) > 2000)
+        assertTrue("the chosen chip moved", diff(on, controller, 0, rowTop, XrShared.PALETTE_TEX_W, rowBottom) > 500)
+        assertTrue("the hint is unchanged", diff(on, controller, 0, hintTop, XrShared.PALETTE_TEX_W, hintBottom) == 0)
+
+        // The 显示 panel switched the model off: nothing is drawn, so neither chip is chosen and
+        // the hint says how to bring it back
         c.syncControllerLook(modelOn = false, hands = true)
         val off = render(c, "hand-mode-off-model-off")
-        assertTrue("the chosen chip moved", diff(on, off, 0, rowTop, XrShared.PALETTE_TEX_W, rowTop + XrShared.PALETTE_ROW_H) > 500)
+        assertTrue("neither chip is chosen", amberPixels(off, rowTop, rowBottom) == 0)
+        assertTrue("the hint changed", diff(on, off, 0, hintTop, XrShared.PALETTE_TEX_W, hintBottom) > 500)
+        assertTrue("the new hint is drawn",
+            brightPixels(off, XrShared.PALETTE_ROW_X, hintTop + 20, XrShared.PALETTE_TEX_W - 40, hintBottom - 20, 60) >
+                brightPixels(on, XrShared.PALETTE_ROW_X, hintTop + 20, XrShared.PALETTE_TEX_W - 40, hintBottom - 20, 60))
+        c.syncControllerLook(modelOn = false, hands = false)
+        assertTrue("whichever look is set", amberPixels(render(c, "hand-mode-model-off-controller"), rowTop, rowBottom) == 0)
+    }
+
+    /** The chosen chip's amber fill (0xF0A957), give or take the antialiasing. */
+    private fun amberPixels(bmp: Bitmap, y0: Int, y1: Int): Int {
+        var n = 0
+        for (y in y0 until y1) for (x in 0 until XrShared.PALETTE_TEX_W) {
+            val p = bmp.getPixel(x, y)
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            if (abs(r - 0xF0) < 12 && abs(g - 0xA9) < 12 && abs(b - 0x57) < 12) n++
+        }
+        return n
     }
 }
