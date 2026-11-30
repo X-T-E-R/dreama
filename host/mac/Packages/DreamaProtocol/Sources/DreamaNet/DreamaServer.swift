@@ -152,6 +152,7 @@ public final class DreamaServer: @unchecked Sendable {
 
     private func startListener(port: UInt16) throws {
         let params = TLSSetup.serverParameters(identity: identity.tls, queue: queue)
+        params.allowLocalEndpointReuse = true
         let nwPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let l: NWListener
         do { l = try NWListener(using: params, on: nwPort) } catch {
@@ -205,6 +206,9 @@ public final class DreamaServer: @unchecked Sendable {
         defer { close(s) }
         var off: Int32 = 0
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, socklen_t(MemoryLayout<Int32>.size))
+        // A port left in TIME_WAIT by the previous run is free for the listener, which reuses it too.
+        var on: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in6()
         addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         addr.sin6_family = sa_family_t(AF_INET6)
