@@ -122,6 +122,65 @@ public struct PairingRateLimiter: Sendable {
     }
 }
 
+/// Per source address PAIR_START limit: after an attempt that did not succeed (wrong PIN, timeout,
+/// rejection, the headset leaving), the next PAIR_START from that address must wait `baseNs`,
+/// doubling with every further failure up to `maxNs`. A success clears the address. Addresses quiet
+/// for `forgetAfterNs` past their wait are forgotten, and at most `maxEntries` are kept.
+public struct PairingBackoff: Sendable {
+    public let baseNs: UInt64
+    public let maxNs: UInt64
+    public let forgetAfterNs: UInt64
+    public let maxEntries: Int
+    private struct Entry: Sendable {
+        var failures: Int
+        var notBeforeNs: UInt64
+    }
+    private var entries: [String: Entry] = [:]
+
+    public init(baseNs: UInt64 = DreamaConstants.pairingBackoffBaseNs, maxNs: UInt64 = DreamaConstants.pairingBackoffMaxNs,
+                forgetAfterNs: UInt64 = DreamaConstants.pairingFailureWindowNs, maxEntries: Int = 256) {
+        self.baseNs = baseNs; self.maxNs = max(baseNs, maxNs); self.forgetAfterNs = forgetAfterNs; self.maxEntries = maxEntries
+    }
+
+    /// Number of addresses currently remembered.
+    public var count: Int { entries.count }
+
+    /// The wait after `failures` consecutive failures.
+    public func delayNs(failures: Int) -> UInt64 {
+        guard failures > 0, baseNs > 0 else { return 0 }
+        var d = baseNs
+        for _ in 1..<failures {
+            if d >= maxNs / 2 { return maxNs }
+            d *= 2
+        }
+        return min(d, maxNs)
+    }
+
+    /// nil when `source` may start pairing now; otherwise seconds until it may (at least 1).
+    public func retryAfterSec(source: String, nowNs: UInt64) -> UInt16? {
+        guard let e = entries[source], nowNs < e.notBeforeNs else { return nil }
+        let sec = (e.notBeforeNs - nowNs + 999_999_999) / 1_000_000_000
+        return UInt16(min(UInt64(UInt16.max), max(1, sec)))
+    }
+
+    public mutating func recordFailure(source: String, nowNs: UInt64) {
+        prune(nowNs: nowNs)
+        var e = entries[source] ?? Entry(failures: 0, notBeforeNs: 0)
+        e.failures += 1
+        e.notBeforeNs = nowNs &+ delayNs(failures: e.failures)
+        entries[source] = e
+        if entries.count > maxEntries, let oldest = entries.min(by: { $0.value.notBeforeNs < $1.value.notBeforeNs })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+    }
+
+    public mutating func recordSuccess(source: String) { entries.removeValue(forKey: source) }
+
+    private mutating func prune(nowNs: UInt64) {
+        entries = entries.filter { nowNs < $0.value.notBeforeNs || nowNs.since($0.value.notBeforeNs) < forgetAfterNs }
+    }
+}
+
 /// What a pairing state machine wants done after handling an event.
 public struct PairingStep: Equatable {
     public enum Outcome: Equatable {
@@ -146,6 +205,11 @@ public struct PairingStep: Equatable {
 
 /// Mac-side pairing state machine for one PIN (one attempt). Strict order:
 /// COMMIT_C(i) → COMMIT_H(i) → REVEAL_C(i) → REVEAL_H(i) for i = 0…19, then PAIR_DONE → PAIR_RESULT(0).
+///
+/// Two deadlines keep a PIN from being held open: the first PAIR_COMMIT_C must arrive within
+/// `timeoutNs` of PAIR_START (the PIN's validity, sent in PAIR_READY), and the rounds and PAIR_DONE
+/// must finish within `roundsTimeoutNs` of that first commitment. Whatever ends the session, its PIN
+/// is never used again: the next attempt gets a new one.
 public final class HostPairingSession {
     private enum State: Equatable {
         case awaitingCommit(Int)
@@ -155,27 +219,35 @@ public final class HostPairingSession {
     }
 
     public let deviceName: String
-    public let expiresAtNs: UInt64
+    /// The current deadline: the PIN's validity until the first commitment, then the rounds' deadline.
+    public private(set) var expiresAtNs: UInt64
     public let fpC: Data
     public let fpH: Data
     private let pin: UInt32
+    private let timeoutNs: UInt64
+    private let roundsTimeoutNs: UInt64
     private let random: RandomSource
     private var state: State = .awaitingCommit(0)
     private var clientCommitment = Data()
     private var hostNonce = Data()
+    /// True once the first PAIR_COMMIT_C arrived (the PIN was entered and the rounds began).
+    public private(set) var roundsStarted = false
 
     public init(pin: UInt32, fpC: Data, fpH: Data, deviceName: String, nowNs: UInt64,
                 timeoutNs: UInt64 = UInt64(DreamaConstants.pinTimeoutSec) * 1_000_000_000,
+                roundsTimeoutNs: UInt64 = DreamaConstants.pairingRoundsTimeoutNs,
                 random: RandomSource = SecureRandomSource.shared) {
         self.pin = pin; self.fpC = fpC; self.fpH = fpH; self.deviceName = deviceName
+        self.timeoutNs = timeoutNs; self.roundsTimeoutNs = roundsTimeoutNs
         self.expiresAtNs = nowNs &+ timeoutNs; self.random = random
     }
 
     public var isFinished: Bool { state == .finished }
 
-    /// The PAIR_READY to send right after creating the session.
+    /// The PAIR_READY to send right after creating the session (`timeoutSec` = the PIN's validity).
     public var readyMessage: ControlMessage {
-        .pairReady(PairReady(digits: DreamaConstants.pinDigits, timeoutSec: DreamaConstants.pinTimeoutSec))
+        let sec = UInt16(clamping: max(1, (timeoutNs + 999_999_999) / 1_000_000_000))
+        return .pairReady(PairReady(digits: DreamaConstants.pinDigits, timeoutSec: sec))
     }
 
     private func finish(_ code: PairResultCode, close: Bool) -> PairingStep {
@@ -189,10 +261,11 @@ public final class HostPairingSession {
         return PairingStep(outcome: .protocolViolation(why), close: true)
     }
 
-    /// Timer: ends the session with result 2 after the PIN expired.
+    /// Timer: ends the session with result 2 after the PIN expired, or when the rounds stall (then
+    /// the connection is closed too: a real headset never stalls between rounds).
     public func tick(nowNs: UInt64) -> PairingStep? {
         guard state != .finished, nowNs >= expiresAtNs else { return nil }
-        return finish(.timeout, close: false)
+        return finish(.timeout, close: roundsStarted)
     }
 
     /// The user pressed "拒绝" on the Mac.
@@ -210,6 +283,10 @@ public final class HostPairingSession {
         switch (state, message) {
         case let (.awaitingCommit(i), .pairCommitC(c)):
             guard Int(c.round) == i, c.commitment.count == 32 else { return violation("commit round") }
+            if !roundsStarted {
+                roundsStarted = true
+                expiresAtNs = nowNs &+ roundsTimeoutNs
+            }
             clientCommitment = c.commitment
             hostNonce = random.bytes(PairingCrypto.nonceSize)
             let cb = PairingCrypto.commitment(role: .host, nonce: hostNonce, fpC: fpC, fpH: fpH, round: UInt8(i),

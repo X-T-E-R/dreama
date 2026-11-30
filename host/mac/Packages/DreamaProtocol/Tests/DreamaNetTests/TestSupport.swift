@@ -8,7 +8,10 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     private var _pins: [PairingRequest] = []
     private var _pairingEnded: [(PairingOutcome, PairedDevice?)] = []
     private var _startRequests: [StartStreamRequest] = []
+    private var _startGenerations: [UInt64] = []
+    private var _heldStarts: [(UInt64, (Result<StreamSetup, StreamStartError>) -> Void)] = []
     private var _stopped: [StopReason] = []
+    private var _stoppedGenerations: [UInt64] = []
     private var _paused: [Bool] = []
     private var _params: [StreamParams] = []
     private var _keyframeRequests = 0
@@ -19,12 +22,17 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
         width: 1920, height: 1080, fps: 60, initialBitrateKbps: 40_000, displayWidth: 3840, displayHeight: 2160,
         depthWidth: 512, depthHeight: 288, depthFps: 30, depthKind: 0, depthCodec: 1, audioConfig: Data([0x4f, 0x70])))
 
+    /// When set, START_STREAM requests wait until `releaseStart(generation:)`.
+    var holdStarts = false
+
     private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
 
     var pins: [PairingRequest] { locked { _pins } }
     var pairingEnded: [(PairingOutcome, PairedDevice?)] { locked { _pairingEnded } }
     var startRequests: [StartStreamRequest] { locked { _startRequests } }
+    var startGenerations: [UInt64] { locked { _startGenerations } }
     var stopped: [StopReason] { locked { _stopped } }
+    var stoppedGenerations: [UInt64] { locked { _stoppedGenerations } }
     var paused: [Bool] { locked { _paused } }
     var params: [StreamParams] { locked { _params } }
     var keyframeRequests: Int { locked { _keyframeRequests } }
@@ -40,13 +48,29 @@ final class RecordingDelegate: DreamaServerDelegate, @unchecked Sendable {
     func server(_ s: DreamaServer, pairingEnded outcome: PairingOutcome, device: PairedDevice?) {
         locked { _pairingEnded.append((outcome, device)) }
     }
-    func server(_ s: DreamaServer, startStream req: StartStreamRequest,
+    func server(_ s: DreamaServer, startStream req: StartStreamRequest, generation: UInt64,
                 respond: @escaping (Result<StreamSetup, StreamStartError>) -> Void) {
-        let r = locked { () -> Result<StreamSetup, StreamStartError> in _startRequests.append(req); return startResult }
+        let (r, hold) = locked { () -> (Result<StreamSetup, StreamStartError>, Bool) in
+            _startRequests.append(req)
+            _startGenerations.append(generation)
+            if holdStarts { _heldStarts.append((generation, respond)) }
+            return (startResult, holdStarts)
+        }
+        guard !hold else { return }
         // Respond from another thread, as a real capture pipeline would.
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.01) { respond(r) }
     }
-    func server(_ s: DreamaServer, streamStopped reason: StopReason) { locked { _stopped.append(reason) } }
+    /// Answers a held START_STREAM with `startResult`.
+    func releaseStart(generation: UInt64) {
+        let (respond, r) = locked { () -> (((Result<StreamSetup, StreamStartError>) -> Void)?, Result<StreamSetup, StreamStartError>) in
+            guard let i = _heldStarts.firstIndex(where: { $0.0 == generation }) else { return (nil, startResult) }
+            return (_heldStarts.remove(at: i).1, startResult)
+        }
+        respond?(r)
+    }
+    func server(_ s: DreamaServer, streamStopped reason: StopReason, generation: UInt64) {
+        locked { _stopped.append(reason); _stoppedGenerations.append(generation) }
+    }
     func server(_ s: DreamaServer, streamPaused paused: Bool) { locked { _paused.append(paused) } }
     func server(_ s: DreamaServer, paramsChanged p: StreamParams) { locked { _params.append(p) } }
     func serverKeyframeRequested(_ s: DreamaServer) { locked { _keyframeRequests += 1; _pendingKeyframe = true } }
@@ -76,10 +100,12 @@ func makeTempDirectory(_ name: String) throws -> URL {
     return url
 }
 
-func makeServer(_ dir: URL, delegate: RecordingDelegate, conditioner: LinkConditioner? = nil) throws -> DreamaServer {
+func makeServer(_ dir: URL, delegate: RecordingDelegate, conditioner: LinkConditioner? = nil,
+                limits: ServerLimits? = nil) throws -> DreamaServer {
     var cfg = ServerConfiguration(hostName: "Test Mac", hostVersion: "0.1.0-test", hostCaps: 0,
                                   stateDirectory: dir, controlPort: 0, advertise: false)
     cfg.linkConditioner = conditioner
+    if let limits { cfg.limits = limits }
     let s = try DreamaServer(configuration: cfg)
     s.delegate = delegate
     return s

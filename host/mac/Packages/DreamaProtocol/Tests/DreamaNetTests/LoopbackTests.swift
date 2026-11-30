@@ -192,7 +192,9 @@ final class LoopbackTests: XCTestCase {
 
     func testWrongPinThenRejectThenUnpairedStartIsRefused() async throws {
         let delegate = RecordingDelegate()
-        let server = try makeServer(try tempDir("host"), delegate: delegate)
+        var limits = ServerLimits()
+        limits.pairingBackoffBaseNs = 0 // the per-source backoff has its own test
+        let server = try makeServer(try tempDir("host"), delegate: delegate, limits: limits)
         try server.start()
         defer { server.stop() }
         let log = EventLog()
@@ -228,6 +230,7 @@ final class LoopbackTests: XCTestCase {
         }
         assertTrue(await eventually { delegate.pairingEnded.map(\.0) == [.wrongPin, .rejected] })
         XCTAssertEqual(delegate.pins.count, 2, "each attempt gets its own PIN")
+        XCTAssertNotEqual(delegate.pins[0].pin, delegate.pins[1].pin, "a failed PIN is never offered again")
 
         // An unpaired headset asking for a stream is dropped with BYE(2).
         do { _ = try await client.startStream(StartStreamRequest()); XCTFail("client refuses locally") } catch {

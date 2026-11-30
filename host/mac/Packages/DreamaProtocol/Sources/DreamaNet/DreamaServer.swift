@@ -39,11 +39,14 @@ public final class DreamaServer: @unchecked Sendable {
 
     private var peers: [Int: Peer] = [:]
     private var nextPeerId = 1
-    private var rejecting = 0
+    private let limits: ServerLimits
     private var rateLimiter = PairingRateLimiter()
+    private var backoff: PairingBackoff
+    /// PIN of the last attempt, so the next one is always different (memory only, never logged).
+    private var lastPin: UInt32?
     private var stream: ActiveStream?
-    private var pendingStart: (peerId: Int, token: Int)?
-    private var nextToken = 1
+    private var pendingStart: (peerId: Int, generation: UInt64)?
+    private var nextGeneration: UInt64 = 1
     private var status = HostStatusSnapshot()
     private var lastStatusSentNs: UInt64 = 0
 
@@ -55,6 +58,8 @@ public final class DreamaServer: @unchecked Sendable {
         let id: Int
         let conn: ControlConnection
         let createdNs: UInt64
+        /// Remote address (without port): the key of the per-source pairing backoff.
+        var source = ""
         var readyNs: UInt64?
         var lastRxNs: UInt64
         var fingerprint = Data()
@@ -69,6 +74,7 @@ public final class DreamaServer: @unchecked Sendable {
 
     private struct ActiveStream {
         var peerId: Int
+        var generation: UInt64
         var sessionId: UInt32
         var request: StartStreamRequest
         var media: HostMediaSession
@@ -78,6 +84,9 @@ public final class DreamaServer: @unchecked Sendable {
         self.configuration = configuration
         logger = configuration.logger
         clock = configuration.clock
+        limits = configuration.limits
+        backoff = PairingBackoff(baseNs: configuration.limits.pairingBackoffBaseNs,
+                                 maxNs: configuration.limits.pairingBackoffMaxNs)
         identity = try HostIdentity.loadOrCreate(stateDirectory: configuration.stateDirectory,
                                                  commonName: configuration.hostName, logger: logger)
         trustStore = try TrustStore(stateDirectory: configuration.stateDirectory)
@@ -273,23 +282,33 @@ public final class DreamaServer: @unchecked Sendable {
         queue.async { [self] in endStream(sendStop: reason, notify: reason) }
     }
 
+    /// Ends the stream of `generation` only (a pipeline reporting its own failure): a no-op when a
+    /// newer stream has replaced it. A start of that generation still pending is answered with
+    /// STOP_STREAM(`reason`) instead of STREAM_STARTED.
+    public func stopStream(reason: StopReason, generation: UInt64) {
+        queue.async { [self] in
+            if stream?.generation == generation {
+                endStream(sendStop: reason, notify: reason)
+            } else if let pending = pendingStart, pending.generation == generation {
+                pendingStart = nil
+                peers[pending.peerId]?.conn.send(.stopStream(reason))
+                logger.log(.info, "server", "stream start abandoned (\(reason))")
+            }
+        }
+    }
+
     // MARK: Connections
 
     private func accept(_ c: NWConnection) {
         let now = clock.nowNs()
         let id = nextPeerId
         nextPeerId += 1
+        // Unpaired connections (including those still in the TLS handshake) never take a paired
+        // headset's place: when their pool is full, the oldest one that is not pairing makes room.
+        guard makeRoomForUnpairedConnection() else { c.cancel(); return }
         let conn = ControlConnection(connection: c, queue: queue, id: id)
-        if peers.count >= DreamaConstants.maxControlConnections {
-            guard rejecting < DreamaConstants.maxControlConnections else { c.cancel(); return }
-            rejecting += 1
-            conn.onReady = { [weak conn] in conn?.sendByeAndClose(.tooManyConnections, "too many connections") }
-            conn.onClosed = { [weak self] _ in self?.rejecting -= 1 }
-            conn.start()
-            queue.asyncAfter(deadline: .now() + 5) { [weak conn] in conn?.close() }
-            return
-        }
         let peer = Peer(id: id, conn: conn, now: now)
+        peer.source = Self.sourceKey(c.endpoint)
         peers[id] = peer
         conn.onReady = { [weak self, weak peer] in
             guard let self, let peer else { return }
@@ -302,6 +321,12 @@ public final class DreamaServer: @unchecked Sendable {
             peer.fingerprint = TLSIdentity.fingerprint(ofDER: der)
             peer.fingerprintHex = Hex.encode(peer.fingerprint)
             self.logger.log(.info, "server", "connection \(id) fp=\(Fingerprint.short(peer.fingerprint))")
+            if self.isPaired(peer) {
+                let others = self.peers.values.filter { $0.id != peer.id && $0.readyNs != nil && self.isPaired($0) }.count
+                if others >= self.limits.maxPairedConnections {
+                    self.disconnect(peer, .tooManyConnections, "too many connections")
+                }
+            }
         }
         conn.onMessage = { [weak self, weak peer] m in
             guard let self, let peer else { return }
@@ -320,6 +345,34 @@ public final class DreamaServer: @unchecked Sendable {
         !p.fingerprintHex.isEmpty && trustStore.contains(fingerprintHex: p.fingerprintHex)
     }
 
+    /// Ensures a free place in the unpaired pool, closing the oldest unpaired connection that is not
+    /// pairing if needed. False when every unpaired connection is pairing (then refuse the new one).
+    private func makeRoomForUnpairedConnection() -> Bool {
+        let unpaired = peers.values.filter { !isPaired($0) }
+        guard unpaired.count >= limits.maxUnpairedConnections else { return true }
+        guard let victim = unpaired.filter({ $0.pairing == nil }).min(by: { $0.createdNs < $1.createdNs }) else {
+            return false
+        }
+        logger.log(.info, "server", "connection \(victim.id) closed to make room for a new connection")
+        if victim.readyNs == nil {
+            victim.conn.close(); peerClosed(victim.id)
+        } else {
+            disconnect(victim, .tooManyConnections, "too many connections")
+        }
+        return true
+    }
+
+    /// The remote address without the port (an IPv4-mapped IPv6 address as IPv4).
+    static func sourceKey(_ endpoint: NWEndpoint) -> String {
+        guard case let .hostPort(host, _) = endpoint else { return "\(endpoint)" }
+        switch host {
+        case let .ipv4(a): return "\(a)"
+        case let .ipv6(a): return a.asIPv4.map { "\($0)" } ?? "\(a)"
+        case let .name(n, _): return n
+        @unknown default: return "\(host)"
+        }
+    }
+
     private func disconnect(_ p: Peer, _ reason: ByeReason, _ message: String) {
         p.conn.sendByeAndClose(reason, message)
         peerClosed(p.id)
@@ -328,7 +381,11 @@ public final class DreamaServer: @unchecked Sendable {
     private func peerClosed(_ id: Int) {
         guard let p = peers.removeValue(forKey: id) else { return }
         if let s = p.pairing, !s.isFinished {
+            // The headset left mid-pairing (it may have failed to verify the Mac): the PIN is gone
+            // and the pairing slot is free right away; this counts as a failed attempt.
             s.cancel()
+            recordPairingFailure(p, now: clock.nowNs(), roundsStarted: s.roundsStarted)
+            logger.log(.info, "server", "pairing cancelled: connection \(id) closed")
             notifyPairingEnded(.cancelled, nil)
         }
         p.pairing = nil
@@ -343,22 +400,26 @@ public final class DreamaServer: @unchecked Sendable {
         let now = clock.nowNs()
         for p in Array(peers.values) {
             if p.readyNs == nil {
-                if now.since(p.createdNs) >= DreamaConstants.tlsHandshakeTimeoutNs {
+                if now.since(p.createdNs) >= limits.tlsHandshakeTimeoutNs {
                     logger.log(.info, "server", "connection \(p.id) TLS handshake timeout")
                     p.conn.close(); peerClosed(p.id)
                 }
                 continue
             }
-            if !p.helloDone, let r = p.readyNs, now.since(r) >= DreamaConstants.helloTimeoutNs {
+            if !p.helloDone, let r = p.readyNs, now.since(r) >= limits.helloTimeoutNs {
                 disconnect(p, .protocolError, "no HELLO")
                 continue
             }
-            if now.since(p.lastRxNs) >= DreamaConstants.controlIdleTimeoutNs {
+            if now.since(p.lastRxNs) >= limits.controlIdleTimeoutNs {
                 logger.log(.info, "server", "connection \(p.id) idle timeout")
                 disconnect(p, .normal, "control idle timeout")
                 continue
             }
             if let s = p.pairing, let step = s.tick(nowNs: now) { apply(step, peer: p) }
+            if peers[p.id] != nil, p.pairing == nil, now.since(p.createdNs) >= limits.unpairedLifetimeNs, !isPaired(p) {
+                logger.log(.info, "server", "connection \(p.id) unpaired time limit")
+                disconnect(p, .notPaired, "unpaired connection time limit")
+            }
         }
         if let st = stream, let p = peers[st.peerId], now.since(lastStatusSentNs) >= 1_000_000_000 {
             p.conn.send(.status(status))
@@ -460,56 +521,94 @@ public final class DreamaServer: @unchecked Sendable {
             p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: retry)))
             return
         }
+        if let retry = backoff.retryAfterSec(source: p.source, nowNs: now) {
+            logger.log(.info, "server", "pairing from connection \(p.id) backed off for \(retry) s")
+            p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: retry)))
+            return
+        }
         if let other = peers.values.first(where: { $0.pairing != nil }), let s = other.pairing {
             let left = UInt16(clamping: max(1, s.expiresAtNs.since(now) / 1_000_000_000))
             p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: left)))
             return
         }
-        let pin = PairingPIN.generate(random: configuration.random)
+        // A fresh PIN for every attempt, never the previous one: a peer that failed a round (or a
+        // headset that failed to verify the Mac) never gets to retry against the same PIN.
+        var pin = PairingPIN.generate(random: configuration.random)
+        while pin == lastPin { pin = PairingPIN.generate(random: configuration.random) }
+        lastPin = pin
         let session = HostPairingSession(pin: pin, fpC: p.fingerprint, fpH: identity.tls.fingerprint, deviceName: deviceName,
-                                         nowNs: now, random: configuration.random)
+                                         nowNs: now, timeoutNs: limits.pinTimeoutNs,
+                                         roundsTimeoutNs: limits.pairingRoundsTimeoutNs, random: configuration.random)
         p.pairing = session
         p.conn.send(session.readyMessage)
         logger.log(.info, "server", "pairing requested by fp=\(Fingerprint.short(p.fingerprint))")
         let req = PairingRequest(deviceName: deviceName, pin: PairingPIN.format(pin),
-                                 expiresAt: Date().addingTimeInterval(TimeInterval(DreamaConstants.pinTimeoutSec)),
+                                 expiresAt: Date().addingTimeInterval(TimeInterval(limits.pinTimeoutNs) / 1e9),
                                  deviceFingerprintPrefix: Fingerprint.short(p.fingerprint))
         notifyDelegate { $1.server($0, pairingRequested: req) }
     }
 
     private func apply(_ step: PairingStep, peer p: Peer) {
+        let now = clock.nowNs()
+        if step.outcome == .success {
+            finishPairing(p, success: step)
+            return
+        }
         for m in step.send { p.conn.send(m) }
         guard let outcome = step.outcome else { return }
-        let now = clock.nowNs()
-        let deviceName = p.pairing?.deviceName ?? p.deviceName
+        let roundsStarted = p.pairing?.roundsStarted ?? false
         p.pairing = nil
         switch outcome {
         case .success:
-            let device = PairedDevice(fingerprintHex: p.fingerprintHex, name: deviceName, pairedAt: Date())
-            do { try trustStore.add(device) } catch {
-                logger.log(.error, "server", "cannot save paired device: \(error.localizedDescription)")
-            }
-            logger.log(.info, "server", "paired fp=\(device.shortFingerprint)")
-            notifyPairingEnded(.paired, device)
+            break // handled above
         case let .failed(code):
             logger.log(.info, "server", "pairing ended: \(code)")
+            // A wrong PIN, or rounds that stalled, also count against the per-Mac limit.
+            recordPairingFailure(p, now: now, roundsStarted: code == .wrongPin || roundsStarted)
             switch code {
-            case .wrongPin:
-                rateLimiter.recordFailure(nowNs: now)
-                notifyPairingEnded(.wrongPin, nil)
+            case .wrongPin: notifyPairingEnded(.wrongPin, nil)
             case .timeout: notifyPairingEnded(.timedOut, nil)
             case .rejected: notifyPairingEnded(.rejected, nil)
             default: notifyPairingEnded(.cancelled, nil)
             }
             if step.close { disconnect(p, .normal, "pairing failed") }
         case let .protocolViolation(why):
-            rateLimiter.recordFailure(nowNs: now)
+            recordPairingFailure(p, now: now, roundsStarted: true)
             logger.log(.warning, "server", "pairing protocol violation: \(why)")
             notifyPairingEnded(.cancelled, nil)
             disconnect(p, .protocolError, "pairing protocol error")
         case .hostVerificationFailed:
             disconnect(p, .protocolError, "pairing failed")
         }
+    }
+
+    /// All rounds verified and PAIR_DONE received: save the headset, and only then report success.
+    /// If it cannot be saved the headset is not paired: PAIR_RESULT(3) and the connection ends.
+    private func finishPairing(_ p: Peer, success step: PairingStep) {
+        let deviceName = p.pairing?.deviceName ?? p.deviceName
+        p.pairing = nil
+        let device = PairedDevice(fingerprintHex: p.fingerprintHex, name: deviceName, pairedAt: Date())
+        do {
+            try trustStore.add(device)
+        } catch {
+            logger.log(.error, "server", "pairing failed: cannot save paired device fp=\(device.shortFingerprint): "
+                       + "\(error.localizedDescription)")
+            p.conn.send(.pairResult(PairResult(result: .busy, retryAfterSec: limits.saveFailedRetryAfterSec)))
+            notifyPairingEnded(.saveFailed, nil)
+            disconnect(p, .normal, "pairing failed")
+            return
+        }
+        for m in step.send { p.conn.send(m) }
+        backoff.recordSuccess(source: p.source)
+        logger.log(.info, "server", "paired fp=\(device.shortFingerprint)")
+        notifyPairingEnded(.paired, device)
+    }
+
+    /// An attempt that did not succeed: its source waits before the next PAIR_START. Attempts that
+    /// got as far as the commitment rounds also count against the per-Mac failure limit.
+    private func recordPairingFailure(_ p: Peer, now: UInt64, roundsStarted: Bool) {
+        backoff.recordFailure(source: p.source, nowNs: now)
+        if roundsStarted { rateLimiter.recordFailure(nowNs: now) }
     }
 
     private func notifyPairingEnded(_ o: PairingOutcome, _ d: PairedDevice?) {
@@ -519,6 +618,11 @@ public final class DreamaServer: @unchecked Sendable {
     // MARK: Streams
 
     private func startStream(_ req: StartStreamRequest, _ p: Peer) {
+        // A start still pending for another headset is superseded: that headset is told right away.
+        if let pending = pendingStart, pending.peerId != p.id, let old = peers[pending.peerId] {
+            old.conn.send(.stopStream(.replaced))
+            logger.log(.info, "server", "pending stream start of connection \(pending.peerId) replaced")
+        }
         if let st = stream {
             if st.peerId != p.id, let old = peers[st.peerId] {
                 old.conn.send(.stopStream(.replaced))
@@ -527,21 +631,24 @@ public final class DreamaServer: @unchecked Sendable {
                 endStream(sendStop: nil, notify: .normal)
             }
         }
-        let token = nextToken
-        nextToken += 1
+        let generation = nextGeneration
+        nextGeneration += 1
         let pid = p.id
-        pendingStart = (pid, token)
+        pendingStart = (pid, generation)
         notifyDelegate { server, d in
-            d.server(server, startStream: req) { [weak server] result in
-                server?.queue.async { server?.finishStart(result, req: req, peerId: pid, token: token) }
+            d.server(server, startStream: req, generation: generation) { [weak server] result in
+                server?.queue.async { server?.finishStart(result, req: req, peerId: pid, generation: generation) }
             }
         }
     }
 
-    private func finishStart(_ result: Result<StreamSetup, StreamStartError>, req: StartStreamRequest, peerId: Int, token: Int) {
-        guard let pending = pendingStart, pending.peerId == peerId, pending.token == token, let p = peers[peerId] else {
+    private func finishStart(_ result: Result<StreamSetup, StreamStartError>, req: StartStreamRequest, peerId: Int,
+                             generation: UInt64) {
+        guard let pending = pendingStart, pending.peerId == peerId, pending.generation == generation,
+              let p = peers[peerId] else {
             // Superseded or the headset left: tell the pipeline the stream it prepared is not running.
-            if case .success = result { notifyDelegate { $1.server($0, streamStopped: .normal) } }
+            // The generation lets it ignore this when a newer stream is already running.
+            if case .success = result { notifyDelegate { $1.server($0, streamStopped: .normal, generation: generation) } }
             return
         }
         pendingStart = nil
@@ -560,7 +667,7 @@ public final class DreamaServer: @unchecked Sendable {
                                              clock: clock, logger: logger, conditioner: configuration.linkConditioner)
                 m.callbacks = mediaCallbacks(sessionId: sid)
                 m.start()
-                stream = ActiveStream(peerId: peerId, sessionId: sid, request: req, media: m)
+                stream = ActiveStream(peerId: peerId, generation: generation, sessionId: sid, request: req, media: m)
                 mediaLock.lock(); media = m; mediaLock.unlock()
                 p.conn.send(.streamStarted(StreamStarted(sessionId: sid, udpPort: m.udpPort, mediaKey: key, setup: setup)))
                 p.conn.send(.status(status))
@@ -569,7 +676,7 @@ public final class DreamaServer: @unchecked Sendable {
             } catch {
                 logger.log(.error, "server", "cannot open media socket: \(error)")
                 p.conn.send(.stopStream(.encodeFailed))
-                notifyDelegate { $1.server($0, streamStopped: .encodeFailed) }
+                notifyDelegate { $1.server($0, streamStopped: .encodeFailed, generation: generation) }
             }
         }
     }
@@ -611,7 +718,8 @@ public final class DreamaServer: @unchecked Sendable {
         st.media.stop()
         if let r = sendStop, let p = peers[st.peerId] { p.conn.send(.stopStream(r)) }
         logger.log(.info, "server", "stream ended (\(notify))")
-        notifyDelegate { $1.server($0, streamStopped: notify) }
+        let generation = st.generation
+        notifyDelegate { $1.server($0, streamStopped: notify, generation: generation) }
     }
 
     private func notifyDelegate(_ body: @escaping (DreamaServer, DreamaServerDelegate) -> Void) {

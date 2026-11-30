@@ -20,12 +20,39 @@ public struct ServerConfiguration {
     public var linkConditioner: LinkConditioner?
     /// Randomness for PINs and pairing nonces (tests inject a deterministic source).
     public var random: RandomSource = SecureRandomSource.shared
+    /// Connection limits, timeouts and pairing limits (tests shorten them).
+    public var limits = ServerLimits()
 
     public init(hostName: String, hostVersion: String, hostCaps: UInt32, stateDirectory: URL,
                 controlPort: UInt16 = DreamaConstants.defaultControlPort, advertise: Bool = true) {
         self.hostName = hostName; self.hostVersion = hostVersion; self.hostCaps = hostCaps
         self.stateDirectory = stateDirectory; self.controlPort = controlPort; self.advertise = advertise
     }
+}
+
+/// Connection limits and timeouts of a `DreamaServer` (defaults from the spec).
+public struct ServerLimits: Sendable {
+    public var tlsHandshakeTimeoutNs = DreamaConstants.tlsHandshakeTimeoutNs
+    public var helloTimeoutNs = DreamaConstants.helloTimeoutNs
+    public var controlIdleTimeoutNs = DreamaConstants.controlIdleTimeoutNs
+    /// Control connections of paired headsets; one more is refused with BYE(5).
+    public var maxPairedConnections = DreamaConstants.maxControlConnections
+    /// Connections in the TLS handshake or not paired. When full, the oldest one that is not pairing
+    /// is closed (BYE(5)) to make room, so unpaired connections can never lock a paired headset out.
+    public var maxUnpairedConnections = DreamaConstants.maxUnpairedConnections
+    /// Lifetime of an unpaired connection that is not pairing (counted from accept).
+    public var unpairedLifetimeNs = DreamaConstants.unpairedLifetimeNs
+    /// PAIR_START → first PAIR_COMMIT_C (the PIN's validity).
+    public var pinTimeoutNs = UInt64(DreamaConstants.pinTimeoutSec) * 1_000_000_000
+    /// First PAIR_COMMIT_C → PAIR_DONE.
+    public var pairingRoundsTimeoutNs = DreamaConstants.pairingRoundsTimeoutNs
+    /// Per source address PAIR_START backoff after attempts that did not succeed (0 = off).
+    public var pairingBackoffBaseNs = DreamaConstants.pairingBackoffBaseNs
+    public var pairingBackoffMaxNs = DreamaConstants.pairingBackoffMaxNs
+    /// Retry hint sent with PAIR_RESULT(3) when the paired device could not be saved.
+    public var saveFailedRetryAfterSec: UInt16 = 30
+
+    public init() {}
 }
 
 /// A pairing attempt waiting for the user to read the PIN off the Mac.
@@ -45,6 +72,9 @@ public enum PairingOutcome: Equatable, Sendable {
     case rejected
     /// The headset disconnected or violated the protocol before finishing.
     case cancelled
+    /// Every round verified, but the Mac could not save the paired device; the headset was told
+    /// PAIR_RESULT(3) and is not paired.
+    case saveFailed
 }
 
 public enum StreamStartError: Error, Equatable, Sendable {
@@ -130,12 +160,15 @@ public protocol DreamaServerDelegate: AnyObject {
     /// label "dreama.server.delegate"), never on the caller's thread and never concurrently.
     func server(_ s: DreamaServer, pairingRequested r: PairingRequest)
     func server(_ s: DreamaServer, pairingEnded outcome: PairingOutcome, device: PairedDevice?)
-    /// Call `respond` exactly once, from any thread.
-    func server(_ s: DreamaServer, startStream req: StartStreamRequest,
+    /// Call `respond` exactly once, from any thread. `generation` identifies this stream (unique per
+    /// server, increasing); the matching `streamStopped` carries the same value.
+    func server(_ s: DreamaServer, startStream req: StartStreamRequest, generation: UInt64,
                 respond: @escaping (Result<StreamSetup, StreamStartError>) -> Void)
     /// Called for every end of a stream (headset stop, replacement, media timeout, disconnect, or
-    /// `stopStream(reason:)`). Disconnects report `.normal`.
-    func server(_ s: DreamaServer, streamStopped reason: StopReason)
+    /// `stopStream(reason:)`), and for a stream that was prepared but superseded or abandoned before
+    /// it started. Disconnects report `.normal`. Stop only the stream of this `generation`: a newer one
+    /// may already be starting.
+    func server(_ s: DreamaServer, streamStopped reason: StopReason, generation: UInt64)
     func server(_ s: DreamaServer, streamPaused paused: Bool)
     func server(_ s: DreamaServer, paramsChanged p: StreamParams)
     func serverKeyframeRequested(_ s: DreamaServer)

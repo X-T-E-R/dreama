@@ -34,8 +34,9 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         let bridge = HostServerBridge(server: server, service: service, pairingObserver: pairingObserver)
         server.delegate = bridge
         service.onStatus = { [weak bridge] status in bridge?.server.updateStatus(HostServerBridge.snapshot(status)) }
-        service.onStopRequest = { [weak bridge] reason in
-            bridge?.server.stopStream(reason: StopReason(rawValue: reason.rawValue))
+        service.onStopRequest = { [weak bridge] reason, generation in
+            // Only the stream that failed: a newer one may already have replaced it.
+            bridge?.server.stopStream(reason: StopReason(rawValue: reason.rawValue), generation: generation)
         }
         try server.start()
         server.updateStatus(snapshot(service.statusInfo()))
@@ -105,14 +106,14 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         DreamaLog.info("pairing ended: \(outcome)", category: "pairing")
     }
 
-    public func server(_ s: DreamaServer, startStream req: StartStreamRequest,
+    public func server(_ s: DreamaServer, startStream req: StartStreamRequest, generation: UInt64,
                        respond: @escaping (Result<StreamSetup, StreamStartError>) -> Void) {
         let request = StreamStartRequest(videoCodecs: req.videoCodecs, audioCodecs: req.audioCodecs, flags: req.flags,
                                          maxWidth: Int(req.maxWidth), maxHeight: Int(req.maxHeight), fps: Int(req.fps),
                                          maxBitrateKbps: req.maxBitrateKbps, displayId: req.displayId,
                                          depthWidth: Int(req.depthWidth), depthHeight: Int(req.depthHeight),
                                          depthFps: Int(req.depthFps), depthKind: req.depthKind, depthCodec: req.depthCodec)
-        service.startStream(request, deviceName: streamingDeviceName(), sink: self) { result in
+        service.startStream(request, generation: generation, deviceName: streamingDeviceName(), sink: self) { result in
             switch result {
             case .success(let setup): respond(.success(Self.setup(setup)))
             case .failure(let failure): respond(.failure(Self.startError(failure)))
@@ -120,9 +121,11 @@ public final class HostServerBridge: HostServerHandle, DreamaServerDelegate, Med
         }
     }
 
-    public func server(_ s: DreamaServer, streamStopped reason: StopReason) {
-        DreamaLog.info("stream ended by server: reason \(reason.rawValue)", category: "server")
-        service.stopStream() // also lifts every held key and button
+    public func server(_ s: DreamaServer, streamStopped reason: StopReason, generation: UInt64) {
+        DreamaLog.info("stream \(generation) ended by server: reason \(reason.rawValue)", category: "server")
+        // Only that stream (also lifts every held key and button): a superseded start reports its
+        // stop while the stream that replaced it may already be running.
+        service.stopStream(generation: generation)
     }
 
     public func server(_ s: DreamaServer, streamPaused paused: Bool) {

@@ -17,17 +17,30 @@ public enum DreamaConstants {
 
     public static let pinDigits: UInt8 = 6
     public static let pinRounds = 20
-    public static let pinTimeoutSec: UInt16 = 120
+    /// PAIR_START → first PAIR_COMMIT_C (the PIN's validity, PAIR_READY.timeoutSec).
+    public static let pinTimeoutSec: UInt16 = 60
+    /// First PAIR_COMMIT_C → PAIR_DONE: a real headset runs the 20 rounds in well under a second.
+    public static let pairingRoundsTimeoutNs: UInt64 = 10_000_000_000
     public static let pairingMaxFailures = 5
     public static let pairingFailureWindowNs: UInt64 = 600_000_000_000
     public static let pairingLockoutNs: UInt64 = 600_000_000_000
+    /// Per source address: after a pairing attempt that did not succeed, the next PAIR_START waits
+    /// 5 s, doubling with every further failure up to 10 minutes.
+    public static let pairingBackoffBaseNs: UInt64 = 5_000_000_000
+    public static let pairingBackoffMaxNs: UInt64 = 600_000_000_000
 
     public static let mediaPauseAfterNs: UInt64 = 3_000_000_000
     public static let mediaStopAfterNs: UInt64 = 13_000_000_000
     public static let controlIdleTimeoutNs: UInt64 = 10_000_000_000
     public static let tlsHandshakeTimeoutNs: UInt64 = 5_000_000_000
     public static let helloTimeoutNs: UInt64 = 5_000_000_000
+    /// Control connections of paired headsets.
     public static let maxControlConnections = 4
+    /// Connections still in the TLS handshake or not paired; when full, the oldest one that is not
+    /// pairing makes room for a new connection.
+    public static let maxUnpairedConnections = 8
+    /// An unpaired connection is closed after this long, unless a pairing on it is in progress.
+    public static let unpairedLifetimeNs: UInt64 = 30_000_000_000
 }
 
 public enum WireLimits {

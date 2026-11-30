@@ -157,8 +157,8 @@ public struct HelloAck: Equatable, Sendable {
 public struct PairReady: Equatable, Sendable {
     public static let minSize = 3
     public var digits: UInt8 = 6
-    public var timeoutSec: UInt16 = 120
-    public init(digits: UInt8 = 6, timeoutSec: UInt16 = 120) { self.digits = digits; self.timeoutSec = timeoutSec }
+    public var timeoutSec: UInt16 = DreamaConstants.pinTimeoutSec
+    public init(digits: UInt8 = 6, timeoutSec: UInt16 = DreamaConstants.pinTimeoutSec) { self.digits = digits; self.timeoutSec = timeoutSec }
 }
 
 public struct PairCommit: Equatable, Sendable {

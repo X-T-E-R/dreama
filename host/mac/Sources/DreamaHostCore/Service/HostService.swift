@@ -67,14 +67,16 @@ public final class HostService {
     public var onChange: (() -> Void)?
     /// STATUS to send (at least once a second while streaming, and on changes).
     public var onStatus: ((HostStatusInfo) -> Void)?
-    /// The service wants the stream ended (capture or encoder failure).
-    public var onStopRequest: ((StreamStopReason) -> Void)?
+    /// The service wants the stream of this generation ended (capture or encoder failure).
+    public var onStopRequest: ((StreamStopReason, UInt64) -> Void)?
 
     private let lock = NSLock()
     private let injector: InputInjector
     private var model: DepthModel?
     private var modelStateValue: ModelState = .notLoaded
     private var pipeline: StreamPipeline?
+    /// The server's generation of the running pipeline's stream.
+    private var pipelineGeneration: UInt64?
     private var source: CaptureSource?
     private var streamInfoValue: StreamInfo?
     private var wantsInput = false
@@ -190,16 +192,17 @@ public final class HostService {
     public var isStreaming: Bool { lock.withLock { pipeline != nil } }
 
     /// Decides the stream setup, builds and starts the pipeline, and answers. Replaces a running
-    /// stream (the server has already told the old headset).
-    public func startStream(_ request: StreamStartRequest, deviceName: String, sink: MediaSink,
+    /// stream (the server has already told the old headset). `generation` is the server's id of this
+    /// stream: `stopStream(generation:)` with an older one leaves this stream running.
+    public func startStream(_ request: StreamStartRequest, generation: UInt64 = 0, deviceName: String, sink: MediaSink,
                             respond: @escaping (Result<StreamSetupInfo, StreamStartFailure>) -> Void) {
         startQueue.async { [weak self] in
             guard let self else { return }
-            respond(self.startStreamNow(request, deviceName: deviceName, sink: sink))
+            respond(self.startStreamNow(request, generation: generation, deviceName: deviceName, sink: sink))
         }
     }
 
-    func startStreamNow(_ request: StreamStartRequest, deviceName: String,
+    func startStreamNow(_ request: StreamStartRequest, generation: UInt64 = 0, deviceName: String,
                         sink: MediaSink) -> Result<StreamSetupInfo, StreamStartFailure> {
         stopStream()
         guard request.maxWidth >= 16, request.maxHeight >= 16, request.fps > 0 else {
@@ -258,13 +261,14 @@ public final class HostService {
             case .capture: reason = .captureFailed
             case .encoder: reason = .encoderFailed
             }
-            self.stopStream()
-            self.onStopRequest?(reason)
+            self.stopStream(generation: generation)
+            self.onStopRequest?(reason, generation)
         }
         let info = StreamInfo(deviceName: deviceName, width: size.width, height: size.height, fps: fps,
                               videoCodec: pipeline.videoCodec, depthRequested: depth != nil, aligned: request.aligned)
         lock.withLock {
             self.pipeline = pipeline
+            self.pipelineGeneration = generation
             self.source = source
             self.streamInfoValue = info
             self.wantsInput = request.wantsInput
@@ -294,18 +298,24 @@ public final class HostService {
     }
 
     /// Stops the current stream (server reported it stopped, or the service ended it), releases
-    /// held input.
-    public func stopStream() {
+    /// held input. With a `generation`, only the stream of that generation: a stale stop (for a
+    /// stream that a newer one has already replaced) is a no-op.
+    public func stopStream(generation: UInt64? = nil) {
         let pipeline: StreamPipeline? = lock.withLock {
+            if let generation, generation != pipelineGeneration { return nil }
             defer {
                 self.pipeline = nil
+                self.pipelineGeneration = nil
                 self.source = nil
                 self.streamInfoValue = nil
                 self.wantsInput = false
             }
             return self.pipeline
         }
-        guard let pipeline else { return }
+        guard let pipeline else {
+            if let generation { DreamaLog.debug("stop of stream \(generation) ignored: not running", category: "service") }
+            return
+        }
         // lift held keys and buttons first: stopping the pipeline can take a while
         injector.releaseAll()
         pipeline.onFailure = nil

@@ -75,7 +75,7 @@ final class PairingTests: XCTestCase {
             XCTAssertEqual(t.hostMessages.last, .pairResult(PairResult(result: .success)))
             XCTAssertTrue(h.isFinished)
         }
-        XCTAssertEqual(session(pin: 1).readyMessage, .pairReady(PairReady(digits: 6, timeoutSec: 120)))
+        XCTAssertEqual(session(pin: 1).readyMessage, .pairReady(PairReady(digits: 6, timeoutSec: 60)))
     }
 
     func testWrongPinFailsAtFirstDifferingBit() {
@@ -189,16 +189,16 @@ final class PairingTests: XCTestCase {
 
     func testTimeoutRejectAndSingleUse() {
         let h = session(pin: 111_111)
-        XCTAssertEqual(h.expiresAtNs, t0 + 120_000_000_000)
-        XCTAssertNil(h.tick(nowNs: t0 + 119_999_999_999))
-        let timeout = h.tick(nowNs: t0 + 120_000_000_000)
+        XCTAssertEqual(h.expiresAtNs, t0 + 60_000_000_000)
+        XCTAssertNil(h.tick(nowNs: t0 + 59_999_999_999))
+        let timeout = h.tick(nowNs: t0 + 60_000_000_000)
         XCTAssertEqual(timeout?.outcome, .failed(.timeout))
         XCTAssertEqual(timeout?.send, [.pairResult(PairResult(result: .timeout))])
         XCTAssertNil(h.tick(nowNs: t0 + 200_000_000_000), "reported once")
 
         // A message arriving after expiry also ends with result 2.
         let h2 = session(pin: 111_111)
-        XCTAssertEqual(h2.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0 + 121_000_000_000).outcome,
+        XCTAssertEqual(h2.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0 + 61_000_000_000).outcome,
                        .failed(.timeout))
 
         let h3 = session(pin: 111_111)
@@ -211,6 +211,76 @@ final class PairingTests: XCTestCase {
         let again = run(host: h4, client: client(seed: 99), pin: 222_222)
         guard case .protocolViolation? = again.host else { return XCTFail("reuse must be refused") }
         XCTAssertNotEqual(again.client, .success)
+    }
+
+    /// The PIN is valid until the first commitment only; from then on the rounds have their own short
+    /// deadline, and a stall there also closes the connection.
+    func testFirstCommitAndRoundsDeadlines() {
+        let s = UInt64(1_000_000_000)
+        func make() -> HostPairingSession {
+            HostPairingSession(pin: 123_456, fpC: fpC, fpH: fpH, deviceName: "PICO 4", nowNs: t0,
+                               timeoutNs: 2 * s + 1, roundsTimeoutNs: s, random: DeterministicRandom(seed: 3))
+        }
+        XCTAssertEqual(make().readyMessage, .pairReady(PairReady(digits: 6, timeoutSec: 3)), "rounded up")
+
+        // No commitment: the PIN expires; the connection stays (result 2 only).
+        let idle = make()
+        XCTAssertNil(idle.tick(nowNs: t0 + 2 * s))
+        let expired = idle.tick(nowNs: t0 + 2 * s + 1)
+        XCTAssertEqual(expired?.outcome, .failed(.timeout))
+        XCTAssertEqual(expired?.close, false)
+        XCTAssertFalse(idle.roundsStarted)
+
+        // The first commitment moves the deadline to the rounds' deadline.
+        let h = make()
+        let first = h.handle(.pairCommitC(PairCommit(round: 0, commitment: Data(count: 32))), nowNs: t0 + 2 * s)
+        XCTAssertEqual(first.send.count, 1)
+        XCTAssertTrue(h.roundsStarted)
+        XCTAssertEqual(h.expiresAtNs, t0 + 3 * s)
+        XCTAssertNil(h.tick(nowNs: t0 + 3 * s - 1))
+        let stalled = h.tick(nowNs: t0 + 3 * s)
+        XCTAssertEqual(stalled?.outcome, .failed(.timeout))
+        XCTAssertEqual(stalled?.send, [.pairResult(PairResult(result: .timeout))])
+        XCTAssertEqual(stalled?.close, true, "stalled rounds close the connection")
+
+        // Rounds finishing in time succeed even after the PIN's own validity has passed.
+        let ok = HostPairingSession(pin: 654_321, fpC: fpC, fpH: fpH, deviceName: "PICO 4", nowNs: t0,
+                                    timeoutNs: 2 * s, roundsTimeoutNs: s, random: DeterministicRandom(seed: 4))
+        XCTAssertEqual(run(host: ok, client: client(), pin: 654_321, nowNs: t0 + 2 * s - 1).host, .success)
+    }
+
+    func testPairingBackoffGrowsPerSourceAndResetsOnSuccess() {
+        let s = UInt64(1_000_000_000)
+        var b = PairingBackoff(baseNs: 5 * s, maxNs: 40 * s)
+        XCTAssertNil(b.retryAfterSec(source: "10.0.0.2", nowNs: t0))
+        var t = t0
+        for expected: UInt16 in [5, 10, 20, 40, 40] {
+            b.recordFailure(source: "10.0.0.2", nowNs: t)
+            XCTAssertEqual(b.retryAfterSec(source: "10.0.0.2", nowNs: t), expected)
+            XCTAssertEqual(b.retryAfterSec(source: "10.0.0.2", nowNs: t + UInt64(expected) * s - s / 2), 1, "rounded up")
+            XCTAssertNil(b.retryAfterSec(source: "10.0.0.2", nowNs: t + UInt64(expected) * s))
+            XCTAssertNil(b.retryAfterSec(source: "10.0.0.3", nowNs: t), "other sources are not affected")
+            t += UInt64(expected) * s
+        }
+        b.recordSuccess(source: "10.0.0.2")
+        b.recordFailure(source: "10.0.0.2", nowNs: t)
+        XCTAssertEqual(b.retryAfterSec(source: "10.0.0.2", nowNs: t), 5, "a success starts over")
+        XCTAssertEqual(b.delayNs(failures: 1000), 40 * s, "no overflow")
+
+        // Quiet sources are forgotten, and the table is bounded.
+        var small = PairingBackoff(baseNs: s, maxNs: 2 * s, forgetAfterNs: 10 * s, maxEntries: 2)
+        small.recordFailure(source: "a", nowNs: t0)
+        small.recordFailure(source: "b", nowNs: t0 + 1)
+        small.recordFailure(source: "c", nowNs: t0 + 2)
+        XCTAssertEqual(small.count, 2)
+        XCTAssertNil(small.retryAfterSec(source: "a", nowNs: t0 + 2), "the oldest entry was dropped")
+        small.recordFailure(source: "d", nowNs: t0 + 20 * s)
+        XCTAssertEqual(small.count, 1)
+
+        // Base 0 turns it off.
+        var off = PairingBackoff(baseNs: 0, maxNs: 0)
+        off.recordFailure(source: "x", nowNs: t0)
+        XCTAssertNil(off.retryAfterSec(source: "x", nowNs: t0))
     }
 
     func testRateLimiterLocksAfterFiveFailuresInTenMinutes() {
