@@ -661,6 +661,9 @@ typedef struct XrCtx {
     XrSwapchainImageOpenGLESKHR* transportImages;
     int transportHasContent;
     int transportVisible;
+    // Java holds the bar up whatever else is (an error card, a pause), so
+    // round the viewer it does not give way to the palette
+    int transportForced;
     int localMedia;
 
     // 0 off, 1 normal, 2 quality, compositor sharpening on the screen layers
@@ -1909,6 +1912,20 @@ typedef struct XrCtx {
     // Local playback outside a room, world locked, holds the head's distance here instead, once a
     // frame from screenViewDist (screenViewDistStep): it does not follow the head's sway.
     float screenPlacedDistM;
+    // The local screen's nominal width (screenNominalWidthFor; 0 for none, the width it shows):
+    // what the palette's size, the 巨幕 preset and the stick's size axis last set, kept through
+    // distance changes so a round trip comes back to the angle it left. Set by the screen
+    // adjust's results, the palette's commands and a corner resize (the width it drags to).
+    float screenNominalW;
+    // The one Java sent from the save, still to be checked against the screen as it was put
+    // back (screenNominalWidthForPlacement), once it is placed and out of a room
+    int screenNominalCheckPending;
+    // A local corner resize that has not been saved yet: its last angle and distance, saved as
+    // a screen adjust is (IN_ADJUST_SAVED) once the grab lets go
+    int resizeSavePending;
+    float resizeFovDeg;
+    float resizeDistM;
+    float resizeNominalW;
     ScreenViewDist screenViewDist;
     // Where the screen was put, as a distance (screenSetDistRead: the stick's own distance
     // while the screen sits where it left it, else the origin's), once a frame; what the
@@ -2099,6 +2116,7 @@ typedef struct XrCtx {
         float screenFovDeg;
         float screenDistM;
         float screenCurve;
+        float screenNominalW; // the palette's nominal width with them (0: the width they make)
         // The palette's 巨幕 preset: on places the screen far, wide, raised and facing the
         // viewer at these dimensions; off puts back what it replaced, at these (the previous)
         int hasScreenGiant;
@@ -2106,6 +2124,10 @@ typedef struct XrCtx {
         float giantFovDeg;
         float giantDistM;
         float giantCurve;
+        float giantNominalW;
+        // The nominal width stored with the local placement, sent once at the start
+        int hasNominalW;
+        float nominalW;
         // When each of the two screen commands was queued (localScreenCmdSeq), so a batch
         // holding both runs them in that order and the later one's numbers stand
         uint32_t screenDimsSeq;

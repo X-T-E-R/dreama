@@ -26,6 +26,8 @@ class PaletteDrainedInput {
     @JvmField var screenDimsSaved: Boolean = false
     @JvmField var savedFovDeg: Float = 0f
     @JvmField var savedDistM: Float = 0f
+    // The nominal width saved with them (metres; 0 for none: the width they show)
+    @JvmField var savedNominalWidthM: Float = 0f
 }
 
 /**
@@ -37,7 +39,7 @@ class PaletteDrainedInput {
  */
 fun applyDrainedPaletteInput(palette: PaletteController, d: PaletteDrainedInput): PaletteActionResult? {
     if (d.screenDimsSaved) {
-        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM)
+        palette.syncExternalScreen(d.savedFovDeg, d.savedDistM, d.savedNominalWidthM)
     }
     if (!d.inputFresh) {
         return null
@@ -88,16 +90,20 @@ class PaletteInputMailbox {
     private val pendingPageSteps = AtomicInteger(0)
     private val continuousDirty = AtomicBoolean(false)
     private val drainScheduled = AtomicBoolean(false)
-    // The screen adjust's last saved size and distance not yet drained, or NO_DIMS
+    // The last saved screen size not yet drained, or NO_DIMS: a stick adjust's or a corner
+    // resize's, its angle, distance and nominal width packed into the one long (packSaved), so a
+    // drain never pairs one save's dimensions with another's width
     private val pendingSavedDims = AtomicLong(NO_DIMS)
 
     /**
-     * Called on the XR render thread when a screen adjust is saved, before that frame's palette
-     * input is offered: whatever drain sees the input sees these with it, and applies them first.
+     * Called on the XR render thread when a screen adjust or a corner resize is saved, before
+     * that frame's palette input is offered: whatever drain sees the input sees these with it,
+     * and applies them first.
      * Returns `true` iff the caller should post its drain Runnable to the worker.
      */
-    fun offerSavedScreenDims(fovDeg: Float, distM: Float): Boolean {
-        pendingSavedDims.set(packCoords(fovDeg, distM))
+    @JvmOverloads
+    fun offerSavedScreenDims(fovDeg: Float, distM: Float, nominalWidthM: Float = 0f): Boolean {
+        pendingSavedDims.set(packSaved(fovDeg, distM, nominalWidthM))
         return drainScheduled.compareAndSet(false, true)
     }
 
@@ -184,8 +190,9 @@ class PaletteInputMailbox {
         }
         out.screenDimsSaved = hasDims
         if (hasDims) {
-            out.savedFovDeg = unpackX(dims)
-            out.savedDistM = unpackY(dims)
+            out.savedFovDeg = unpackFov(dims)
+            out.savedDistM = unpackDist(dims)
+            out.savedNominalWidthM = unpackNominal(dims)
         }
         out.inputFresh = hasInput
         if (!hasInput) {
@@ -249,8 +256,32 @@ class PaletteInputMailbox {
     }
 
     companion object {
-        // Both halves NaN: never a size or distance the native side saves
-        private val NO_DIMS: Long = packCoords(Float.NaN, Float.NaN)
+        // A save packs into the low 56 bits, so all ones is never one
+        private const val NO_DIMS: Long = -1L
+
+        // Size in thousandths of a degree (17 bits), distance in millimetres (17 bits), nominal
+        // width in tenths of a millimetre (22 bits, 0 for none): finer than the native side saves
+        private const val FOV_SCALE = 1000f
+        private const val DIST_SCALE = 1000f
+        private const val NOMINAL_SCALE = 10000f
+        private const val MASK17 = 0x1FFFFL
+        private const val MASK22 = 0x3FFFFFL
+
+        private fun quantize(v: Float, scale: Float, mask: Long): Long {
+            if (!v.isFinite() || v <= 0f) return 0L
+            return Math.round(v.toDouble() * scale).coerceIn(0L, mask)
+        }
+
+        private fun packSaved(fovDeg: Float, distM: Float, nominalWidthM: Float): Long =
+            (quantize(fovDeg, FOV_SCALE, MASK17) shl 39) or
+                (quantize(distM, DIST_SCALE, MASK17) shl 22) or
+                quantize(nominalWidthM, NOMINAL_SCALE, MASK22)
+
+        private fun unpackFov(packed: Long): Float = ((packed ushr 39) and MASK17) / FOV_SCALE
+
+        private fun unpackDist(packed: Long): Float = ((packed ushr 22) and MASK17) / DIST_SCALE
+
+        private fun unpackNominal(packed: Long): Float = (packed and MASK22) / NOMINAL_SCALE
 
         private fun packCoords(x: Float, y: Float): Long {
             val hi = java.lang.Float.floatToRawIntBits(x).toLong() shl 32

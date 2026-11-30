@@ -7,6 +7,7 @@
 #include "check.h"
 #include "xr_palette.h"
 #include "xr_screen_ctrl.h"
+#include "xr_immersive_math.h"
 #include <math.h>
 #include <string.h>
 
@@ -2430,6 +2431,420 @@ static void testPaletteStaysInFrontOfNearScreen(void) {
     CHECK_NEAR(paletteWidthM(&st), PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT, 1e-6f);
 }
 
+// The ray from the eyes through the point (u, v) of the palette as shown
+static XrPosef aimAtPalette(XrPosef palettePose, const PaletteState* st, float u, float v) {
+    Vec3 eye = { 0.0f, 0.0f, 0.0f };
+    Vec3 at = screenPoint(u, v, palettePose, paletteWidthM(st), paletteHeightM(st), 0.0f, 0);
+    return aimToward(eye, vecSub(at, eye));
+}
+
+// Round the viewer with a controller the palette opens pinned 2 m out, grown
+// 4 times so it covers the angle it does at half a metre, every hit test going
+// by the size drawn; the fingers keep it at half a metre; it grows and shrinks
+// on the way between the hand and the pin; and a far pin is not reused flat
+static void testPaletteFarPin(void) {
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
+    const float ownW = PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT;
+    PaletteState st;
+
+    // Flat (no far distance): half a metre, its own size, as ever
+    paletteInit(&st);
+    CHECK(st.farPinDistM == 0.0f);
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    CHECK(st.pinFar == 0);
+
+    // A controller, round the viewer
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    CHECK(st.open && st.pinned && st.pinFar);
+    float d = distFromOrigin(st.pinnedPose);
+    CHECK_NEAR(d, IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(st.pinScale, IMMERSIVE_PALETTE_PIN_DIST_M / PALETTE_PIN_DIST_M, 1e-5f);
+    // The same angle as at half a metre (before, the size was held to 1 and
+    // above it the palette was a quarter the size to the eye)
+    CHECK_NEAR(paletteWidthM(&st) / d, ownW / PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteHeightM(&st) / d,
+               PALETTE_H_M * PALETTE_MOUNT_SCALE_DEFAULT / PALETTE_PIN_DIST_M, 1e-4f);
+    // The same 20 degrees under the gaze
+    CHECK_NEAR(paletteGazeAngleDeg(st.pinnedPose, head), PALETTE_PIN_DROP_DEG, 0.05f);
+    // Pointed at: the edges are where the drawn palette's are
+    PaletteHit hit;
+    XrPosef inside = aimAtPalette(st.pinnedPose, &st, 0.97f, 0.5f);
+    paletteRayHit(&st, st.pinnedPose, inside, 0, &hit);
+    CHECK(hit.zone != PALETTE_HIT_NONE);
+    CHECK_NEAR(hit.u, 0.97f, 2e-3f);
+    CHECK_NEAR(hit.v, 0.5f, 2e-3f);
+    XrPosef outside = aimAtPalette(st.pinnedPose, &st, 1.03f, 0.5f);
+    paletteRayHit(&st, st.pinnedPose, outside, 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+    XrPosef below = aimAtPalette(st.pinnedPose, &st, 0.5f, 1.03f);
+    paletteRayHit(&st, st.pinnedPose, below, 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+    // Opened again where it is: it closes, keeping what it was
+    paletteOpenFromBar(&st, head, 0, MS(2000));
+    CHECK(st.open == 0);
+    CHECK(st.pinFar == 1);
+    CHECK_NEAR(st.pinScale, 4.0f, 1e-5f);
+
+    // The fingers, round the viewer: half a metre still, within their reach
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 1, MS(1000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    CHECK(st.pinFar == 0);
+    paletteClose(&st, MS(1100));
+    paletteOpenFromMenu(&st, head, head, 0, 1, MS(1200));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+
+    // Kept in front of a panel a debug build brought in to its nearest
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_MIN_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK(distFromOrigin(st.pinnedPose) < IMMERSIVE_PANEL_DIST_MIN_M);
+
+    // Sent from the hand to the pin: it grows on the way, from its own size
+    // to 4 times, never past, rather than at the hand at once
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    st.open = 1;
+    st.pinned = 0;
+    st.poseValid = 1;
+    st.currentPose = identityPose(0.0f, -0.2f, -0.35f);
+    paletteOpenFromBar(&st, head, 0, MS(3000));
+    CHECK(st.pinned && st.animMode == PALETTE_ANIM_TO_PINNED);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    XrPosef grip = identityPose(0.0f, -0.25f, -0.4f);
+    PaletteRenderPose rp;
+    float prevW = paletteWidthM(&st);
+    for (int i = 1; i <= 12; i++) {
+        paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(3000 + i * 20), 1, &rp);
+        float w = paletteWidthM(&st);
+        CHECK(w >= prevW - 1e-6f);
+        CHECK(w <= ownW * 4.0f + 1e-5f);
+        prevW = w;
+    }
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    CHECK_NEAR(paletteWidthM(&st), ownW * 4.0f, 1e-5f);
+    // Half way through the flight it was neither size
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    st.open = 1;
+    st.poseValid = 1;
+    st.currentPose = identityPose(0.0f, -0.2f, -0.35f);
+    paletteOpenFromBar(&st, head, 0, MS(3000));
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(3100), 1, &rp);
+    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED);
+    CHECK(paletteWidthM(&st) > ownW * 1.5f && paletteWidthM(&st) < ownW * 4.0f);
+
+    // Back to the hand: from 4 times down to its own on the way
+    paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(3300), 1, &rp);
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    paletteTogglePin(&st, headPos, 0, MS(4000));
+    CHECK(st.pinned == 0 && st.animMode == PALETTE_ANIM_TO_HAND);
+    CHECK_NEAR(paletteWidthM(&st), ownW * 4.0f, 1e-5f);
+    prevW = paletteWidthM(&st);
+    for (int i = 1; i <= 12; i++) {
+        paletteStepPoseAndFade(&st, head, grip, 1, 1, 0, 0, 0.016f, MS(4000 + i * 20), 1, &rp);
+        float w = paletteWidthM(&st);
+        CHECK(w <= prevW + 1e-6f);
+        CHECK(w >= ownW - 1e-6f);
+        prevW = w;
+    }
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    // Taken off the hand where it is: pinned at its own size, not a far pin
+    paletteTogglePin(&st, headPos, 0, MS(5000));
+    CHECK(st.pinned && st.pinFar == 0);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+
+    // A far pin reopened round the viewer is reused where it was, its size
+    // kept; once the picture is flat it is not, and opens at half a metre
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromMenu(&st, head, head, 0, 0, MS(6000));
+    CHECK(st.pinned && st.pinFar);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    paletteClose(&st, MS(6100));
+    paletteOpenFromMenu(&st, head, head, 0, 0, MS(6200));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteWidthM(&st), ownW * 4.0f, 1e-5f);
+    paletteClose(&st, MS(6300));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 0.0f;
+    paletteOpenFromMenu(&st, head, head, 0, 0, MS(6400));
+    CHECK(st.pinned && st.pinFar == 0);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+}
+
+static Vec3 vecScale(Vec3 v, float k) {
+    Vec3 r = { v.x * k, v.y * k, v.z * k };
+    return r;
+}
+
+// The aim that puts a dragged palette at pos, the drag's offset from its start
+static XrPosef dragAimFor(const PaletteState* st, Vec3 pos) {
+    Vec3 offset = { st->dragStartPose.position.x - st->dragStartAim.position.x,
+                    st->dragStartPose.position.y - st->dragStartAim.position.y,
+                    st->dragStartPose.position.z - st->dragStartAim.position.z };
+    XrPosef aim = st->dragStartAim;
+    aim.position.x = pos.x - offset.x;
+    aim.position.y = pos.y - offset.y;
+    aim.position.z = pos.z - offset.z;
+    return aim;
+}
+
+// Dragged, a palette pinned 2 m out keeps the angle it covers: brought in to
+// the eyes it is its own size, not 4 times it; taken back out it grows again,
+// up to what it had; left near it is an ordinary pin. One pinned off the hand
+// keeps its own size wherever it goes, as ever.
+static void testPaletteFarPinDrag(void) {
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
+    const float ownW = PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT;
+    PaletteState st;
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    CHECK(st.pinFar && st.pinScale > 3.99f);
+    Vec3 start = { st.pinnedPose.position.x, st.pinnedPose.position.y,
+                   st.pinnedPose.position.z };
+
+    paletteStartDrag(&st, identityPose(0.1f, -0.3f, -0.4f), headPos, 1, MS(1100));
+    CHECK(st.dragging);
+    CHECK_NEAR(st.dragStartScale, 4.0f, 1e-5f);
+    // Along the line to the eyes, from 2 m in to 0.3: the angle held to 0.5 m,
+    // its own size nearer than that
+    float prevW = paletteWidthM(&st);
+    for (int i = 0; i <= 17; i++) {
+        float d = 2.0f - 0.1f * (float)i;
+        Vec3 pos = vecScale(start, d / IMMERSIVE_PALETTE_PIN_DIST_M);
+        paletteStepDrag(&st, dragAimFor(&st, pos), headPos);
+        float got = distFromOrigin(st.pinnedPose);
+        CHECK_NEAR(got, d, 1e-3f);
+        float w = paletteWidthM(&st);
+        CHECK(w <= prevW + 1e-6f);
+        if (d >= PALETTE_PIN_DIST_M) {
+            CHECK_NEAR(w / got, ownW / PALETTE_PIN_DIST_M, 1e-3f);
+        }
+        else {
+            CHECK_NEAR(w, ownW, 1e-6f);
+        }
+        prevW = w;
+    }
+    // At the eyes it is its own size, and the edges are where it is drawn
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    PaletteHit hit;
+    paletteRayHit(&st, st.pinnedPose, aimAtPalette(st.pinnedPose, &st, 0.97f, 0.5f), 0, &hit);
+    CHECK(hit.zone != PALETTE_HIT_NONE);
+    paletteRayHit(&st, st.pinnedPose, aimAtPalette(st.pinnedPose, &st, 1.03f, 0.5f), 0, &hit);
+    CHECK(hit.zone == PALETTE_HIT_NONE);
+    // Back out to 1.5 m and past 2: grows again, to no more than it had
+    paletteStepDrag(&st, dragAimFor(&st, vecScale(start, 0.75f)), headPos);
+    CHECK_NEAR(paletteWidthM(&st), ownW * 3.0f, 1e-4f);
+    paletteStepDrag(&st, dragAimFor(&st, vecScale(start, 1.5f)), headPos);
+    CHECK_NEAR(paletteWidthM(&st), ownW * 4.0f, 1e-5f);
+    // Let go at 1.2 m: still a far pin, at the size it was left at
+    paletteStepDrag(&st, dragAimFor(&st, vecScale(start, 0.6f)), headPos);
+    paletteEndDrag(&st);
+    CHECK(st.dragging == 0 && st.pinFar == 1);
+    CHECK_NEAR(st.pinScale, 2.4f, 1e-4f);
+    // Taken again from there it grows back only as far as 2.4
+    paletteStartDrag(&st, identityPose(0.0f, -0.3f, -0.4f), headPos, 0, MS(1200));
+    CHECK_NEAR(st.dragStartScale, 2.4f, 1e-4f);
+    paletteStepDrag(&st, dragAimFor(&st, vecScale(start, 1.0f)), headPos);
+    CHECK_NEAR(st.pinScale, 2.4f, 1e-4f);
+    // Let go at the eyes: an ordinary pin at its own size
+    paletteStepDrag(&st, dragAimFor(&st, vecScale(start, 0.15f)), headPos);
+    paletteEndDrag(&st);
+    CHECK(st.pinFar == 0);
+    CHECK_NEAR(st.pinScale, 1.0f, 1e-6f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    // Which a drag back out no longer grows
+    paletteStartDrag(&st, identityPose(0.0f, -0.3f, -0.4f), headPos, 1, MS(1300));
+    paletteStepDrag(&st, dragAimFor(&st, start), headPos);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    paletteEndDrag(&st);
+
+    // Pinned off the hand by a drag: its own size, out at 2 m too
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    st.open = 1;
+    st.poseValid = 1;
+    st.currentPose = identityPose(0.0f, -0.2f, -0.35f);
+    paletteStartDrag(&st, identityPose(0.0f, -0.3f, -0.3f), headPos, 1, MS(2000));
+    CHECK(st.pinned && st.pinFar == 0);
+    CHECK_NEAR(st.dragStartScale, 1.0f, 1e-6f);
+    paletteStepDrag(&st, dragAimFor(&st, start), headPos);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-3f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    paletteEndDrag(&st);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+}
+
+// Steps the palette's flight to its end
+static void flyOut(PaletteState* st, XrPosef head, int64_t fromNs) {
+    XrPosef grip = identityPose(0.0f, -0.25f, -0.4f);
+    PaletteRenderPose rp;
+    for (int i = 1; i <= 15 && st->animMode != PALETTE_ANIM_NONE; i++) {
+        paletteStepPoseAndFade(st, head, grip, 1, 1, 0, 0, 0.016f, fromNs + MS(i * 20), 1, &rp);
+    }
+}
+
+// A palette pinned 2 m out round the viewer once the source is flat: past a
+// flat picture nearer than that it comes in front of it by the half-metre
+// rule, the size easing back to its own; in front of one further off it stays,
+// until the picture is brought in front of it
+static void testPaletteFarPinGoneFlat(void) {
+    XrPosef head = identityPose(0.0f, 0.0f, 0.0f);
+    const float ownW = PALETTE_W_M * PALETTE_MOUNT_SCALE_DEFAULT;
+    PaletteState st;
+
+    // Round the viewer, then flat with the screen at 1.5 m
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    CHECK(st.pinFar);
+    // Still round the viewer: nothing moves, even with the panel near
+    paletteFollowFarPin(&st, head, 0, MS(1050));
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1060));
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    CHECK(st.open && st.pinned && st.pinFar == 0);
+    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    // It sets off at the size it was shown at, and comes down to its own
+    CHECK_NEAR(paletteWidthM(&st), ownW * 4.0f, 1e-5f);
+    flyOut(&st, head, MS(1100));
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+    CHECK_NEAR(distFromOrigin(st.currentPose), PALETTE_PIN_DIST_M, 1e-3f);
+    CHECK_NEAR(paletteWidthM(&st), ownW, 1e-6f);
+    CHECK_NEAR(paletteGazeAngleDeg(st.pinnedPose, head), PALETTE_PIN_DROP_DEG, 0.05f);
+    // Once only: the next frame leaves it be
+    paletteFollowFarPin(&st, head, 0, MS(1500));
+    CHECK(st.animMode == PALETTE_ANIM_NONE);
+
+    // Flat with a near screen (0.5 m): in front of that, smaller still
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteFollowFarPin(&st, head, 0, MS(900));
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 0.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    flyOut(&st, head, MS(1100));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), screenHeadUiDistM(PALETTE_PIN_DIST_M, 0.5f), 1e-4f);
+    CHECK(distFromOrigin(st.pinnedPose) < 0.5f);
+    CHECK(paletteWidthM(&st) < ownW);
+
+    // Flat with the screen at 3 m: 2 m is in front of it, so it stays ...
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 3.0f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    CHECK(st.animMode == PALETTE_ANIM_NONE && st.pinFar);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    paletteFollowFarPin(&st, head, 0, MS(1200));
+    CHECK(st.animMode == PALETTE_ANIM_NONE && st.pinFar);
+    // ... until the screen is brought in to 1.5 m, past it: then it comes in
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1300));
+    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED && st.pinFar == 0);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    // No flat screen distance known (head locked, a room, or not yet settled
+    // the frame it went flat): it stays, and comes in once one is known
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 0.0f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    CHECK(st.animMode == PALETTE_ANIM_NONE && st.pinFar);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1116));
+    CHECK(st.animMode == PALETTE_ANIM_TO_PINNED && st.pinFar == 0);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+
+    // Closed, or in the middle of a drag, when it goes flat: left as it is
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    paletteClose(&st, MS(1050));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    CHECK(st.open == 0 && st.animMode == PALETTE_ANIM_NONE);
+    // (opened again flat it is not reused, testPaletteFarPin: half a metre)
+    paletteOpenFromMenu(&st, head, head, 0, 0, MS(1200));
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+    paletteInit(&st);
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    paletteOpenFromBar(&st, head, 0, MS(1000));
+    Vec3 headPos = { 0.0f, 0.0f, 0.0f };
+    paletteStartDrag(&st, identityPose(0.0f, -0.3f, -0.4f), headPos, 1, MS(1050));
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 1.5f;
+    paletteFollowFarPin(&st, head, 0, MS(1100));
+    CHECK(st.dragging && st.animMode == PALETTE_ANIM_NONE);
+    // (the drag keeps it in front of the screen, and let go far it is still
+    // a far pin, which the next frame brings in if it is past)
+    paletteEndDrag(&st);
+
+    // Through the glue, as the input frame calls it
+    paletteInit(&st);
+    PaletteSuppressLatch latch;
+    paletteSuppressLatchReset(&latch);
+    PalettePreGlueIn in;
+    PalettePreGlueOut out;
+    memset(&in, 0, sizeof(in));
+    in.headPose = head;
+    in.colorScaleSupported = 1;
+    in.dt = 0.016f;
+    in.pressOff = 0.35f;
+    st.farPinDistM = IMMERSIVE_PALETTE_PIN_DIST_M;
+    st.screenViewDistM = IMMERSIVE_PANEL_DIST_M;
+    in.nowNs = MS(1000);
+    in.barOpenRequested = 1;
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.open && st.pinFar);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), IMMERSIVE_PALETTE_PIN_DIST_M, 1e-4f);
+    in.barOpenRequested = 0;
+    st.farPinDistM = 0.0f;
+    st.screenViewDistM = 1.5f;
+    in.nowNs = MS(1100);
+    paletteGluePreStep(&st, &latch, &in, &out);
+    CHECK(st.pinFar == 0);
+    CHECK_NEAR(distFromOrigin(st.pinnedPose), PALETTE_PIN_DIST_M, 1e-4f);
+}
+
 // A right-controller trigger press by ray at localX along palette row `row`, rows as `mask`
 // packs them, on a freshly opened palette; pin is left as it was for the frames after
 static PalettePostGlueOut pressPaletteRowAt(PaletteState* st, PalettePostGlueIn* pin, int mask,
@@ -2604,6 +3019,9 @@ static void testFloatSliderShortTrackAndPressLandsGlide(void) {
 
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
+    testPaletteFarPin();
+    testPaletteFarPinDrag();
+    testPaletteFarPinGoneFlat();
     testHandMountPoseAndRightHandMirror();
     testMountParamsGeometryParsingAndClamping();
     testThumbWebNearRayPinAndFlyBack();

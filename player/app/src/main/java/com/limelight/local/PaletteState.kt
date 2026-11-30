@@ -325,6 +325,15 @@ data class GlobalPaletteSettings(
     val screenGiant: Boolean = false,
     val giantPrevFovDeg: Float = 50f,
     val giantPrevDistM: Float = 3.0f,
+    // The screen's nominal flat width (ScreenReadout.nominalWidthFor): set by the size row, the
+    // stick's size axis, a corner resize (both through syncExternalScreen), the 巨幕 preset and
+    // the resets; kept by a distance change, which shows
+    // it at fovForNominalWidth (held to 12..110 deg), so a distance round trip changes nothing.
+    // Checked against the stored size and distance once, when read from a save
+    // (PaletteStore.readGlobal); from then on taken as it is (ScreenReadout.keptNominalWidth: 0
+    // for none, the width shown). And the one the preset replaced.
+    val screenNominalWidthM: Float = 0f,
+    val giantPrevNominalWidthM: Float = 0f,
     // The 3D tab's 显示方式 with the picture round the viewer: 兼容 (true) draws the sphere in the
     // player's own pass instead of handing it to the headset's compositor, for a headset that
     // takes the sphere and shows nothing. Kept for the device, for every round film.
@@ -554,9 +563,10 @@ class PaletteController(
         private set
     private var subtitleDefaultCaptured: Boolean = false
     private var audioDefaultCaptured: Boolean = false
-    // S4: Latch so LIMIT haptic fires once on entering danmaku width cap or distance FOV limit during drag
+    // S4: Latch so LIMIT haptic fires once on entering danmaku width cap, or the distance's own
+    // 0.5 / 40 m end, during a drag
     private var dmWidthCapLimitLatched: Boolean = false
-    private var screenDistFovLimitLatched: Boolean = false
+    private var screenDistEndLimitLatched: Boolean = false
     // R4: Relative size-slider drag anchor so touching a clamped 30..90 deg size slider after
     // a distance push (12..30 or 90..110 deg) moves smoothly from the real FOV with zero jump.
     private var sizeSliderDragActive: Boolean = false
@@ -1100,18 +1110,27 @@ class PaletteController(
 
     /**
      * Syncs screen size & distance saved externally by G1 trigger+stick adjustment (C2: 12..110 deg,
-     * 0.5..40 m). Moved off the 巨幕 preset's size or distance, the chip goes off where it is.
+     * 0.5..40 m), with the nominal width saved with them (0 for none: the width they show).
+     * Moved off the 巨幕 preset's size or distance, the chip goes off where it is.
      */
-    fun syncExternalScreen(fovDeg: Float, distM: Float) {
+    @JvmOverloads
+    fun syncExternalScreen(fovDeg: Float, distM: Float, nominalWidthM: Float = 0f) {
         val fov = ScreenReadout.clampDistFov(fovDeg)
         val dist = ScreenReadout.clampDist(distM)
         val moved = abs(fov - global.screenFovDeg) >= 0.05f || abs(dist - global.screenDistM) >= 0.005f
         global = global.copy(
             screenFovDeg = fov,
             screenDistM = dist,
+            // The native side's own (it sets W on every path that changes the size), not checked
+            // against these numbers, which a save in place reads off the head
+            screenNominalWidthM = ScreenReadout.keptNominalWidth(nominalWidthM, fov, dist),
             screenGiant = global.screenGiant && !moved,
         )
     }
+
+    /** The screen's nominal width as it stands (the kept one, else the width shown). */
+    val screenNominalWidthM: Float
+        get() = ScreenReadout.keptNominalWidth(global.screenNominalWidthM, global.screenFovDeg, global.screenDistM)
 
     /** Syncs palette native open/pinned/hand/dim-fallback state from IN_PALETTE_* slots. */
     fun syncNativeVisualState(
@@ -1420,7 +1439,7 @@ class PaletteController(
             else -> false
         }
         XrShared.PALETTE_TAB_SCREEN -> when (row) {
-            0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > 0.4f
+            0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
             1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
             2 -> curvatureDisabledMessage == null && global.screenCurvaturePct != 0
             3 -> environmentDisabledMessage == null && global.environment != PaletteEnvironment.PASSTHROUGH
@@ -1727,14 +1746,14 @@ class PaletteController(
             hover = PaletteHover.None
             quality.resetCursor()
             dmWidthCapLimitLatched = false
-            screenDistFovLimitLatched = false
+            screenDistEndLimitLatched = false
             sizeSliderDragActive = false
             sliderDragRow = -1
             return PaletteActionResult()
         }
         if (clickState != 2) {
             dmWidthCapLimitLatched = false
-            screenDistFovLimitLatched = false
+            screenDistEndLimitLatched = false
         }
         if (clickState == 0) {
             sizeSliderDragActive = false
@@ -2234,7 +2253,7 @@ class PaletteController(
             }
             XrShared.PALETTE_TAB_SCREEN -> when (row) {
                 0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
-                1 -> if (screenDistDisabledMessage == null) setScreenDist(DEFAULT_DIST_M, hitDetent = true) else PaletteActionResult()
+                1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
                 2 -> if (curvatureDisabledMessage == null) setScreenCurvature(0) else PaletteActionResult()
                 3 -> if (environmentDisabledMessage == null) setEnvironment(PaletteEnvironment.PASSTHROUGH) else PaletteActionResult()
                 else -> PaletteActionResult()
@@ -2456,7 +2475,12 @@ class PaletteController(
     private fun setScreenFov(fovDeg: Float, hitDetent: Boolean): PaletteActionResult {
         val clamped = ScreenReadout.clampLocalSizeTarget(global.screenFovDeg, fovDeg)
         if (abs(clamped - global.screenFovDeg) < 0.05f) return PaletteActionResult()
-        global = global.copy(screenFovDeg = clamped, screenGiant = false)
+        // A new size: the width it is shown at is the screen's (what the distance keeps)
+        global = global.copy(
+            screenFovDeg = clamped,
+            screenNominalWidthM = ScreenReadout.nominalWidthFor(0f, clamped, global.screenDistM),
+            screenGiant = false,
+        )
         return PaletteActionResult(
             changed = true,
             screenChanged = true,
@@ -2472,31 +2496,39 @@ class PaletteController(
         return setScreenDist(snapped, hitDetent = isDistDetent(snapped), fromDrag = false)
     }
 
-    /** F4: Distance slider keeps physical screen width constant, deriving new FOV and clamping at FOV/dist limits. */
+    /**
+     * F4: Distance slider keeps the screen's nominal width, deriving the new FOV; past 12° / 110°
+     * the width shown gives way to hold the angle (the nominal width does not, so coming back
+     * puts back the angle it had), and it stops (with the limit haptic) only at 0.5 / 40 m.
+     */
     private fun setScreenDist(distM: Float, hitDetent: Boolean, fromDrag: Boolean = false): PaletteActionResult {
         val out = FloatArray(2)
-        val hitLimit = ScreenReadout.applyDistanceKeepingPhysicalWidth(
-            global.screenFovDeg, global.screenDistM, distM, out,
-        )
+        val nominalW = screenNominalWidthM
+        val hitLimit = ScreenReadout.applyDistanceNominal(nominalW, global.screenDistM, distM, out)
         val nextFov = out[0]
         val nextDist = out[1]
         val moved = abs(nextDist - global.screenDistM) >= 0.005f || abs(nextFov - global.screenFovDeg) >= 0.05f
         if (!moved) {
             if (hitLimit) {
-                if (!fromDrag || !screenDistFovLimitLatched) {
-                    if (fromDrag) screenDistFovLimitLatched = true
+                if (!fromDrag || !screenDistEndLimitLatched) {
+                    if (fromDrag) screenDistEndLimitLatched = true
                     return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
                 }
             }
             return PaletteActionResult()
         }
         if (!hitLimit) {
-            screenDistFovLimitLatched = false
+            screenDistEndLimitLatched = false
         }
-        global = global.copy(screenFovDeg = nextFov, screenDistM = nextDist, screenGiant = false)
+        global = global.copy(
+            screenFovDeg = nextFov,
+            screenDistM = nextDist,
+            screenNominalWidthM = nominalW,
+            screenGiant = false,
+        )
         val haptic = when {
-            hitLimit && (!fromDrag || !screenDistFovLimitLatched) -> {
-                if (fromDrag) screenDistFovLimitLatched = true
+            hitLimit && (!fromDrag || !screenDistEndLimitLatched) -> {
+                if (fromDrag) screenDistEndLimitLatched = true
                 XrShared.PALETTE_HAPTIC_LIMIT
             }
             hitDetent && !hitLimit -> XrShared.PALETTE_HAPTIC_DETENT
@@ -2506,6 +2538,41 @@ class PaletteController(
             changed = true,
             screenChanged = true,
             hapticKind = haptic,
+            saveGlobalSettings = true,
+        )
+    }
+
+    /**
+     * The 距离 row's reset: back to [DEFAULT_DIST_M], the nominal width kept, so a screen only
+     * pushed or pulled comes back to the size it had there (50 deg pushed out to 40 m: 50 deg).
+     * Where that width would show outside the size row's own 30..90 deg at 3 m (the 巨幕
+     * preset's 80 deg at 30 m would be 110 deg), the size is held to 30 / 90 deg there and the
+     * width with it; and a size within the size row's reset tolerance of [DEFAULT_FOV_DEG] lands
+     * on it exactly, so the size row has nothing left to reset.
+     */
+    private fun resetScreenDist(): PaletteActionResult {
+        val dist = DEFAULT_DIST_M
+        val shown = ScreenReadout.fovForNominalWidth(screenNominalWidthM, dist)
+        var fov = shown.coerceIn(ScreenReadout.FOV_MIN_DEG, ScreenReadout.FOV_MAX_DEG)
+        if (abs(fov - DEFAULT_FOV_DEG) <= SIZE_RESET_TOL_DEG) fov = DEFAULT_FOV_DEG
+        val nominalW = if (fov == shown) screenNominalWidthM
+            else ScreenReadout.nominalWidthFor(0f, fov, dist)
+        val moved = abs(dist - global.screenDistM) >= 0.005f || abs(fov - global.screenFovDeg) >= 0.05f
+        screenDistEndLimitLatched = false
+        if (!moved) {
+            global = global.copy(screenNominalWidthM = nominalW)
+            return PaletteActionResult()
+        }
+        global = global.copy(
+            screenFovDeg = fov,
+            screenDistM = dist,
+            screenNominalWidthM = nominalW,
+            screenGiant = false,
+        )
+        return PaletteActionResult(
+            changed = true,
+            screenChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_DETENT,
             saveGlobalSettings = true,
         )
     }
@@ -2523,17 +2590,26 @@ class PaletteController(
                 screenGiant = true,
                 giantPrevFovDeg = global.screenFovDeg,
                 giantPrevDistM = global.screenDistM,
+                giantPrevNominalWidthM = screenNominalWidthM,
                 screenFovDeg = ScreenReadout.GIANT_FOV_DEG,
                 screenDistM = ScreenReadout.GIANT_DIST_M,
+                screenNominalWidthM = ScreenReadout.flatWidthMeters(
+                    ScreenReadout.GIANT_FOV_DEG, ScreenReadout.GIANT_DIST_M,
+                ),
             )
         } else {
+            val prevFov = ScreenReadout.clampDistFov(global.giantPrevFovDeg)
+            val prevDist = ScreenReadout.clampDist(global.giantPrevDistM)
             global.copy(
                 screenGiant = false,
-                screenFovDeg = ScreenReadout.clampDistFov(global.giantPrevFovDeg),
-                screenDistM = ScreenReadout.clampDist(global.giantPrevDistM),
+                screenFovDeg = prevFov,
+                screenDistM = prevDist,
+                screenNominalWidthM = ScreenReadout.keptNominalWidth(
+                    global.giantPrevNominalWidthM, prevFov, prevDist,
+                ),
             )
         }
-        screenDistFovLimitLatched = false
+        screenDistEndLimitLatched = false
         return PaletteActionResult(
             changed = true,
             screenChanged = true,
@@ -3274,6 +3350,8 @@ class PaletteController(
         const val FLOAT_AUTO_MAX_STEPS = 6
         const val FLOAT_FIXED_MAX_STEPS = 12
         const val DEFAULT_FOV_DEG = 50f
+        // How far off DEFAULT_FOV_DEG the size row shows its reset
+        const val SIZE_RESET_TOL_DEG = 0.4f
         const val DEFAULT_DIST_M = 3.0f
         const val FULL_SBS_MIN_RATIO = 2.60f
         const val FULL_OU_MAX_RATIO = 1.25f

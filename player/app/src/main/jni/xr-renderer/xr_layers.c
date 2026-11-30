@@ -79,6 +79,10 @@ typedef struct {
     XrCompositionLayerEquirect2KHR immersiveEquirect[2];
     XrCompositionLayerProjection immersiveProj;
     XrCompositionLayerProjectionView immersiveViews[ROOM_EYES];
+    // The dim over the compositor's sphere while something is up over it,
+    // and the colour scale it fades by
+    XrCompositionLayerQuad immersiveDim;
+    XrCompositionLayerColorScaleBiasKHR immersiveDimScale;
     XrCompositionLayerProjection room;
     XrCompositionLayerProjectionView roomViews[ROOM_EYES];
     XrCompositionLayerQuad dimmer;
@@ -221,7 +225,21 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->subtitleQuad || layer == &layers->subtitleCyl) {
         return OVERLAY_SLOT_SUBTITLE;
     }
+    if (layer == &layers->immersiveDim) return OVERLAY_SLOT_IMMERSIVE_DIM;
     return OVERLAY_SLOT_OTHER;
+}
+
+// Closes the frame's list up over the layers keep[] leaves out, in order
+static void keepLayers(FrameLayers* layers, const int* keep) {
+    uint32_t dst = 0;
+    for (uint32_t i = 0; i < layers->count; i++) {
+        if (keep[i]) {
+            layers->order[dst] = layers->order[i];
+            layers->slotKind[dst] = layers->slotKind[i];
+            dst++;
+        }
+    }
+    layers->count = dst;
 }
 
 // Adds a layer to the frame. One past the array would be a smashed stack, so a
@@ -784,6 +802,74 @@ static void addImmersiveLayers(XrCtx* ctx, const FrameView* view, FrameLayers* l
     }
 }
 
+_Static_assert(IMMERSIVE_DIM_ALPHA_BYTE == DIMMER_ALPHA_BYTE,
+               "the dim's depth is the dimmer art's alpha");
+
+// The dim's level for the frame, heading for what is up over the picture: the
+// input pass's word on whether something is up to point at, the notice
+// board's on whether a notice is. Straight back to none whenever the picture
+// is not round the viewer, so it never comes back dimmed.
+static void stepImmersiveDim(XrCtx* ctx, int imm, int64_t now) {
+    XrImmersive* im = &ctx->imm;
+    if (!imm) {
+        im->dimLevel = 0.0f;
+        im->dimLastNs = 0;
+        im->dimSaid = 0;
+        return;
+    }
+    int noticeUp = ctx->localMedia && ctx->toastArtReady && noticeShowing(&ctx->notices, now);
+    float target = immersiveDimTarget(im->uiShown, noticeUp);
+    int64_t dt = im->dimLastNs != 0 ? now - im->dimLastNs : 0;
+    im->dimLastNs = now;
+    im->dimLevel = immersiveDimStep(im->dimLevel, target, dt);
+    int said = target >= IMMERSIVE_DIM_UI ? 2 : (target > 0.0f ? 1 : 0);
+    if (said != im->dimSaid) {
+        LOGI("immersive dim %s (%s)", said == 2 ? "full" : (said == 1 ? "half" : "off"),
+             im->path == IMMERSIVE_PATH_MESH ? "own pass"
+             : (ctx->colorScaleSupported ? "quad, faded" : "quad, cut"));
+        im->dimSaid = said;
+    }
+}
+
+// The dim over the compositor's sphere: the dimmer art hung off the head
+// between the sphere and everything over it, faded by a colour scale where
+// the runtime has one and otherwise all or nothing (immersiveDimQuadScale).
+// Our own pass dims as it draws instead. Not a colour scale chained onto the
+// sphere's own layers: one the runtime turned down would count against the
+// sphere, and the sphere would be given up for a dim, while a quad behind a
+// colour scale is what every fade here already goes up as.
+static void addImmersiveDimLayer(XrCtx* ctx, FrameLayers* layers) {
+    XrImmersive* im = &ctx->imm;
+    if (im->path == IMMERSIVE_PATH_MESH || !ctx->dimmerArtReady
+            || ctx->dimmerSwapchain == XR_NULL_HANDLE) {
+        return;
+    }
+    float scale = immersiveDimQuadScale(im->dimLevel, ctx->colorScaleSupported);
+    if (scale <= 0.0f) {
+        return;
+    }
+    const void* next = NULL;
+    if (scale < 1.0f) {
+        XrCompositionLayerColorScaleBiasKHR* cs = &layers->immersiveDimScale;
+        memset(cs, 0, sizeof(*cs));
+        cs->type = XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR;
+        // Every channel, the art's alpha being premultiplied
+        cs->colorScale.r = scale;
+        cs->colorScale.g = scale;
+        cs->colorScale.b = scale;
+        cs->colorScale.a = scale;
+        next = cs;
+    }
+    XrPosef pose;
+    memset(&pose, 0, sizeof(pose));
+    pose.orientation.w = 1.0f;
+    pose.position.z = -IMMERSIVE_DIM_QUAD_DIST_M;
+    float side = immersiveDimQuadSizeM();
+    quadLayer(&layers->immersiveDim, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+              ctx->dimmerSwapchain, DIMMER_TEX, DIMMER_TEX, ctx->viewSpace, pose, side, side);
+    pushLayer(ctx, layers, &layers->immersiveDim);
+}
+
 // depth3d G4/G5a: optional screen-plane drop shadow (0 or 1 layer, default OFF) +
 // per-eye danmaku composition layers physically placed at real mid distance d_mid
 // (0 layers when idle/empty, 1 shared layer when flat mono, 2 eye-split layers
@@ -1127,6 +1213,15 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
                           ctx->subtitleDepthAnimFlag, subDt,
                           &farPhiDeg, &popOutM);
         ctx->subtitleDepthAnimFlag = 0;
+        // Round the viewer they stay on the panel. The margin they keep over a
+        // 3d picture's content would bring them in from 8 m to about 6.5 and
+        // still clear nothing: it goes by the flat picture's depth, not by the
+        // film's own, whose near subjects can be nearer than the panel and
+        // are drawn over all the same, a known trade (IMMERSIVE_PANEL_DIST_M).
+        int imm = immersiveActive(ctx);
+        if (imm) {
+            popOutM = 0.0f;
+        }
 
         if (!overlayComputeSurface(view->screenPose, view->screenWidth, view->screenHeight,
                                    ctx->screenRadius, view->screenCurved, ctx->cylinderSupported,
@@ -1136,8 +1231,10 @@ static void addSubtitleLayer(XrCtx* ctx, const FrameView* view, FrameLayers* lay
             overlayGiveWaySubtitleReset(&ctx->subtitleGiveWay);
             return;
         }
-        // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m)
-        float subScale = screenSubtitlePhysicalScale(curFov, screenDist);
+        // R9: Enforce >= 0.6x chosen angular text size on far distance pushes (~6..12 m).
+        // Not round the viewer: the panel is far but keeps its 50 degrees, so the text is
+        // already the size to the eye it is chosen at, and the floor would grow it by a fifth
+        float subScale = imm ? 1.0f : screenSubtitlePhysicalScale(curFov, screenDist);
         overlayScaleSubtitleSurfaceBottomAnchored(view->screenPose, &surf, subScale);
     }
 
@@ -1214,11 +1311,13 @@ static void addOverlayLayer(XrCtx* ctx, const FrameView* view, FrameLayers* laye
 // picture, in front of it like the stats. In local playback Java controls its
 // visibility explicitly; in PC streaming it shows automatically whenever the
 // VR control bar is visible (view->barArea) AND whenever Java turns it on for
-// a red network-degradation warning (ctx->transportVisible).
+// a red network-degradation warning (ctx->transportVisible). Round the viewer
+// it stands down while the ray is on the palette, unless Java holds it up
+// (immersiveTransportShown).
 static void addTransportLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
     if (!screenShowTransportLayer(ctx->localMedia,
                                   ctx->screenAdjustActive || ctx->dmZoneDrag.active,
-                                  ctx->transportVisible, view->barArea,
+                                  immersiveTransportShown(ctx), view->barArea,
                                   ctx->transportHasContent)
             || ctx->transportSwapchain == XR_NULL_HANDLE) {
         return;
@@ -1962,6 +2061,7 @@ static void addPointerLayers(XrCtx* ctx, const FrameView* view, FrameLayers* lay
 // eye.
 static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
                           float screenViewerDistM) {
+    int imm = immersiveActive(ctx);
     int dmActive = ctx->localMedia && ctx->lastDanmakuAvoidance.active;
     int dmEffPos = ctx->lastDanmakuAvoidance.effectivePos;
     float dmTopElev = ctx->lastDanmakuAvoidance.topElevDeg;
@@ -1996,7 +2096,9 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
         XrPosef pose;
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
-        float dist = screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
+        // Sized by its angles, so out at the panel it is as big to the eye
+        float dist = imm ? immersiveUiDistM(ctx)
+                         : screenHeadUiDistM(SCREEN_READOUT_DIST_M, screenViewerDistM);
         pose.position.y = dist * tanf(readoutElevDeg * (float)M_PI / 180.0f);
         pose.position.z = -dist;
         float w = 2.0f * dist * tanf(SCREEN_READOUT_FOV_W_DEG * (float)M_PI / 360.0f);
@@ -2017,8 +2119,12 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
     int toastVisible = (level > 0.0f && ctx->toastArtReady
             && ctx->toastDrawnKind != TOAST_SCREEN_READOUT
             && ctx->toastDrawnKind != TOAST_DMZONE_READOUT) ? 1 : 0;
-    float toastDist = screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
-    float toastW = TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
+    // Round the viewer as far as the panel, the eyes staying where the picture
+    // has them, and the same size to the eye
+    float toastDist = imm ? immersiveUiDistM(ctx)
+                          : screenHeadUiDistM(TOAST_DISTANCE_M, screenViewerDistM);
+    float toastW = imm ? immersiveHeadUiWidthM(TOAST_W_M, TOAST_DISTANCE_M, toastDist)
+                       : TOAST_W_M * (toastDist / TOAST_DISTANCE_M);
     float toastH = toastW * (float)TOAST_TEX_H / (float)TOAST_TEX_W;
     float toastHalfH = atanf((toastH * 0.5f) / toastDist) * (180.0f / (float)M_PI);
     float defaultToastDropDeg = atan2f(TOAST_DROP_M, TOAST_DISTANCE_M) * (180.0f / (float)M_PI);
@@ -2488,6 +2594,8 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     if (imm) {
         ctx->passthrough = 0;
     }
+    // Ahead of our own pass, which draws with it
+    stepImmersiveDim(ctx, imm, endFrameEnterNs);
     // The panel first, then the debug property over the top of it, so a blind
     // A/B still wins whatever the panel was left on
     if (ctx->panelSeparation >= 0.0f) {
@@ -2617,11 +2725,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // screen at. The screen's own placement is left as it was, for after.
     if (imm) {
         view.screenPose = immersivePanelPose(ctx, view.headLocked);
-        view.screenWidth = immersivePanelWidthM();
+        view.screenWidth = immersiveUiPanelWidthM(ctx);
         view.screenHeight = view.screenWidth * view.aspect;
         view.curve = 0.0f;
         view.screenCurved = 0;
-        view.placedDistM = IMMERSIVE_PANEL_DIST_M;
+        view.placedDistM = immersiveUiDistM(ctx);
     }
     float effScreenWidthM = view.screenCurved
             ? view.screenWidth * cylinderFit(view.screenWidth, ctx->screenRadius)
@@ -3092,6 +3200,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
             sphereFrom = layers.count;
             addImmersiveLayers(ctx, &view, &layers);
             sphereTo = layers.count;
+            // Over the sphere and under everything else; outside its span, so
+            // a probe of the sphere alone goes up undimmed
+            if (sphereTo > sphereFrom) {
+                addImmersiveDimLayer(ctx, &layers);
+            }
         }
         else {
             addVideoLayers(ctx, &view, &layers);
@@ -3124,39 +3237,29 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // The frame after one the compositor turned down with the sphere in goes
     // up with the sphere alone, to tell whether it was the sphere's doing: for
     // that one frame the panels go, not the picture. Everything else was drawn
-    // as ever and only left out of the list, so none of it falls behind.
+    // as ever and only left out of the list, so none of it falls behind; the
+    // dim over the sphere goes with the rest (overlayKeepSphereAlone).
+    int keep[FRAME_MAX_LAYERS];
     if (sphereTo > sphereFrom && ctx->imm.layersSubmitted > 0
             && immersiveSphereAloneWanted(ctx)) {
-        uint32_t dst = 0;
-        for (uint32_t i = sphereFrom; i < sphereTo; i++) {
-            layers.order[dst] = layers.order[i];
-            layers.slotKind[dst] = layers.slotKind[i];
-            dst++;
-        }
-        layers.count = dst;
+        overlayKeepSphereAlone(layers.slotKind, (int)layers.count, (int)sphereFrom,
+                               (int)sphereTo, keep);
+        keepLayers(&layers, keep);
         ctx->imm.sphereAlone = 1;
     }
 
     // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
-    // the shared host-tested production drop ladder: toast -> models -> cogHover ->
-    // cogButton -> cogClock -> danmaku. Never let xrEndFrame receive > 16 layers.
+    // the shared host-tested production drop ladder: toast -> immersive dim ->
+    // models -> cogHover -> cogButton -> cogClock -> danmaku. Never let xrEndFrame
+    // receive > 16 layers.
     int effectiveLimit = ctx->maxLayerCount;
     if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
         effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
     }
-    int keep[FRAME_MAX_LAYERS];
     int keptCount = overlayApplyLayerBudget(layers.slotKind, (int)layers.count,
                                             effectiveLimit, keep);
     if (keptCount < (int)layers.count) {
-        uint32_t dst = 0;
-        for (uint32_t i = 0; i < layers.count; i++) {
-            if (keep[i]) {
-                layers.order[dst] = layers.order[i];
-                layers.slotKind[dst] = layers.slotKind[i];
-                dst++;
-            }
-        }
-        layers.count = dst;
+        keepLayers(&layers, keep);
     }
 
     // Said once and only once, since a frame that crowds the limit is usually

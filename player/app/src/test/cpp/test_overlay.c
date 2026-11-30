@@ -2510,6 +2510,87 @@ static void testPartCC4StripPhysicalSizeAndSubtitlePositionOnDistancePush(void) 
     CHECK_NEAR(vt3, vt6, 1e-4f);
 }
 
+// Round the viewer the dim over the sphere has a slot of its own: short of
+// layers it goes right after the toast, before anything else optional, and
+// never takes the sphere, the panel's furniture or the controls with it
+static void testImmersiveDimDropsAfterToast(void) {
+    enum {
+        I_SPHERE_L = 0, I_SPHERE_R, I_DIM, I_SUBTITLE, I_BAR, I_PALETTE, I_MODEL,
+        I_BADGE, I_RAY, I_CURSOR, I_TOAST, I_COUNT
+    };
+    int frame[I_COUNT];
+    frame[I_SPHERE_L] = OVERLAY_SLOT_OTHER;
+    frame[I_SPHERE_R] = OVERLAY_SLOT_OTHER;
+    frame[I_DIM] = OVERLAY_SLOT_IMMERSIVE_DIM;
+    frame[I_SUBTITLE] = OVERLAY_SLOT_SUBTITLE;
+    frame[I_BAR] = OVERLAY_SLOT_OTHER;
+    frame[I_PALETTE] = OVERLAY_SLOT_OTHER;
+    frame[I_MODEL] = OVERLAY_SLOT_MODELS;
+    frame[I_BADGE] = OVERLAY_SLOT_STICK_BADGE;
+    frame[I_RAY] = OVERLAY_SLOT_OTHER;
+    frame[I_CURSOR] = OVERLAY_SLOT_OTHER;
+    frame[I_TOAST] = OVERLAY_SLOT_TOAST;
+    int keep[I_COUNT];
+    // All fit: all kept
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT, keep) == I_COUNT);
+    for (int i = 0; i < I_COUNT; i++) {
+        CHECK(keep[i] == 1);
+    }
+    // One short: the toast
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 1);
+    // Two short: the dim next, the models and the rest still up
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 2, keep) == I_COUNT - 2);
+    CHECK(keep[I_TOAST] == 0 && keep[I_DIM] == 0);
+    CHECK(keep[I_MODEL] == 1 && keep[I_SUBTITLE] == 1 && keep[I_BADGE] == 1);
+    CHECK(keep[I_SPHERE_L] == 1 && keep[I_SPHERE_R] == 1 && keep[I_BAR] == 1
+          && keep[I_PALETTE] == 1 && keep[I_RAY] == 1 && keep[I_CURSOR] == 1);
+    // Three short: then the ladder as before (the models)
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 3, keep) == I_COUNT - 3);
+    CHECK(keep[I_MODEL] == 0 && keep[I_SUBTITLE] == 1);
+    // Without a toast in the frame the dim is the first to go
+    frame[I_TOAST] = OVERLAY_SLOT_OTHER;
+    CHECK(overlayApplyLayerBudget(frame, I_COUNT, I_COUNT - 1, keep) == I_COUNT - 1);
+    CHECK(keep[I_DIM] == 0 && keep[I_TOAST] == 1 && keep[I_MODEL] == 1);
+    // And before the contact glow of the flat screen's furniture
+    int flat[3] = { OVERLAY_SLOT_GROUND_GLOW, OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_OTHER };
+    int keep3[3];
+    CHECK(overlayApplyLayerBudget(flat, 3, 2, keep3) == 2);
+    CHECK(keep3[0] == 1 && keep3[1] == 0 && keep3[2] == 1);
+}
+
+// The probe of a frame turned down with the sphere in: the sphere's own
+// layers alone, the dim left out wherever it is in the list
+static void testKeepSphereAlone(void) {
+    // [dimmer][sphere L][sphere R][dim][bar][ray]: the sphere at 1..3
+    int frame[6] = { OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER,
+                     OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_OTHER, OVERLAY_SLOT_OTHER };
+    int keep[6];
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 3, keep) == 2);
+    CHECK(keep[0] == 0 && keep[1] == 1 && keep[2] == 1);
+    CHECK(keep[3] == 0 && keep[4] == 0 && keep[5] == 0);
+    // A span that reaches over the dim still leaves it out
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 4, keep) == 2);
+    CHECK(keep[1] == 1 && keep[2] == 1 && keep[3] == 0);
+    // A one-layer sphere (mono) at the front of the list
+    int mono[3] = { OVERLAY_SLOT_OTHER, OVERLAY_SLOT_IMMERSIVE_DIM, OVERLAY_SLOT_TOAST };
+    int keep3[3];
+    CHECK(overlayKeepSphereAlone(mono, 3, 0, 1, keep3) == 1);
+    CHECK(keep3[0] == 1 && keep3[1] == 0 && keep3[2] == 0);
+    // An empty span keeps nothing
+    CHECK(overlayKeepSphereAlone(frame, 6, 2, 2, keep) == 0);
+    for (int i = 0; i < 6; i++) {
+        CHECK(keep[i] == 0);
+    }
+    // A span past the list keeps only what is in it
+    CHECK(overlayKeepSphereAlone(frame, 6, 4, 9, keep) == 2);
+    CHECK(keep[3] == 0 && keep[4] == 1 && keep[5] == 1);
+    // Nothing to go on
+    CHECK(overlayKeepSphereAlone(NULL, 6, 1, 3, keep) == 0);
+    CHECK(overlayKeepSphereAlone(frame, 6, 1, 3, NULL) == 0);
+    CHECK(overlayKeepSphereAlone(frame, 0, 0, 1, keep) == 0);
+}
+
 // Review Round 2 fixes: R2 (exact 16-layer adjusting budget & drop order with stick badge last),
 // R6 (surround radius min 0.8 m), R7 (surround horizontal cos(elev) compensation),
 // and R9 (ABOVE & BELOW strip physical invariance + subtitle bottom-anchored far legibility scaling).
@@ -11833,6 +11914,8 @@ static void testSurroundNearLatchSurvivesARestart(void) {
 }
 
 int main(void) {
+    testImmersiveDimDropsAfterToast();
+    testKeepSphereAlone();
     testBandLevelAtGazeAndThroughPole();
     testSurroundBandDroppedInFrontOfNearScreen();
     testSurroundNearFallbackReadsWherePutAndIsLatched();

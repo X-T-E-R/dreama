@@ -26,7 +26,9 @@
 // Shared default screen physical width bounds (metres) match PC streaming / main (16 m).
 // Local playback distance push (C2) uses SCREEN_LOCAL_MAX_WIDTH (120 m) to cover
 // 110 deg flat width at 40 m (2 * 40 * tan(55 deg) = 114.25 m); the far 巨幕 placement
-// (80 deg at 30 m) is 50.3 m wide flat.
+// (80 deg at 30 m) is 50.3 m wide flat. Every local screen is 12..110 deg wide at 0.5..40 m
+// (the distance push holds those angles by resizing), flat or curved no wider than that
+// 114.25 m, so the cap never binds and never stops a push.
 #define SCREEN_MIN_WIDTH           SCREEN_STREAM_MIN_WIDTH
 #define SCREEN_MAX_WIDTH           SCREEN_STREAM_MAX_WIDTH
 #define SCREEN_LOCAL_MAX_WIDTH     120.0f
@@ -39,7 +41,9 @@
 
 // Screen size (horizontal angular width, degrees) and detents (§6.12).
 // Size axis (stick X / size slider) keeps 30..90 deg; distance push (stick Y /
-// distance slider, C2) allows resulting angular width 12..110 deg across 0.5..40 m.
+// distance slider, C2) keeps the physical width while the angular width stays within
+// 12..110 deg, and past either end resizes the screen to hold it there, so the distance
+// always reaches both 0.5 and 40 m whatever the screen's size.
 #define SCREEN_FOV_MIN_DEG        30.0f
 #define SCREEN_FOV_MAX_DEG        90.0f
 #define SCREEN_DIST_FOV_MIN_DEG   12.0f
@@ -291,6 +295,8 @@ typedef struct {
     Vec3 headForward;
     float curFovDeg;
     float curDistM;
+    // The nominal width the screen keeps (screenKeptNominalWidth), 0 for none: the width shown
+    float curNominalWidthM;
 } ScreenInputFrame;
 
 // One axis of the stick adjust's inertia (see SCREEN_ADJUST_RAMP_TAU_S). Units are degrees of
@@ -343,6 +349,10 @@ typedef struct {
     float adjustDistM;
     float preAdjustFovDeg;
     float preAdjustDistM;
+    // The nominal width the adjust keeps (screenKeptNominalWidth): the distance axis keeps it,
+    // the size axis and the hand adjust set it from the angle they leave; and from before it, for B
+    float adjustNominalW;
+    float preAdjustNominalW;
     // Inertia of the stick adjust. adjustGliding: the trigger / grip has let go and the screen
     // is still gliding or settling; adjustActive is 0 by then and the save waits for it.
     ScreenAxisMotion sizeMotion;
@@ -426,6 +436,9 @@ typedef struct {
 
     float fovDeg;
     float distM;
+    // The nominal width that goes with fovDeg / distM (the adjust's while it runs, comes to rest
+    // or is saved; before it after an undo): what the caller keeps for the next
+    float nominalWidthM;
     int diagonalInches;
     int sizePresetIdx;
 
@@ -534,9 +547,53 @@ float screenSubtitlePhysicalScale(float curFovDeg, float distM);
 // How far ahead of the eyes a head-locked readout or toast hangs (baseM) with
 // the screen screenViewerDistM from them: baseM, or in front of a nearer screen
 float screenHeadUiDistM(float baseM, float screenViewerDistM);
-// F4/C2: Applies a distance change while preserving physical flat width W = 2*D*tan(fov/2).
-// Limited only by distance [0.5..40 m] and resulting angular width [12..110 deg].
-// Returns 1 if clamped against either distance or angular-width limit in the direction of movement.
+// The local screen's nominal flat width W: what the size controls set (the stick's X axis, the
+// palette's size row, the 巨幕 preset, a size reset), and what a distance change keeps. The
+// screen shows it at screenFovForNominalWidth, 2 atan(W / 2d) held to 12..110 deg, so a screen
+// pushed out past 12 deg (or pulled in past 110) shows 12 (110) while it keeps W, and comes back
+// to the angle it had when it is brought back: a distance round trip changes nothing.
+//
+// screenNominalWidthFor checks a W read back from a save, once, when a playback starts, against
+// the screen as it was put back (screenNominalWidthForPlacement: the restored pose's width at
+// the distance it was placed at), or against the size and distance stored with it for the
+// palette's own copy (PaletteStore.readGlobal):
+// the W is the screen's while it still accounts for them: at the 12 deg edge (within
+// SCREEN_NOMINAL_EDGE_TOL_DEG: a save in place reads the angle off a head a little nearer or
+// farther than the screen was set, 0.6 m at 14 m or 2 cm at 0.5 m) one no wider than what they
+// make, at the 110 deg edge one no narrower, and in between one within SCREEN_NOMINAL_WIDTH_TOL
+// of it. Anything else (no W kept, 0; or a save from before W was) is the width they make. The
+// result lies in SCREEN_NOMINAL_MIN_W..SCREEN_NOMINAL_MAX_W.
+// While playing nothing checks W against the head again: every path that changes the size sets
+// W itself (screenKeptNominalWidth only fills in a missing one).
+#define SCREEN_NOMINAL_EDGE_TOL_DEG 3.0f
+#define SCREEN_NOMINAL_WIDTH_TOL    0.01f
+#define SCREEN_NOMINAL_MIN_W        0.105104f // 12 deg at 0.5 m
+#define SCREEN_NOMINAL_MAX_W        114.2518f // 110 deg at 40 m
+float screenNominalWidthFor(float keptW, float fovDeg, float distM);
+// The W the screen has: keptW where there is one (> 0, held to the range), else the width shown,
+// fovDeg at distM. No check against what is shown, which the head moving changes.
+float screenKeptNominalWidth(float keptW, float fovDeg, float distM);
+// screenNominalWidthFor against a screen as it is placed (a restored pose: its width, radius
+// and the distance it was put at), for the once-a-playback check of a stored W: the angle that
+// screen makes at that distance is the one checked
+float screenNominalWidthForPlacement(float keptW, float width, float placedDistM, float radius,
+                                     int curved);
+// The same after a move (the bar's or a drag's): the screen keeps its width and the distance is
+// the head's from where it was let go, so a W the new angle no longer fits (a 巨幕 W pulled in to
+// 110 deg and moved back out to 81 deg) is the width it now shows, and the stick's next push
+// starts from the angle the screen shows rather than jumping to 110 deg
+float screenNominalWidthAfterMove(float keptW, XrPosef screenPose, Vec3 head, float width,
+                                  float radius, int curved);
+// The angular width a screen of nominal width W shows at distM: clamped to 12..110 deg
+float screenFovForNominalWidth(float nominalW, float distM);
+// F4/C2: Applies a distance change to a screen of nominal width W. The distance is limited only by
+// its own ends [0.5..40 m], the same for every screen; W is kept, and the angle shown is
+// screenFovForNominalWidth (past 12 / 110 deg the shown width gives way to hold the angle, W does
+// not). Returns 1 if the move was clamped at 0.5 or 40 m in the direction of movement.
+int screenApplyDistanceNominal(float nominalW, float curDistM, float targetDistM,
+                               float* outFovDeg, float* outDistM);
+// screenApplyDistanceNominal for a screen whose nominal width is the one it shows (curFovDeg at
+// curDistM)
 int screenApplyDistanceKeepingPhysicalWidth(float curFovDeg, float curDistM,
                                             float targetDistM,
                                             float* outFovDeg, float* outDistM);
@@ -974,6 +1031,8 @@ int screenInputStopGlideSaveNext(ScreenInputState* st);
 // Focus going: a glide still running lands where it is now, and *fovDeg / *distM are what to
 // save (B can no longer undo it). Returns 1 if one was running, 0 (and nothing written) if not.
 int screenInputLandGlide(ScreenInputState* st, float* fovDeg, float* distM);
+// The nominal width the adjust holds (with screenInputLandGlide's fov / dist, what to save)
+float screenInputNominalWidth(const ScreenInputState* st);
 // A palette press or step while the glide runs (paletteGlueOutIsEdit): the next step lands it
 // where it is and saves it there first (adjustSaved, on the press's own frame), so the press
 // edits the screen where it came to rest. Returns 1 if one was running.

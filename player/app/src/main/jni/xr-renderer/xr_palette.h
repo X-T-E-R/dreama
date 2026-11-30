@@ -257,12 +257,25 @@ typedef struct {
     // The pinned palette's size against its own: pulled in nearer than
     // PALETTE_PIN_DIST_M in front of a near picture, it shrinks with the distance
     // so it covers the same angle. 0 or 1 is its own size; one pinned where it
-    // stood (from the hand) keeps its own.
+    // stood (from the hand) keeps its own. Pinned out at farPinDistM it grows
+    // the same way, above 1.
     float pinScale;
+    // How far in front the palette opens pinned for a controller with the
+    // picture round the viewer (IMMERSIVE_PALETTE_PIN_DIST_M), else 0; set by
+    // the caller each frame. Hand tracking keeps PALETTE_PIN_DIST_M, within
+    // reach of the fingers. pinFar: the pinned spot is one of those, which is
+    // not reused where it is not wanted, and once the picture is flat is
+    // brought in front of it if it is past it (paletteFollowFarPin).
+    float farPinDistM;
+    int pinFar;
 
     int animMode;
     int64_t animStartNs;
     XrPosef animFromPose;
+    // The size against its own it flies from, and is at while it flies, so
+    // one going between the hand and a far pin grows or shrinks on the way
+    float animFromScale;
+    float animScale;
 
     // Eye-correction orientation low-pass filter state
     int lpfValid;
@@ -347,6 +360,9 @@ typedef struct {
     int dragByGrip;
     XrPosef dragStartAim;
     XrPosef dragStartPose;
+    // A far pin's size when its drag began, the most it grows back to as it
+    // goes out again (paletteStepDrag)
+    float dragStartScale;
 
     // Hand-tracking horizontal row value drag state (8 mm / step)
     int handRowDragging;
@@ -509,10 +525,22 @@ int paletteHandleMenuLongPress(PaletteState* st, int64_t nowNs);
 int paletteHandleBButton(PaletteState* st, Vec3 headPos, int gripTracked,
                          int handTracking, int64_t nowNs, int* outUntrackedToast);
 
-// Dragging (grip detach/drag or hand-tracking tab-bar drag)
+// Dragging (grip detach/drag or hand-tracking tab-bar drag). A palette pinned
+// out far (pinFar) keeps the angle it covers as it goes, its size following
+// the distance from the eyes down to its own and back up to what it had
+// (dragStartScale); brought in to its own size it is a near pin after.
 void paletteStartDrag(PaletteState* st, XrPosef aimPose, Vec3 headPos, int byGrip, int64_t nowNs);
 void paletteStepDrag(PaletteState* st, XrPosef curAimPose, Vec3 headPos);
 void paletteEndDrag(PaletteState* st);
+
+// Each frame, with farPinDistM and screenViewDistM as the caller set them:
+// while the picture is flat (farPinDistM not out past PALETTE_PIN_DIST_M), a
+// palette open and pinned out far (pinFar, left from round the viewer) that is
+// past the picture flies in front of it by the half-metre rule
+// (palettePinDistM), its size easing to its own; one in front of the picture
+// stays until the picture is brought past it. Not while dragged or closed.
+// Called by paletteGluePreStep.
+void paletteFollowFarPin(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 
 // Per-frame pose, fly-back, 50-deg cull (when not driven by raise), fade & dimming step
 void paletteStepPoseAndFade(PaletteState* st, XrPosef headPose, XrPosef gripPose,
