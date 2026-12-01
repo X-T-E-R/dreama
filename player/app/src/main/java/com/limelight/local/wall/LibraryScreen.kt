@@ -1,5 +1,6 @@
 package com.limelight.local.wall
 
+import com.limelight.local.plugin.PluginMediaSource
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -27,8 +28,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -79,30 +80,49 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.limelight.R
+import com.limelight.local.library.LibraryFacetCount
 import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryFilterCapabilities
+import com.limelight.local.library.LibraryFilterSpec
 import com.limelight.local.library.LibraryGridDeduplicator
 import com.limelight.local.library.LibraryGridWindowMerger
 import com.limelight.local.library.LibraryPaginatedFeed
+import com.limelight.local.library.LibraryRating
+import com.limelight.local.library.LibrarySortField
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibraryTab
 import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.LibraryWatchState
+import com.limelight.local.library.LibraryYearBucket
 import com.limelight.local.library.MetaArtKind
 import com.limelight.local.library.ScanProgress
 import com.limelight.local.library.TitleKind
 import com.limelight.local.library.TmdbClient
 import com.limelight.local.library.TmdbStatus
+import com.limelight.local.media.FilterGroup
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.MediaSource
+import com.limelight.local.media.ResolvedSourceScope
+import com.limelight.local.media.SourceBrowsePaginator
+import com.limelight.local.media.SourceBrowseSpec
+import com.limelight.local.media.SourceCapabilityResolver
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceNeedsAuthException
 import com.limelight.local.media.SourceNeedsSetupException
+import com.limelight.local.media.StereoHint
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.WebDavSource
 import com.limelight.local.smb.SmbStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -110,6 +130,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import java.io.Closeable
 import java.text.NumberFormat
 
 private fun MediaSource.icon() = when (source.kind) {
@@ -201,11 +222,21 @@ private class Listing {
 }
 
 @Composable
-private fun rememberListing(nav: WallNav, page: Page, src: MediaSource?, categoryId: String): Listing {
-    val listing = nav.keep(page, "listing:${src?.source?.id}:$categoryId") { Listing() }
-    LaunchedEffect(listing, listing.attempt, nav.refreshSignal) {
+private fun rememberListing(
+    nav: WallNav,
+    page: Page,
+    src: MediaSource?,
+    categoryId: String,
+    sourceVersion: Long = 0L,
+): Listing {
+    val identity = if (src != null) System.identityHashCode(src) else 0
+    if (src != null) {
+        nav.evictStaleSourceHolders(src.source.id, sourceVersion, identity)
+    }
+    val listing = nav.keep(page, "listing:${src?.source?.id}:$categoryId:$sourceVersion:$identity") { Listing() }
+    LaunchedEffect(listing, src, sourceVersion, listing.attempt, nav.refreshSignal) {
         // A kept listing already has its pages; only a new or retried one loads
-        if (src != null && listing.items.isEmpty()) {
+        if (src != null && (src as? PluginMediaSource)?.isClosed != true && listing.items.isEmpty()) {
             listing.more(src, categoryId)
         }
     }
@@ -219,13 +250,39 @@ private fun retry(l: Listing) {
     l.attempt++
 }
 
+/** Retained per-tab [LibraryFilterSpec] state kept across Detail -> Back transitions. */
+private class LibraryFilterSpecsHolder {
+    var moviesSpec by mutableStateOf(LibraryFilterSpec())
+    var seriesSpec by mutableStateOf(LibraryFilterSpec())
+    var otherSpec by mutableStateOf(LibraryFilterSpec())
+    var tmdbBannerDismissed by mutableStateOf(false)
+
+    fun specFor(tab: LibraryTab): LibraryFilterSpec = when (tab) {
+        LibraryTab.MOVIES -> moviesSpec
+        LibraryTab.SERIES -> seriesSpec
+        LibraryTab.OTHER -> otherSpec
+        LibraryTab.SOURCES -> LibraryFilterSpec()
+    }
+
+    fun update(tab: LibraryTab, next: LibraryFilterSpec) {
+        val clean = next.normalized()
+        when (tab) {
+            LibraryTab.MOVIES -> moviesSpec = clean
+            LibraryTab.SERIES -> seriesSpec = clean
+            LibraryTab.OTHER -> otherSpec = clean
+            LibraryTab.SOURCES -> Unit
+        }
+    }
+}
+
 /**
  * Merged 媒体库 (`design-opus/mockups/library.html`, `docs/specs/09-infuse-home.md` P4):
  * - 4 tabs: 电影 / 剧集 / 其他视频 / 按播放源 (waits for persisted tab to avoid first-frame flash).
- * - Collects ONLY the Room Flow(s) needed by the active tab (filter counts collected only while
- *   the source filter sheet is open).
+ * - Full multi-dimensional filtering, bidirectional 6-field sorting, and instant in-library search
+ *   driven by [com.limelight.local.library.LibraryQueryEngine].
  * - Live scan refreshes are throttled (`>= 1 s`), bounded to `<= 120` rows (head + visible window),
- *   and respect `ux-spec §3.11.4` ray-hover freeze (300 ms commit on ray exit, head-only prepends).
+ *   verify out-of-window membership via `findMatchingTitleKeys` / `findMatchingOtherKeys`, and
+ *   respect `ux-spec §3.11.4` ray-hover freeze.
  */
 @Composable
 fun LibraryScreen(model: WallModel, nav: WallNav) {
@@ -243,18 +300,9 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var sourceFilterId by rememberSaveable { mutableStateOf<String?>(null) }
-    // A filter on a source that was just hidden or locked again would show an empty, telling grid
-    LaunchedEffect(privacy, sourceFilterId) {
-        val id = sourceFilterId
-        if (id != null && privacy.loaded && privacy.isExcluded(id)) sourceFilterId = null
-    }
-    var sortOrderName by rememberSaveable { mutableStateOf(LibrarySortOrder.RECENT_ADDED.name) }
-    val rawSortOrder = remember(sortOrderName) {
-        LibrarySortOrder.entries.firstOrNull { it.name == sortOrderName } ?: LibrarySortOrder.RECENT_ADDED
-    }
-
+    val specsHolder = nav.keep(Page.Tabs(Tab.Library), "source-filter-specs") { LibraryFilterSpecsHolder() }
     var selectedSourcePaneId by rememberSaveable { mutableStateOf(LocalVideoSource.ID) }
+
     val pendingSelected = nav.pendingLibrarySourceId
     LaunchedEffect(pendingSelected) {
         if (pendingSelected != null) {
@@ -270,7 +318,18 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
         if (pendingTab != null) {
             val targetTab = nav.consumePendingLibraryTab()
             if (targetTab != null) {
-                sourceFilterId = null
+                specsHolder.update(targetTab, LibraryFilterSpec())
+                model.setLastLibraryTab(targetTab)
+            }
+        }
+    }
+    val pendingFilter = nav.pendingLibraryFilter
+    LaunchedEffect(pendingFilter) {
+        if (pendingFilter != null) {
+            val pair = nav.consumePendingLibraryFilter()
+            if (pair != null) {
+                val (targetTab, targetSpec) = pair
+                specsHolder.update(targetTab, targetSpec)
                 model.setLastLibraryTab(targetTab)
             }
         }
@@ -280,33 +339,55 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     val activeTab = loadedTab
     if (activeTab == null) {
         Box(Modifier.fillMaxSize().background(Wall.Bg)) {
-            NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
+            NavBar(
+                Tab.Library,
+                nav::tab,
+                nav.settings,
+                solid = true,
+                onSearch = nav::openSearch,
+            )
         }
         return
     }
 
-    val effectiveSortOrder = remember(activeTab, rawSortOrder) {
-        if (rawSortOrder in LibrarySortOrder.supportedFor(activeTab)) rawSortOrder
-        else LibrarySortOrder.RECENT_ADDED
+    val activeSpec = specsHolder.specFor(activeTab)
+    // A filter on a source that was just hidden or locked again would show an empty, telling grid
+    LaunchedEffect(privacy, activeTab, activeSpec.sourceIds) {
+        if (!privacy.loaded) return@LaunchedEffect
+        for (tab in listOf(LibraryTab.MOVIES, LibraryTab.SERIES, LibraryTab.OTHER)) {
+            val spec = specsHolder.specFor(tab)
+            if (spec.sourceIds.any { privacy.isExcluded(it) }) {
+                specsHolder.update(tab, spec.copy(sourceIds = spec.sourceIds.filterNot { privacy.isExcluded(it) }.toSet()))
+            }
+        }
+    }
+    val tabCaps = remember(activeTab) { LibraryFilterCapabilities.forTab(activeTab) }
+    var queryDraft by remember(activeTab, activeSpec.query) { mutableStateOf(activeSpec.query) }
+    LaunchedEffect(activeTab, queryDraft) {
+        if (activeTab == LibraryTab.SOURCES) return@LaunchedEffect
+        val trimmed = queryDraft.trim()
+        if (trimmed == activeSpec.normalizedQuery) return@LaunchedEffect
+        delay(220)
+        specsHolder.update(activeTab, specsHolder.specFor(activeTab).copy(query = trimmed))
     }
 
-    var showSourceFilterSheet by remember { mutableStateOf(false) }
+    var showMultiFilterSheet by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
     var activeOtherMenuFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
     var fixMatchOtherFile by remember { mutableStateOf<LibraryFileEntity?>(null) }
     var retryingTmdb by remember { mutableStateOf(false) }
-    val hasOpenSheet = showSourceFilterSheet || showSortSheet || activeOtherMenuFile != null || fixMatchOtherFile != null
+    val hasOpenSheet = showMultiFilterSheet || showSortSheet || activeOtherMenuFile != null || fixMatchOtherFile != null
 
     val activeScanEntry = remember(scanProgress) {
         scanProgress.entries.firstOrNull { it.value.running }
     }
 
-    // Collect ONLY the single count Flow needed for the currently active tab
-    val activeTotalCount by remember(model, activeTab, sourceFilterId) {
+    // Collect ONLY the single filtered count Flow needed for the currently active tab
+    val activeTotalCount by remember(model, activeTab, activeSpec) {
         when (activeTab) {
-            LibraryTab.MOVIES -> model.observeLibraryTitleCount(TitleKind.MOVIE, sourceFilterId)
-            LibraryTab.SERIES -> model.observeLibraryTitleCount(TitleKind.SERIES, sourceFilterId)
-            LibraryTab.OTHER -> model.observeLibraryOtherCount(sourceFilterId)
+            LibraryTab.MOVIES -> model.observeFilteredLibraryTitleCount(TitleKind.MOVIE, activeSpec)
+            LibraryTab.SERIES -> model.observeFilteredLibraryTitleCount(TitleKind.SERIES, activeSpec)
+            LibraryTab.OTHER -> model.observeFilteredLibraryOtherCount(activeSpec)
             LibraryTab.SOURCES -> emptyFlow()
         }
     }.collectAsState(0)
@@ -316,16 +397,11 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
         if (activeTab == LibraryTab.OTHER) model.otherVideosProgressMap else emptyFlow()
     }.collectAsState(emptyMap())
 
-    val filterButtonLabel = sourceFilterId?.let { id ->
-        model.sourceDisplayName(id)
-    } ?: stringResource(R.string.lib_filter_all_sources)
-
-    val sortButtonLabel = sortOrderLabel(effectiveSortOrder)
-
-    val showTmdbBanner = activeTab != LibraryTab.SOURCES && (
+    // Fix suppress intrusive KeyMissing banner when pending == 0, and allow session dismiss
+    val showTmdbBanner = !specsHolder.tmdbBannerDismissed && activeTab != LibraryTab.SOURCES && (
         tmdbStatus is TmdbStatus.Unreachable ||
-            tmdbStatus is TmdbStatus.KeyMissing ||
-            tmdbStatus is TmdbStatus.KeyRejected
+            tmdbStatus is TmdbStatus.KeyRejected ||
+            (tmdbStatus is TmdbStatus.KeyMissing && libraryStats.pending > 0)
         )
 
     LibraryModalFocusHost(
@@ -337,15 +413,15 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                     .fillMaxSize()
                     .padding(top = 96.dp),
             ) {
-            // Sub-tab bar + right-aligned filter & sort pills (`library.html`)
+            // Sub-tab bar + right-aligned instant search, bidirectional sort & multi-filter pill (``)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = Wall.Margin, vertical = 12.dp),
+                    .padding(horizontal = Wall.Margin, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TabChip(
@@ -369,26 +445,43 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                 Spacer(Modifier.weight(1f))
 
                 if (activeTab != LibraryTab.SOURCES) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        WallButton(
-                            text = filterButtonLabel,
-                            onClick = { showSourceFilterSheet = true },
-                            trailing = WallIcons.ChevD,
-                            kind = if (sourceFilterId != null) ButtonKind.Plain else ButtonKind.Ghost,
-                            small = true,
-                        )
-                        WallButton(
-                            text = sortButtonLabel,
-                            onClick = { showSortSheet = true },
-                            trailing = WallIcons.ChevD,
-                            kind = ButtonKind.Ghost,
-                            small = true,
-                        )
-                    }
+                    LibraryControlBar(
+                        spec = activeSpec,
+                        queryDraft = queryDraft,
+                        onQueryDraftChange = { queryDraft = it },
+                        onQuerySubmit = { submitted ->
+                            queryDraft = submitted.trim()
+                            specsHolder.update(activeTab, activeSpec.copy(query = submitted.trim()))
+                        },
+                        onOpenSortSheet = { showSortSheet = true },
+                        onToggleSortDirection = {
+                            specsHolder.update(activeTab, activeSpec.copy(sortDescending = !activeSpec.sortDescending))
+                        },
+                        onOpenFilterSheet = { showMultiFilterSheet = true },
+                    )
                 }
+            }
+
+            if (activeTab != LibraryTab.SOURCES && !activeSpec.isDefault) {
+                LibraryActiveFilterStrip(
+                    spec = activeSpec,
+                    sourceNameFor = { model.sourceDisplayName(it) },
+                    onUpdateSpec = { updated ->
+                        queryDraft = updated.query
+                        specsHolder.update(activeTab, updated)
+                    },
+                    onResetAll = {
+                        queryDraft = ""
+                        specsHolder.update(
+                            activeTab,
+                            LibraryFilterSpec(
+                                sortField = activeSpec.sortField,
+                                sortDescending = activeSpec.sortDescending,
+                            ),
+                        )
+                    },
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
             }
 
             if (showTmdbBanner) {
@@ -408,6 +501,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                         }
                     },
                     onOpenSettings = { nav.openSettingsMetadata() },
+                    onDismiss = { specsHolder.tmdbBannerDismissed = true },
                     modifier = Modifier.padding(start = Wall.Margin, end = Wall.Margin, bottom = 12.dp),
                 )
             }
@@ -416,14 +510,14 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = Wall.Margin, end = Wall.Margin, bottom = 12.dp),
+                        .padding(start = Wall.Margin, end = Wall.Margin, bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
                     val formattedCount = remember(activeTotalCount) { formatLibraryCount(activeTotalCount) }
                     val countText = when (activeTab) {
                         LibraryTab.MOVIES, LibraryTab.SERIES -> stringResource(R.string.lib_count_works, formattedCount)
-                        LibraryTab.OTHER -> stringResource(R.string.lib_count_other_hint, formattedCount)
+                        LibraryTab.OTHER -> stringResource(R.string.lib_other_count_short, formattedCount)
                         LibraryTab.SOURCES -> ""
                     }
                     Text(
@@ -448,34 +542,58 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                 when (activeTab) {
                     LibraryTab.MOVIES -> PaginatedTitlesTab(
                         kind = TitleKind.MOVIE,
-                        sourceFilterId = sourceFilterId,
-                        sortOrder = effectiveSortOrder,
+                        filterSpec = activeSpec,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
                         nav = nav,
-                        onClearFilter = { sourceFilterId = null },
+                        onClearFilter = {
+                            queryDraft = ""
+                            specsHolder.update(
+                                LibraryTab.MOVIES,
+                                LibraryFilterSpec(
+                                    sortField = activeSpec.sortField,
+                                    sortDescending = activeSpec.sortDescending,
+                                ),
+                            )
+                        },
                     )
                     LibraryTab.SERIES -> PaginatedTitlesTab(
                         kind = TitleKind.SERIES,
-                        sourceFilterId = sourceFilterId,
-                        sortOrder = effectiveSortOrder,
+                        filterSpec = activeSpec,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         model = model,
                         nav = nav,
-                        onClearFilter = { sourceFilterId = null },
+                        onClearFilter = {
+                            queryDraft = ""
+                            specsHolder.update(
+                                LibraryTab.SERIES,
+                                LibraryFilterSpec(
+                                    sortField = activeSpec.sortField,
+                                    sortDescending = activeSpec.sortDescending,
+                                ),
+                            )
+                        },
                     )
                     LibraryTab.OTHER -> PaginatedOtherVideosTab(
-                        sourceFilterId = sourceFilterId,
-                        sortOrder = effectiveSortOrder,
+                        filterSpec = activeSpec,
                         scanning = activeScanEntry != null,
                         tmdbClient = tmdbClient,
                         progressMap = otherProgressMap,
                         model = model,
                         nav = nav,
                         onOpenMenu = { activeOtherMenuFile = it },
-                        onClearFilter = { sourceFilterId = null },
+                        onClearFilter = {
+                            queryDraft = ""
+                            specsHolder.update(
+                                LibraryTab.OTHER,
+                                LibraryFilterSpec(
+                                    sortField = activeSpec.sortField,
+                                    sortDescending = activeSpec.sortDescending,
+                                ),
+                            )
+                        },
                     )
                     LibraryTab.SOURCES -> BySourceBrowserPane(
                         sources = sources,
@@ -491,29 +609,37 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
             }
         }
 
-            NavBar(Tab.Library, nav::tab, nav.settings, solid = true, onSearch = nav::openSearch)
+            NavBar(
+                Tab.Library,
+                nav::tab,
+                nav.settings,
+                solid = true,
+                onSearch = nav::openSearch,
+            )
         },
         modal = {
-            if (showSourceFilterSheet) {
-                SourceFilterSheetHost(
+            if (showMultiFilterSheet && activeTab != LibraryTab.SOURCES) {
+                LibraryMultiFilterSheetHost(
                     activeTab = activeTab,
                     sources = sources,
-                    selectedSourceId = sourceFilterId,
+                    initialSpec = activeSpec,
                     model = model,
-                    onSelect = { chosen ->
-                        sourceFilterId = chosen
-                        showSourceFilterSheet = false
+                    onApply = { chosen ->
+                        queryDraft = chosen.query
+                        specsHolder.update(activeTab, chosen)
+                        showMultiFilterSheet = false
                     },
-                    onDismiss = { showSourceFilterSheet = false },
+                    onDismiss = { showMultiFilterSheet = false },
                 )
             }
 
-            if (showSortSheet) {
-                LibrarySortSheet(
-                    options = LibrarySortOrder.supportedFor(activeTab),
-                    selected = effectiveSortOrder,
-                    onSelect = { chosen ->
-                        sortOrderName = chosen.name
+            if (showSortSheet && activeTab != LibraryTab.SOURCES) {
+                LibraryBidirectionalSortSheet(
+                    supportedFields = tabCaps.supportedSortFields,
+                    selectedField = activeSpec.sortField,
+                    descending = activeSpec.sortDescending,
+                    onSelect = { field, desc ->
+                        specsHolder.update(activeTab, activeSpec.copy(sortField = field, sortDescending = desc))
                         showSortSheet = false
                     },
                     onDismiss = { showSortSheet = false },
@@ -577,14 +703,14 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
     )
 }
 
-/** Collects per-source counts & unfiltered total ONLY while the source filter sheet is open. */
+/** Collects per-source counts, dynamic genres, year buckets, and live match preview ONLY while the filter sheet is open. */
 @Composable
-private fun SourceFilterSheetHost(
+private fun LibraryMultiFilterSheetHost(
     activeTab: LibraryTab,
     sources: List<MediaSource>,
-    selectedSourceId: String?,
+    initialSpec: LibraryFilterSpec,
     model: WallModel,
-    onSelect: (String?) -> Unit,
+    onApply: (LibraryFilterSpec) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val librarySourcesMeta by model.librarySourcesMeta.collectAsState()
@@ -596,16 +722,39 @@ private fun SourceFilterSheetHost(
             LibraryTab.SOURCES -> emptyFlow()
         }
     }.collectAsState(emptyMap())
-    val totalAllCount by remember(model, activeTab) {
+
+    var draftSpec by remember(activeTab, initialSpec) { mutableStateOf(initialSpec) }
+    var genres by remember(activeTab) { mutableStateOf<List<LibraryFacetCount>>(emptyList()) }
+    var yearBuckets by remember(activeTab) { mutableStateOf<List<LibraryYearBucket>>(emptyList()) }
+
+    val previewCount by remember(model, activeTab, draftSpec) {
         when (activeTab) {
-            LibraryTab.MOVIES -> model.observeLibraryTitleCount(TitleKind.MOVIE, null)
-            LibraryTab.SERIES -> model.observeLibraryTitleCount(TitleKind.SERIES, null)
-            LibraryTab.OTHER -> model.observeLibraryOtherCount(null)
+            LibraryTab.MOVIES -> model.observeFilteredLibraryTitleCount(TitleKind.MOVIE, draftSpec)
+            LibraryTab.SERIES -> model.observeFilteredLibraryTitleCount(TitleKind.SERIES, draftSpec)
+            LibraryTab.OTHER -> model.observeFilteredLibraryOtherCount(draftSpec)
             LibraryTab.SOURCES -> emptyFlow()
         }
-    }.collectAsState(0)
+    }.collectAsState(null)
 
-    // derivedStateOf tracks model.shelves[sid] SnapshotStateMap transitions (Ready -> Failed) reactively
+    val privacyEpoch by model.privacyEpoch.collectAsState()
+    LaunchedEffect(activeTab, privacyEpoch, draftSpec.sourceIds, draftSpec.genres, draftSpec.watchFilter, draftSpec.favoriteOnly, draftSpec.minRating, draftSpec.specs, draftSpec.query) {
+        when (activeTab) {
+            LibraryTab.MOVIES -> {
+                genres = model.loadLibraryGenres(TitleKind.MOVIE, draftSpec.copy(genres = emptySet()))
+                yearBuckets = model.loadLibraryYearBuckets(TitleKind.MOVIE, draftSpec)
+            }
+            LibraryTab.SERIES -> {
+                genres = model.loadLibraryGenres(TitleKind.SERIES, draftSpec.copy(genres = emptySet()))
+                yearBuckets = model.loadLibraryYearBuckets(TitleKind.SERIES, draftSpec)
+            }
+            LibraryTab.OTHER -> {
+                genres = emptyList()
+                yearBuckets = model.loadLibraryOtherYearBuckets(draftSpec)
+            }
+            LibraryTab.SOURCES -> Unit
+        }
+    }
+
     val filterOptions by remember(sources, countsBySource, librarySourcesMeta) {
         derivedStateOf {
             buildSourceFilterOptions(
@@ -617,12 +766,15 @@ private fun SourceFilterSheetHost(
         }
     }
 
-    LibrarySourceFilterSheet(
-        options = filterOptions,
-        selectedSourceId = selectedSourceId,
-        isOtherTab = activeTab == LibraryTab.OTHER,
-        totalAllCount = totalAllCount,
-        onSelect = onSelect,
+    LibraryMultiFilterSheet(
+        activeTab = activeTab,
+        initialSpec = initialSpec,
+        sourceOptions = filterOptions,
+        availableGenres = genres,
+        availableYearBuckets = yearBuckets,
+        previewCount = previewCount,
+        onDraftChanged = { draftSpec = it },
+        onApply = onApply,
         onDismiss = onDismiss,
     )
 }
@@ -663,6 +815,7 @@ private fun TmdbUnavailableBanner(
     retrying: Boolean,
     onRetry: () -> Unit,
     onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val message = when (status) {
@@ -675,16 +828,22 @@ private fun TmdbUnavailableBanner(
         }
         else -> return
     }
+    val isSoftNotice = status is TmdbStatus.KeyMissing
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Wall.Radius))
             .background(Wall.Surface)
-            .padding(horizontal = 24.dp, vertical = 14.dp),
+            .padding(horizontal = 24.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Icon(WallIcons.Alert, null, Modifier.size(28.dp), tint = Wall.Danger)
+        Icon(
+            imageVector = if (isSoftNotice) WallIcons.Info else WallIcons.Alert,
+            contentDescription = null,
+            modifier = Modifier.size(26.dp),
+            tint = if (isSoftNotice) Wall.Accent else Wall.Danger,
+        )
         Text(
             text = message,
             style = WallType.Caption,
@@ -705,55 +864,115 @@ private fun TmdbUnavailableBanner(
             kind = ButtonKind.Plain,
             small = true,
         )
+        RoundButton(
+            icon = WallIcons.Close,
+            onClick = onDismiss,
+            filled = false,
+            contentDescription = stringResource(R.string.lib_dismiss_banner),
+        )
     }
 }
 
 @Composable
 private fun PaginatedTitlesTab(
     kind: TitleKind,
-    sourceFilterId: String?,
-    sortOrder: LibrarySortOrder,
+    filterSpec: LibraryFilterSpec,
     scanning: Boolean,
     tmdbClient: TmdbClient?,
     model: WallModel,
     nav: WallNav,
     onClearFilter: () -> Unit,
 ) {
-    val pageKey = "lib-grid:${kind.name}:${sourceFilterId.orEmpty()}:${sortOrder.name}"
-    val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
-    val countFlow = remember(model, kind, sourceFilterId) {
-        model.observeLibraryTitleCount(kind, sourceFilterId)
+    val specKey = remember(kind, filterSpec) { "${kind.name}:${filterSpec.hashCode()}" }
+    val gridState = nav.keep(Page.Tabs(Tab.Library), "lib-grid:$specKey") { LazyGridState() }
+    val countFlow = remember(model, kind, filterSpec) {
+        model.observeFilteredLibraryTitleCount(kind, filterSpec)
     }
-    // Hidden or locked sources leave (and opened ones join) from a fresh first page
+    var retryToken by remember(kind, filterSpec) { mutableIntStateOf(0) }
     val privacyEpoch by model.privacyEpoch.collectAsState()
-    PaginatedTitlesTabCore(
+    val feed = remember(kind, filterSpec, retryToken, privacyEpoch) {
+        LibraryPaginatedFeed(
+            pageSize = LibraryGridWindowMerger.PAGE_SIZE,
+            includeHeadOnRefresh = filterSpec.sortField == LibrarySortField.RECENT_ADDED && filterSpec.sortDescending,
+            keyOf = { it.titleKey },
+            loadPage = { limit, offset ->
+                model.loadFilteredLibraryTitlePage(
+                    kind = kind,
+                    spec = filterSpec,
+                    limit = limit,
+                    offset = offset,
+                )
+            },
+            findExistingKeys = { keys ->
+                model.findMatchingLibraryTitleKeys(
+                    kind = kind,
+                    spec = filterSpec,
+                    keys = keys,
+                )
+            },
+            firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
+        )
+    }
+    val snap by feed.state.collectAsState()
+    val currentSnap by rememberUpdatedState(snap)
+
+    val hoveredKeys = remember(kind, filterSpec) { mutableStateMapOf<String, Boolean>() }
+    val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
+    val isAtTop by remember(gridState) {
+        derivedStateOf { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 }
+    }
+    LaunchedEffect(isGridHovered, isAtTop, feed) {
+        feed.updateHoverAndScroll(hovered = isGridHovered, atTop = isAtTop)
+        if (feed.hasFlushablePending()) {
+            delay(LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS)
+            feed.flushPendingIfEligible()
+        }
+    }
+    LaunchedEffect(feed, countFlow) {
+        feed.run(countFlow)
+    }
+    val nearEnd by remember(gridState) {
+        derivedStateOf {
+            val totalLoaded = gridState.layoutInfo.totalItemsCount
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            totalLoaded > 0 && lastVisible >= totalLoaded - 24
+        }
+    }
+    LaunchedEffect(feed) {
+        snapshotFlow {
+            val s = currentSnap
+            if (nearEnd && s.hasMore && !s.loadingMore && s.loadMoreError == null && s.items.isNotEmpty()) {
+                s.items.size
+            } else {
+                -1
+            }
+        }.distinctUntilChanged().filter { it >= 0 }.collect {
+            feed.loadMore()
+        }
+    }
+    val latestTotal = snap.latestTotalCount ?: 0
+    LibraryTitlesGridContent(
+        items = snap.items,
+        loadingInitial = !snap.loadedOnce || (snap.items.isEmpty() && scanning && latestTotal > 0 && snap.loadError == null),
+        loadError = snap.loadError,
+        loadMoreError = snap.loadMoreError,
+        filteredBySource = !filterSpec.isDefault,
         kind = kind,
-        sourceFilterId = sourceFilterId,
-        sortOrder = sortOrder,
-        scanning = scanning,
         tmdbClient = tmdbClient,
         gridState = gridState,
-        countFlow = countFlow,
-        loadPage = { limit, offset ->
-            model.loadLibraryTitlePage(
-                kind = kind,
-                sourceId = sourceFilterId,
-                sort = sortOrder,
-                limit = limit,
-                offset = offset,
-            )
-        },
-        findExistingKeys = { keys ->
-            model.findExistingLibraryTitleKeys(
-                kind = kind,
-                sourceId = sourceFilterId,
-                keys = keys,
-            )
-        },
         onOpenTitle = { nav.openLibraryTitle(it) },
         onClearFilter = onClearFilter,
         onAddSource = { nav.openAddSource() },
-        resetKey = privacyEpoch,
+        onRetry = {
+            if (snap.items.isNotEmpty() && snap.loadMoreError != null) {
+                feed.clearLoadMoreError()
+            } else {
+                retryToken++
+            }
+        },
+        onCardHoverChanged = { key, hovered ->
+            if (hovered) hoveredKeys[key] = true else hoveredKeys.remove(key)
+        },
     )
 }
 
@@ -771,7 +990,6 @@ internal fun PaginatedTitlesTabCore(
     onClearFilter: () -> Unit,
     onAddSource: () -> Unit,
     findExistingKeys: (suspend (Collection<String>) -> Set<String>)? = null,
-    /** A new value starts the grid over from its first page. */
     resetKey: Int = 0,
     throttleMs: Long = LibraryGridWindowMerger.LIVE_REFRESH_THROTTLE_MS,
     rayLeaveCommitDelayMs: Long = LibraryGridWindowMerger.RAY_LEAVE_COMMIT_DELAY_MS,
@@ -921,7 +1139,7 @@ internal fun LibraryTitlesGridContent(
                 )
                 if (filteredBySource) {
                     WallButton(
-                        text = stringResource(R.string.lib_clear_source_filter),
+                        text = stringResource(R.string.filter_reset_all),
                         onClick = onClearFilter,
                         kind = ButtonKind.Plain,
                         small = true,
@@ -947,6 +1165,9 @@ internal fun LibraryTitlesGridContent(
                 verticalArrangement = Arrangement.spacedBy(26.dp),
             ) {
                 items(deduped, key = { it.titleKey }) { row ->
+                    val ratingBadge = remember(row.rating, row.voteCount) {
+                        LibraryRating.displayRating(row.rating, row.voteCount)?.let { "%.1f".format(it) }
+                    }
                     LibraryPosterCard(
                         title = row.title,
                         year = row.year,
@@ -956,6 +1177,7 @@ internal fun LibraryTitlesGridContent(
                         onClick = { onOpenTitle(row.titleKey) },
                         width = 172.dp,
                         height = 258.dp,
+                        ratingText = ratingBadge,
                         onHoverChanged = onCardHoverChanged?.let { cb -> { h -> cb(row.titleKey, h) } },
                     )
                 }
@@ -978,8 +1200,7 @@ internal fun LibraryTitlesGridContent(
 
 @Composable
 private fun PaginatedOtherVideosTab(
-    sourceFilterId: String?,
-    sortOrder: LibrarySortOrder,
+    filterSpec: LibraryFilterSpec,
     scanning: Boolean,
     tmdbClient: TmdbClient?,
     progressMap: Map<Pair<String, String>, WatchProgress>,
@@ -988,31 +1209,29 @@ private fun PaginatedOtherVideosTab(
     onOpenMenu: (LibraryFileEntity) -> Unit,
     onClearFilter: () -> Unit,
 ) {
-    val pageKey = "lib-other:${sourceFilterId.orEmpty()}:${sortOrder.name}"
+    val pageKey = "lib-other:${filterSpec.hashCode()}"
     val gridState = nav.keep(Page.Tabs(Tab.Library), pageKey) { LazyGridState() }
-    val countFlow = remember(model, sourceFilterId) {
-        model.observeLibraryOtherCount(sourceFilterId)
+    val countFlow = remember(model, filterSpec) {
+        model.observeFilteredLibraryOtherCount(filterSpec)
     }
-    var retryToken by remember(sourceFilterId, sortOrder) { mutableIntStateOf(0) }
-    // Hidden or locked sources leave (and opened ones join) from a fresh first page
+    var retryToken by remember(filterSpec) { mutableIntStateOf(0) }
     val privacyEpoch by model.privacyEpoch.collectAsState()
-    val feed = remember(sourceFilterId, sortOrder, retryToken, privacyEpoch) {
+    val feed = remember(filterSpec, retryToken, privacyEpoch) {
         LibraryPaginatedFeed(
             pageSize = LibraryGridWindowMerger.OTHER_PAGE_SIZE,
-            includeHeadOnRefresh = sortOrder == LibrarySortOrder.RECENT_ADDED,
+            includeHeadOnRefresh = filterSpec.sortField == LibrarySortField.RECENT_ADDED && filterSpec.sortDescending,
             keyOf = { "${it.sourceId}\u0000${it.itemId}" },
             loadPage = { limit, offset ->
-                model.loadLibraryOtherPage(
-                    sourceId = sourceFilterId,
-                    sort = sortOrder,
+                model.loadFilteredLibraryOtherPage(
+                    spec = filterSpec,
                     limit = limit,
                     offset = offset,
                 )
             },
             findExistingKeys = { keys ->
-                model.findExistingLibraryOtherKeys(
-                    sourceId = sourceFilterId,
-                    keys = keys,
+                model.findMatchingLibraryOtherKeys(
+                    spec = filterSpec,
+                    encodedKeys = keys,
                 )
             },
             firstVisibleIndexProvider = { gridState.firstVisibleItemIndex },
@@ -1021,7 +1240,7 @@ private fun PaginatedOtherVideosTab(
     val snap by feed.state.collectAsState()
     val currentSnap by rememberUpdatedState(snap)
 
-    val hoveredKeys = remember(sourceFilterId, sortOrder) { mutableStateMapOf<String, Boolean>() }
+    val hoveredKeys = remember(filterSpec) { mutableStateMapOf<String, Boolean>() }
     val isGridHovered by remember(hoveredKeys) { derivedStateOf { hoveredKeys.values.any { it } } }
     val isAtTop by remember(gridState) {
         derivedStateOf { gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset == 0 }
@@ -1064,7 +1283,7 @@ private fun PaginatedOtherVideosTab(
         loadingInitial = !snap.loadedOnce || (snap.items.isEmpty() && scanning && latestTotal > 0 && snap.loadError == null),
         loadError = snap.loadError,
         loadMoreError = snap.loadMoreError,
-        filteredBySource = sourceFilterId != null,
+        filteredBySource = !filterSpec.isDefault,
         progressMap = progressMap,
         sourceNameFor = { model.sourceDisplayName(it) },
         tmdbClient = tmdbClient,
@@ -1154,7 +1373,7 @@ internal fun LibraryOtherVideosGridContent(
                 )
                 if (filteredBySource) {
                     WallButton(
-                        text = stringResource(R.string.lib_clear_source_filter),
+                        text = stringResource(R.string.filter_reset_all),
                         onClick = onClearFilter,
                         kind = ButtonKind.Plain,
                         small = true,
@@ -1370,7 +1589,9 @@ private fun BySourceBrowserPane(
     } else {
         sources.firstOrNull { it.source.id == selectedId } ?: sources.firstOrNull()
     }
-    val listing = rememberListing(nav, Page.Tabs(Tab.Library), selected, MediaSource.ROOT)
+    val sourceVersions by model.sourceConfigVersions.collectAsState()
+    val selectedVersion = selected?.let { sourceVersions[it.source.id] ?: 0L } ?: 0L
+    val listing = rememberListing(nav, Page.Tabs(Tab.Library), selected, MediaSource.ROOT, selectedVersion)
     val selectedIndexedWorks by remember(model, selected?.source?.id) {
         selected?.let { model.observeActiveWorkCountBySource(it.source.id) } ?: MutableStateFlow(0)
     }.collectAsState(0)
@@ -1470,16 +1691,43 @@ private fun BySourceBrowserPane(
                 )
             }
         } else if (selected != null) {
+            var resolvedRootScope by remember(selected.source.id) { mutableStateOf<ResolvedSourceScope?>(null) }
+            LaunchedEffect(selected.source.id) {
+                resolvedRootScope = SourceCapabilityResolver.resolve(selected, MediaSource.ROOT)
+            }
             Column(Modifier.weight(1f).fillMaxHeight()) {
-                Text(selected.source.name, style = WallType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    selected.source.description,
-                    style = WallType.Caption,
-                    color = Wall.Text2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 20.dp),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(selected.source.name, style = WallType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            selected.source.description,
+                            style = WallType.Caption,
+                            color = Wall.Text2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                    if (resolvedRootScope?.supportsSearch == true) {
+                        CompactFilterPill(
+                            text = stringResource(R.string.search_this_source),
+                            icon = WallIcons.Search,
+                            onClick = { nav.openSearchWith("", targetSourceId = selected.source.id) },
+                        )
+                    }
+                    if (resolvedRootScope?.hasAnyControls == true) {
+                        CompactFilterPill(
+                            text = stringResource(R.string.filter_btn),
+                            icon = WallIcons.Sliders,
+                            onClick = { nav.category(selected, MediaSource.ROOT, selected.source.name) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     CompositionLocalProvider(LocalMediaSource provides selected) {
                         FolderPane(
@@ -1938,104 +2186,642 @@ internal fun LibrarySheetCheckRow(
     }
 }
 
+/** Lifecycle-managed holder keeping [SourceBrowsePaginator], grid scroll, and UI state across Detail -> Back. */
+private class GridBrowseHolder(
+    src: MediaSource,
+    initialSpec: SourceBrowseSpec,
+) : Closeable {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val paginator = SourceBrowsePaginator(
+        scope = scope,
+        source = src,
+        initialSpec = initialSpec,
+    )
+    val gridState = LazyGridState()
+    var hideWatched by mutableStateOf(false)
+    var queryDraft by mutableStateOf(initialSpec.query)
+    var userModifiedSelections by mutableStateOf(false)
+    var initialized by mutableStateOf(false)
+
+    override fun close() {
+        paginator.cancel()
+        scope.cancel()
+    }
+}
+
 /**
- * One category or folder as a 6 column grid of posters (library.html, grid).
- * The poster carries the title, so nothing is repeated under it.
+ * seam rule: because `SourceFilterWireCodec` omits blank single values on the wire,
+ * clearing/changing/resetting any dimension pre-filled by [FiltersSpec.presetFilters] on a
+ * non-root subcategory (`categoryId = "genre:xxx"`) must escape `categoryId` back to
+ * [MediaSource.ROOT] so the plugin does not backfill the cleared preset from `categoryId`.
+ */
+internal fun resolveBrowseCategoryForSelections(
+    originalCategoryId: String,
+    presetFilters: Map<String, FilterSelection>,
+    nextSelections: Map<String, FilterSelection>,
+): String {
+    if (originalCategoryId == MediaSource.ROOT || presetFilters.isEmpty()) {
+        return originalCategoryId
+    }
+    val escapedPreset = presetFilters.entries.any { (key, presetVal) ->
+        val nextVal = nextSelections[key]
+        nextVal == null || nextVal.isEmpty() || nextVal != presetVal
+    }
+    return if (escapedPreset) MediaSource.ROOT else originalCategoryId
+}
+
+private fun isSourceItemWatched(item: Item, progress: WatchProgress?): Boolean {
+    if (progress != null) {
+        if (LibraryWatchState.isResumable(progress)) return false
+        if (LibraryWatchState.isWatched(progress)) return true
+    }
+    return item.played == true && (item.progressMs == null || item.progressMs <= 0L)
+}
+
+/**
+ * One category or folder as a 6-column grid of posters (`library.html`, ``):
+ * - Resolves real capabilities via [SourceCapabilityResolver] (never guesses from interface type).
+ * - Paginates through [SourceBrowsePaginator] consuming opaque `nextCursor` safely across pages.
+ * - Exposes inline browse query, sort selector, 960dp [SourceFilterSheet] (`SELECT`/`MULTI`/`TOGGLE`/`YEAR_MONTH`),
+ *   `hideWatched` toggle, active criteria strip, and [com.limelight.local.search.SearchHistoryStore] structured presets.
  */
 @Composable
 fun GridScreen(model: WallModel, nav: WallNav, page: Page.Grid) {
-    val src = model.source(page.sourceId)
-    val listing = rememberListing(nav, page, src, page.categoryId)
-    val grid = nav.keep(page, "grid") { LazyGridState() }
-    val nearEnd by remember {
+    val allSources by model.sources.collectAsState()
+    val sourceVersions by model.sourceConfigVersions.collectAsState()
+    val sourceVersion = sourceVersions[page.sourceId] ?: 0L
+    val src = remember(allSources, page.sourceId, sourceVersion) {
+        allSources.firstOrNull { it.source.id == page.sourceId }
+            ?.takeIf { (it as? PluginMediaSource)?.isClosed != true }
+    }
+    val context = LocalContext.current
+    val initialSpec = remember(page) {
+        SourceBrowseSpec(
+            sourceId = page.sourceId,
+            categoryId = page.categoryId,
+            query = page.initialQuery,
+            sort = page.initialSort,
+            selections = page.initialSelections,
+        ).normalized()
+    }
+    val holder = src?.let { s ->
+        val identity = System.identityHashCode(s)
+        val holderKey = "filtered-grid:${s.source.id}:${page.categoryId}:$sourceVersion:$identity"
+        nav.evictStaleSourceHolders(s.source.id, sourceVersion, identity)
+        nav.keep(page, holderKey) {
+            GridBrowseHolder(s, initialSpec)
+        }
+    }
+
+    if (src == null || holder == null) {
+        Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+            Box(Modifier.offset(64.dp, 32.dp)) { RoundButton(WallIcons.ChevL, { nav.back() }, filled = true) }
+            Box(Modifier.offset(64.dp, 160.dp)) { Notice(stringResource(R.string.library_source_missing)) }
+        }
+        return
+    }
+
+    val browseState by holder.paginator.state.collectAsState()
+    val progressMap by remember(model, page.sourceId) {
+        model.progressMapForSource(page.sourceId)
+    }.collectAsState(emptyMap())
+    val privacy by model.privacy.collectAsState()
+    val allPresets by model.searchHistory.filterPresets.collectAsState()
+    val scopePresets = remember(allPresets, privacy, page.sourceId, page.categoryId) {
+        if (privacy.hidesSearchHistory || privacy.isExcluded(page.sourceId)) {
+            emptyList()
+        } else {
+            model.searchHistory.filterPresetsFor(page.sourceId, page.categoryId)
+        }
+    }
+
+    var showFilterSheet by remember { mutableStateOf(false) }
+    var filterSheetInitialGroupKey by remember { mutableStateOf<String?>(null) }
+    var showSortSheet by remember { mutableStateOf(false) }
+    var reconciliationNotice by remember { mutableStateOf<String?>(null) }
+    var lastRefreshSignal by remember(holder) { mutableIntStateOf(nav.refreshSignal) }
+
+    // Initial load (and reload when backAndRefresh increments nav.refreshSignal)
+    LaunchedEffect(holder, nav.refreshSignal) {
+        if (!holder.initialized || nav.refreshSignal != lastRefreshSignal) {
+            holder.initialized = true
+            lastRefreshSignal = nav.refreshSignal
+            holder.paginator.load(holder.paginator.state.value.spec)
+        }
+    }
+
+    // Keep hideWatched visibility predicate synced with Room watch progress without network calls
+    LaunchedEffect(holder, holder.hideWatched, progressMap) {
+        val hide = holder.hideWatched
+        val snapProgress = progressMap
+        holder.paginator.setVisiblePredicate { item ->
+            !hide || !isSourceItemWatched(item, snapProgress[item.id])
+        }
+    }
+
+    // Debounced inline query reload when supportsBrowseQuery is active
+    LaunchedEffect(holder.queryDraft, browseState.resolvedScope?.supportsBrowseQuery) {
+        if (browseState.resolvedScope?.supportsBrowseQuery != true) return@LaunchedEffect
+        val trimmed = holder.queryDraft.trim()
+        val currentQuery = holder.paginator.state.value.spec.query
+        if (trimmed == currentQuery) return@LaunchedEffect
+        delay(260)
+        holder.paginator.load(
+            holder.paginator.state.value.spec.copy(query = trimmed),
+            resolvedScope = holder.paginator.state.value.resolvedScope,
+        )
+    }
+
+    val currentBrowseState by rememberUpdatedState(browseState)
+    val nearEnd by remember(holder.gridState) {
         derivedStateOf {
-            val last = grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            last >= grid.layoutInfo.totalItemsCount - 12
+            val total = holder.gridState.layoutInfo.totalItemsCount
+            val last = holder.gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && last >= total - 12
         }
     }
-    LaunchedEffect(listing) {
-        // Keyed by the item count so a page that still leaves the end in view asks for the next one
-        snapshotFlow { if (nearEnd && listing.next != null && listing.items.isNotEmpty()) listing.items.size else -1 }
-            .filter { it >= 0 }.collect {
-            if (src != null) {
-                listing.more(src, page.categoryId)
+    LaunchedEffect(holder.paginator) {
+        snapshotFlow {
+            val s = currentBrowseState
+            if (nearEnd && s.hasMore && !s.loading && !s.loadingNextPage && s.error == null && s.items.isNotEmpty()) {
+                s.loadedPages to s.items.size
+            } else {
+                null
             }
+        }.distinctUntilChanged().filter { it != null }.collect {
+            holder.paginator.loadNextPage()
         }
     }
+
+    val resolvedScope = browseState.resolvedScope
+    val filtersSpec = resolvedScope?.filtersSpec ?: FiltersSpec.EMPTY
+    val effectiveSelections = remember(
+        holder.userModifiedSelections,
+        browseState.spec.selections,
+        filtersSpec.presetFilters,
+    ) {
+        if (!holder.userModifiedSelections && filtersSpec.presetFilters.isNotEmpty()) {
+            LinkedHashMap(filtersSpec.presetFilters).apply {
+                putAll(browseState.spec.selections)
+            }
+        } else {
+            browseState.spec.selections
+        }
+    }
+
+    fun applyCriteria(
+        newQuery: String = browseState.spec.query,
+        newSort: String? = browseState.spec.sort,
+        newSelections: Map<String, FilterSelection> = effectiveSelections,
+        recordHistory: Boolean = false,
+        markSelectionsModified: Boolean = false,
+    ) {
+        reconciliationNotice = null
+        if (markSelectionsModified) {
+            holder.userModifiedSelections = true
+        }
+        val nextCategoryId = if (holder.userModifiedSelections) {
+            resolveBrowseCategoryForSelections(
+                originalCategoryId = page.categoryId,
+                presetFilters = filtersSpec.presetFilters,
+                nextSelections = newSelections,
+            )
+        } else {
+            browseState.spec.categoryId
+        }
+        val nextSpec = browseState.spec.copy(
+            categoryId = nextCategoryId,
+            query = newQuery.trim(),
+            sort = newSort,
+            selections = newSelections,
+        ).normalized()
+        holder.queryDraft = nextSpec.query
+        if (recordHistory && (nextSpec.hasActiveCriteria || nextSpec.sort != null)) {
+            model.searchHistory.recordFilterPreset(
+                sourceId = page.sourceId,
+                scope = page.categoryId,
+                query = nextSpec.query,
+                sort = nextSpec.sort,
+                selections = nextSpec.selections,
+            )
+        }
+        val nextScope = browseState.resolvedScope?.let { scope ->
+            if (scope.categoryId == nextCategoryId) scope else scope.copy(categoryId = nextCategoryId)
+        }
+        holder.paginator.load(nextSpec, resolvedScope = nextScope)
+    }
+
+    val hasOpenSheet = showFilterSheet || showSortSheet
     val cellW: Dp = 172.dp
     val cellH: Dp = 258.dp
+
     CompositionLocalProvider(LocalMediaSource provides src) {
-        Box(Modifier.fillMaxSize()) {
-            val error = listing.error
-            when {
-                src == null -> Box(Modifier.offset(64.dp, 160.dp)) { Notice(stringResource(R.string.library_source_missing)) }
-                error != null && listing.items.isEmpty() -> Box(Modifier.offset(64.dp, 160.dp)) {
-                    SourceProblem(src, error, indexedWorksCount = 0, model = model, nav = nav) { retry(listing) }
-                }
-                listing.items.isEmpty() && listing.next != null -> Row(
-                    Modifier.offset(64.dp, 128.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
-                ) {
-                    repeat(6) { Skeleton(Modifier.size(cellW, cellH), 14.dp) }
-                }
-                listing.items.isEmpty() -> Text(
-                    stringResource(R.string.library_empty_videos),
-                    style = WallType.Body,
-                    color = Wall.Text2,
-                    modifier = Modifier.offset(64.dp, 160.dp),
-                )
-                else -> LazyVerticalGrid(
-                    GridCells.Fixed(6),
-                    Modifier.fillMaxSize(),
-                    state = grid,
-                    contentPadding = PaddingValues(start = Wall.Margin, end = Wall.Margin, top = 128.dp, bottom = 64.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(26.dp),
-                ) {
-                    items(listing.items.distinctBy { it.id }, key = { it.id }) { item ->
-                        if (item.isFolder) {
-                            val countLabel = item.childCount?.let { stringResource(R.string.home_folder_count, it) }
-                            FolderTile(
-                                item.title,
-                                countLabel,
-                                item.previews.ifEmpty { listOfNotNull(item.poster, item.thumb) },
-                                { nav.item(src, item) },
-                                Modifier.size(cellW, cellH),
+        LibraryModalFocusHost(
+            hasOpenSheet = hasOpenSheet,
+            modifier = Modifier.fillMaxSize().background(Wall.Bg),
+            content = {
+                Column(Modifier.fillMaxSize()) {
+                    // Header row: Back + Title + Source Count + Control Pills
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = Wall.Margin, end = Wall.Margin, top = 28.dp, bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = page.title,
+                                style = WallType.Head,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                        } else {
-                            Poster(
-                                item.title,
-                                item.poster ?: item.thumb ?: item.backdrop,
-                                { nav.item(src, item) },
-                                width = cellW,
-                                height = cellH,
+                            val countHint = page.count?.takeIf { !browseState.spec.hasActiveCriteria }
+                                ?: browseState.items.size.takeIf { browseState.loadedPages > 0 }
+                            val subLabel = countHint?.let { c ->
+                                stringResource(R.string.library_label_with_count, src.source.name, c)
+                            } ?: src.source.name
+                            Text(
+                                text = subLabel,
+                                style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 24.sp),
+                                color = Wall.Text2,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        SourceGridControlRow(
+                            resolvedScope = resolvedScope,
+                            queryText = holder.queryDraft,
+                            activeSort = browseState.spec.sort,
+                            activeSelections = effectiveSelections,
+                            hideWatched = holder.hideWatched,
+                            onQueryChange = { holder.queryDraft = it },
+                            onQuerySubmit = { submitted ->
+                                if (resolvedScope?.supportsBrowseQuery == true) {
+                                    applyCriteria(newQuery = submitted, recordHistory = submitted.isNotBlank())
+                                } else if (resolvedScope?.supportsSearch == true && submitted.isNotBlank()) {
+                                    nav.openSearchWith(
+                                        query = submitted,
+                                        targetSourceId = page.sourceId,
+                                        sort = browseState.spec.sort,
+                                        filters = effectiveSelections,
+                                    )
+                                }
+                            },
+                            onOpenSortSheet = { showSortSheet = true },
+                            onOpenQuickSelectGroup = { group ->
+                                filterSheetInitialGroupKey = group.key
+                                showFilterSheet = true
+                            },
+                            onOpenFilterSheet = {
+                                filterSheetInitialGroupKey = null
+                                showFilterSheet = true
+                            },
+                            onToggleHideWatched = { holder.hideWatched = !holder.hideWatched },
+                            onOpenGlobalSearchForSource = if (resolvedScope?.supportsSearch == true) {
+                                {
+                                    nav.openSearchWith(
+                                        query = "",
+                                        targetSourceId = page.sourceId,
+                                        sort = browseState.spec.sort,
+                                        filters = effectiveSelections,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+
+                    // Filter spec load failure inline retry banner (if filters() failed while browse succeeded)
+                    if (resolvedScope?.filterSpecError != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = Wall.Margin, end = Wall.Margin, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Notice(stringResource(R.string.filter_spec_retry), danger = false)
+                            WallButton(
+                                text = stringResource(R.string.action_retry),
+                                onClick = { holder.paginator.load(browseState.spec, resolvedScope = null) },
+                                small = true,
                             )
                         }
                     }
+
+                    // Row 2: Active criteria chips + Reset + Save Preset + Saved Presets
+                    SourceActiveCriteriaAndPresetsStrip(
+                        spec = filtersSpec,
+                        query = browseState.spec.query,
+                        activeSort = browseState.spec.sort,
+                        activeSelections = effectiveSelections,
+                        presets = scopePresets,
+                        reconciliationHint = reconciliationNotice,
+                        onClearQuery = { applyCriteria(newQuery = "") },
+                        onRemoveSelectionValue = { key, value ->
+                            val next = LinkedHashMap(effectiveSelections)
+                            when (val cur = next[key]) {
+                                is FilterSelection.Single -> next.remove(key)
+                                is FilterSelection.Multi -> {
+                                    val kept = if (value == null) emptyList() else cur.values.filterNot { it == value }
+                                    if (kept.isEmpty()) next.remove(key) else next[key] = FilterSelection.Multi(kept)
+                                }
+                                null -> Unit
+                            }
+                            applyCriteria(newSelections = next, markSelectionsModified = true)
+                        },
+                        onResetAll = {
+                            holder.hideWatched = false
+                            applyCriteria(
+                                newQuery = "",
+                                newSort = null,
+                                newSelections = emptyMap(),
+                                markSelectionsModified = true,
+                            )
+                        },
+                        onSavePreset = {
+                            model.searchHistory.recordFilterPreset(
+                                sourceId = page.sourceId,
+                                scope = page.categoryId,
+                                query = browseState.spec.query,
+                                sort = browseState.spec.sort,
+                                selections = effectiveSelections,
+                                pinned = true,
+                            )
+                            nav.toast(context.getString(R.string.filter_preset_saved))
+                        },
+                        onApplyPreset = { preset ->
+                            val restored = model.searchHistory.restoreFilterPreset(preset, filtersSpec)
+                            reconciliationNotice = if (restored.hasExpiredCriteria) {
+                                context.getString(R.string.filter_preset_expired)
+                            } else {
+                                null
+                            }
+                            holder.userModifiedSelections = true
+                            val nextCat = resolveBrowseCategoryForSelections(
+                                originalCategoryId = page.categoryId,
+                                presetFilters = filtersSpec.presetFilters,
+                                nextSelections = restored.effectiveSpec.selections,
+                            )
+                            val escapedSpec = restored.effectiveSpec.copy(categoryId = nextCat)
+                            holder.queryDraft = escapedSpec.query
+                            val nextScope = resolvedScope?.let { s ->
+                                if (s.categoryId == nextCat) s else s.copy(categoryId = nextCat)
+                            }
+                            holder.paginator.load(escapedSpec, resolvedScope = nextScope)
+                        },
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    )
+
+                    // Main poster grid area (fill remaining height cleanly at 800dp+)
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        val error = browseState.error
+                        when {
+                            error != null && browseState.items.isEmpty() -> Box(
+                                Modifier.padding(horizontal = Wall.Margin, vertical = 24.dp),
+                            ) {
+                                SourceProblem(src, error, indexedWorksCount = 0, model = model, nav = nav) {
+                                    holder.paginator.retry()
+                                }
+                            }
+                            browseState.loading && browseState.items.isEmpty() -> Row(
+                                Modifier.padding(horizontal = Wall.Margin, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                            ) {
+                                repeat(6) { Skeleton(Modifier.size(cellW, cellH), 14.dp) }
+                            }
+                            browseState.isEmptyWithMoreAvailable -> Column(
+                                modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 32.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.filter_all_hidden_more),
+                                    style = WallType.Body,
+                                    color = Wall.Text2,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    WallButton(
+                                        text = stringResource(R.string.filter_load_next_page),
+                                        onClick = { holder.paginator.loadNextPage() },
+                                        kind = ButtonKind.Primary,
+                                        small = true,
+                                    )
+                                    if (holder.hideWatched) {
+                                        WallButton(
+                                            text = stringResource(R.string.filter_show_watched),
+                                            onClick = { holder.hideWatched = false },
+                                            kind = ButtonKind.Plain,
+                                            small = true,
+                                        )
+                                    }
+                                }
+                            }
+                            browseState.isAllHiddenAtEnd -> Column(
+                                modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 32.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.filter_all_hidden),
+                                    style = WallType.Body,
+                                    color = Wall.Text2,
+                                )
+                                WallButton(
+                                    text = stringResource(R.string.filter_show_watched),
+                                    onClick = { holder.hideWatched = false },
+                                    kind = ButtonKind.Primary,
+                                    small = true,
+                                )
+                            }
+                            browseState.items.isEmpty() -> Column(
+                                modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 32.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                            ) {
+                                Text(
+                                    text = if (browseState.spec.hasActiveCriteria) {
+                                        stringResource(R.string.lib_empty_filtered)
+                                    } else {
+                                        stringResource(R.string.library_empty_videos)
+                                    },
+                                    style = WallType.Body,
+                                    color = Wall.Text2,
+                                )
+                                if (browseState.spec.hasActiveCriteria || effectiveSelections.isNotEmpty()) {
+                                    WallButton(
+                                        text = stringResource(R.string.filter_reset_all),
+                                        onClick = {
+                                            applyCriteria(
+                                                newQuery = "",
+                                                newSort = null,
+                                                newSelections = emptyMap(),
+                                                markSelectionsModified = true,
+                                            )
+                                        },
+                                        kind = ButtonKind.Plain,
+                                        small = true,
+                                    )
+                                }
+                            }
+                            else -> LazyVerticalGrid(
+                                columns = GridCells.Fixed(6),
+                                modifier = Modifier.fillMaxSize(),
+                                state = holder.gridState,
+                                contentPadding = PaddingValues(start = Wall.Margin, end = Wall.Margin, top = 8.dp, bottom = 56.dp),
+                                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                verticalArrangement = Arrangement.spacedBy(26.dp),
+                            ) {
+                                items(browseState.items.distinctBy { it.id }, key = { it.id }) { item ->
+                                    if (item.isFolder) {
+                                        val countLabel = item.childCount?.let { stringResource(R.string.home_folder_count, it) }
+                                        FolderTile(
+                                            item.title,
+                                            countLabel,
+                                            item.previews.ifEmpty { listOfNotNull(item.poster, item.thumb) },
+                                            { nav.item(src, item) },
+                                            Modifier.size(cellW, cellH),
+                                        )
+                                    } else {
+                                        val badge = remember(item.badges, item.stereoHint, item.rating) {
+                                            item.badges.firstOrNull()?.takeIf { it.isNotBlank() }
+                                                ?: when (item.stereoHint) {
+                                                    StereoHint.SBS, StereoHint.OU, StereoHint.MVHEVC -> "3D"
+                                                    StereoHint.VR180 -> "VR180"
+                                                    StereoHint.VR360 -> "VR360"
+                                                    StereoHint.MONO -> item.rating?.takeIf { it > 0f }?.let { "%.1f".format(it) }
+                                                }
+                                        }
+                                        val meta = remember(item.year, item.rating, badge) {
+                                            listOfNotNull(
+                                                item.year?.takeIf { it > 0 }?.toString(),
+                                                item.rating?.takeIf { it > 0f && badge != "%.1f".format(it) }?.let { "%.1f".format(it) },
+                                            ).joinToString(" · ").takeIf { it.isNotEmpty() }
+                                        }
+                                        Poster(
+                                            title = item.title,
+                                            art = item.poster ?: item.thumb ?: item.backdrop,
+                                            onClick = { nav.item(src, item) },
+                                            width = cellW,
+                                            height = cellH,
+                                            badgeText = badge,
+                                            metaLine = meta,
+                                        )
+                                    }
+                                }
+                                if (browseState.loadingNextPage) {
+                                    item(key = "grid-next-loading", span = { GridItemSpan(maxLineSpan) }) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            BreathingDot()
+                                            Text(
+                                                text = stringResource(R.string.filter_load_next_page),
+                                                style = WallType.Caption,
+                                                color = Wall.Text2,
+                                            )
+                                        }
+                                    }
+                                } else if (browseState.error != null) {
+                                    item(key = "grid-next-error", span = { GridItemSpan(maxLineSpan) }) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Notice(stringResource(R.string.lib_load_more_error), danger = true)
+                                            WallButton(
+                                                text = stringResource(R.string.action_retry),
+                                                onClick = { holder.paginator.retry() },
+                                                small = true,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            // The header sits over the grid's top padding so scrolled rows pass under it
-            Box(Modifier.fillMaxWidth().height(112.dp).background(Wall.Bg))
-            Box(Modifier.offset(64.dp, 32.dp)) { RoundButton(WallIcons.ChevL, { nav.back() }, filled = true) }
-            Row(
-                Modifier.offset(152.dp, 32.dp).height(64.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                Text(
-                    page.title,
-                    style = WallType.Title,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                val n = page.count ?: listing.items.size.takeIf { listing.next == null && it > 0 }
-                src?.let {
-                    val label = n?.let { c -> stringResource(R.string.library_label_with_count, it.source.name, c) }
-                        ?: it.source.name
-                    Text(label, style = WallType.Caption, color = Wall.Text2)
+            },
+            modal = {
+                if (showSortSheet && filtersSpec.sorts.isNotEmpty()) {
+                    SourceSortSheet(
+                        sorts = filtersSpec.sorts,
+                        selectedSort = browseState.spec.sort,
+                        defaultSort = filtersSpec.defaultSort,
+                        onSelect = { chosenSort ->
+                            showSortSheet = false
+                            applyCriteria(newSort = chosenSort, recordHistory = true)
+                        },
+                        onDismiss = { showSortSheet = false },
+                    )
                 }
-            }
-        }
+                if (showFilterSheet && filtersSpec.filters.isNotEmpty()) {
+                    SourceFilterSheet(
+                        title = "${page.title} · ${stringResource(R.string.filter_sheet_title)}",
+                        spec = filtersSpec,
+                        initialSelections = effectiveSelections,
+                        presets = scopePresets,
+                        initialGroupKey = filterSheetInitialGroupKey,
+                        onApply = { chosenSelections ->
+                            applyCriteria(
+                                newSelections = chosenSelections,
+                                recordHistory = chosenSelections.isNotEmpty(),
+                                markSelectionsModified = true,
+                            )
+                        },
+                        onSavePreset = { draftSelections ->
+                            model.searchHistory.recordFilterPreset(
+                                sourceId = page.sourceId,
+                                scope = page.categoryId,
+                                query = browseState.spec.query,
+                                sort = browseState.spec.sort,
+                                selections = draftSelections,
+                                pinned = true,
+                            )
+                            nav.toast(context.getString(R.string.filter_preset_saved))
+                        },
+                        onApplyPreset = { preset ->
+                            val restored = model.searchHistory.restoreFilterPreset(preset, filtersSpec)
+                            reconciliationNotice = if (restored.hasExpiredCriteria) {
+                                context.getString(R.string.filter_preset_expired)
+                            } else {
+                                null
+                            }
+                            holder.userModifiedSelections = true
+                            val nextCat = resolveBrowseCategoryForSelections(
+                                originalCategoryId = page.categoryId,
+                                presetFilters = filtersSpec.presetFilters,
+                                nextSelections = restored.effectiveSpec.selections,
+                            )
+                            val escapedSpec = restored.effectiveSpec.copy(categoryId = nextCat)
+                            holder.queryDraft = escapedSpec.query
+                            val nextScope = resolvedScope?.let { s ->
+                                if (s.categoryId == nextCat) s else s.copy(categoryId = nextCat)
+                            }
+                            holder.paginator.load(escapedSpec, resolvedScope = nextScope)
+                        },
+                        onTogglePinPreset = { preset ->
+                            model.searchHistory.setFilterPresetPinned(
+                                sourceId = page.sourceId,
+                                scope = page.categoryId,
+                                presetId = preset.id,
+                                pinned = !preset.pinned,
+                            )
+                        },
+                        onDeletePreset = { preset ->
+                            model.searchHistory.removeFilterPreset(
+                                sourceId = page.sourceId,
+                                scope = page.categoryId,
+                                presetId = preset.id,
+                            )
+                        },
+                        onDismiss = { showFilterSheet = false },
+                    )
+                }
+            },
+        )
     }
 }

@@ -1,5 +1,7 @@
 package com.limelight.local.search
 
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
@@ -282,11 +284,21 @@ interface SearchableSource {
     val sourceKind: SourceKind
     val knownNeedsAuth: Boolean get() = false
     val supportsSuggest: Boolean get() = true
+    val supportsFilters: Boolean get() = false
     val isWarmedUp: Boolean get() = true
     val isClosed: Boolean get() = false
     val mediaSource: MediaSource? get() = null
 
-    suspend fun search(query: String, cursor: String? = null, kind: ItemKind? = null): Page<Item>
+    suspend fun search(
+        query: String,
+        cursor: String? = null,
+        kind: ItemKind? = null,
+        sort: String? = null,
+        filters: Map<String, FilterSelection> = emptyMap(),
+        filtersSpec: FiltersSpec? = null,
+    ): Page<Item>
+
+    suspend fun filtersForSearch(): FiltersSpec? = null
     suspend fun suggest(query: String): List<String> = emptyList()
     suspend fun warmUp() {}
 }
@@ -305,12 +317,28 @@ class PluginSearchableSource(
     override val displayName: String get() = plugin.source.name
     override val sourceKind: SourceKind get() = plugin.source.kind
     override val supportsSuggest: Boolean get() = !plugin.isSuggestKnownUnsupported
+    override val supportsFilters: Boolean get() = (plugin as? com.limelight.local.media.QueryableMediaSource)?.supportsFilters == true
     override val isWarmedUp: Boolean get() = plugin.isRuntimeInitialized
     override val isClosed: Boolean get() = plugin.isClosed
     override val mediaSource: MediaSource get() = plugin
 
-    override suspend fun search(query: String, cursor: String?, kind: ItemKind?): Page<Item> =
-        plugin.search(query = query, cursor = cursor, kind = kind)
+    override suspend fun search(
+        query: String,
+        cursor: String?,
+        kind: ItemKind?,
+        sort: String?,
+        filters: Map<String, FilterSelection>,
+        filtersSpec: FiltersSpec?,
+    ): Page<Item> = plugin.search(
+        query = query,
+        cursor = cursor,
+        kind = kind,
+    )
+
+    override suspend fun filtersForSearch(): FiltersSpec? =
+        (plugin as? com.limelight.local.media.QueryableMediaSource)
+            ?.takeIf { it.supportsFilters }
+            ?.filtersForCategory(MediaSource.ROOT)
 
     override suspend fun suggest(query: String): List<String> =
         if (plugin.isSuggestKnownUnsupported) emptyList() else plugin.suggest(query)
@@ -529,6 +557,9 @@ data class AggregatedSearchState(
     val generation: Long = 0L,
     val query: String = "",
     val kindFilter: SearchKindFilter = SearchKindFilter.ALL,
+    val sort: String? = null,
+    val filters: Map<String, FilterSelection> = emptyMap(),
+    val filtersTargetSourceId: String? = null,
     val totalSearchableSources: Int = 0,
     val allSearchableSourceNames: List<String> = emptyList(),
     val nonSearchableSourceNames: List<String> = emptyList(),

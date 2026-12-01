@@ -152,4 +152,107 @@
     <string name="bug_report_not_sent_at">已保存至</string>
     <string name="bug_report_busy_at">已保存至</string>
     <string name="bug_report_no_collector_at">已保存至</string>
+
+    <!-- 源筛选 / 排序 / 预设 -->
+    <string name="filter_btn">筛选</string>
+    <string name="filter_btn_count">筛选 · %1$d</string>
+    <string name="filter_sheet_title">高级筛选</string>
+    <string name="filter_apply">应用筛选</string>
+    <string name="filter_apply_count">应用筛选（%1$s）</string>
+    <string name="filter_reset">重置</string>
+    <string name="filter_reset_all">重置全部</string>
+    <string name="filter_all">全部</string>
+    <string name="filter_selected_count">已选 %1$d 项</string>
+    <string name="filter_none_selected">未选择条件</string>
+    <string name="filter_hide_watched">隐藏已看</string>
+    <string name="filter_show_watched">显示已看</string>
+    <string name="filter_all_hidden">当前结果均已看过</string>
+    <string name="filter_all_hidden_more">本页结果均已看过，可继续加载下一页</string>
+    <string name="filter_load_next_page">加载下一页</string>
+    <string name="filter_save_preset">保存预设</string>
+    <string name="filter_preset_saved">已保存当前筛选预设</string>
+    <string name="filter_presets_tab">历史预设</string>
+    <string name="filter_presets_empty">点击「保存预设」即可一键复现常用筛选组合</string>
+    <string name="filter_preset_pin">置顶</string>
+    <string name="filter_preset_unpin">取消置顶</string>
+    <string name="filter_preset_delete">删除</string>
+    <string name="filter_preset_expired">部分已失效条件已自动跳过</string>
+    <string name="filter_search_options_hint">按首字母或关键词快速过滤…</string>
+    <string name="filter_year_quick">快捷时间</string>
+    <string name="filter_year_exact">指定年份</string>
+    <string name="filter_month_exact">指定月份</string>
+    <string name="filter_whole_year">整年</string>
+    <string name="filter_year_fmt">%1$d 年</string>
+    <string name="filter_month_fmt">%1$d 月</string>
+    <string name="filter_spec_retry">筛选条件加载失败</string>
+    <string name="browse_search_hint">在此目录搜索…</string>
+    <string name="search_this_source">搜此源</string>
+    <string name="sort_desc">倒序</string>
+    <string name="sort_asc">正序</string>
+
+    <!-- 合并影视库通用筛选与双向排序 -->
+    <string name="lib_search_hint">搜库内影片</string>
+    <string name="lib_sort_recent_watched">最近观看</string>
+    <string name="lib_sort_runtime">片长</string>
+    <string name="lib_filter_sources">播放源</string>
+    <string name="lib_filter_genres">流派类型</string>
+    <string name="lib_filter_watch">观看状态</string>
+    <string name="lib_filter_year">上映年代</string>
+    <string name="lib_filter_rating">最低评分</string>
+    <string name="lib_filter_spec">画质与立体</string>
+    <string name="lib_filter_person">演职员：%1$s</string>
+    <string name="lib_watch_all">全部</string>
+    <string name="lib_watch_unwatched">未看</string>
+    <string name="lib_watch_in_progress">观看中</string>
+    <string name="lib_watch_watched">已看</string>
+    <string name="lib_favorite_only">仅看收藏</string>
+    <string name="lib_favorite_only_hint">可与未看、观看中或已看组合筛选</string>
+    <string name="lib_rating_any">不限评分</string>
+    <string name="lib_rating_fmt">≥ %1$s 分</string>
+    <string name="lib_spec_4k">4K</string>
+    <string name="lib_spec_1080p">1080p</string>
+    <string name="lib_spec_hdr">HDR · DV</string>
+    <string name="lib_spec_3d">3D 立体</string>
+    <string name="lib_genres_empty">当前媒体库暂无流派信息</string>
+    <string name="lib_years_empty">当前媒体库暂无年份信息</string>
+    <string name="lib_other_count_short">%1$s 个未归类视频</string>
+    <string name="lib_dismiss_banner">关闭提示</string>
+
+    <!-- 全局搜索合并库与快捷入口 -->
+    <string name="search_local_section">媒体库（本机 / 网盘 / NAS）</string>
+    <string name="search_local_sub">%1$d 部电影 · %2$d 部剧集 · %3$d 个其他视频</string>
+    <string name="search_local_movies">电影（%1$d）</string>
+    <string name="search_local_series">剧集（%1$d）</string>
+    <string name="search_local_other">其他视频（%1$d）</string>
+    <string name="search_quick_tags">快捷发现</string>
+    <string name="search_phone_tip">用手机浏览器打开 :9978 免打字搜片</string>
+    <string name="search_nosource_body_spaced">%1$s 仅支持按目录浏览。添加支持搜索的插件或导入本地影片后即可全局搜索。</string>
+    <string name="search_scoped_source_fmt">仅搜：%1$s</string>
+
+    <!-- 详情页（长剧分段 / 选集网格 / 规格 / 联跳 / 相关推荐） -->
+    <string name="ep_all_btn">全部选集</string>
+    <string name="ep_all_sheet_title">全部选集（共 %1$d 集）</string>
+    <string name="ep_order_asc">正序</string>
+    <string name="ep_order_desc">倒序</string>
+    <string name="ep_range_fmt">%1$d–%2$d</string>
+    <string name="detail_spec_label">视频规格</string>
+    <string name="detail_spec_auto">原始画质</string>
+    <string name="detail_tags_title">标签与分类</string>
+    <string name="detail_related_title">相关推荐</string>
+    <string name="detail_cast_hint">点击可查看同演职员作品</string>
+    <string name="detail_versions_resume_multi">多个版本时长相差不到 2% 时，切换后会自动接着上次进度继续播放。</string>
+    <string name="detail_versions_resume_multi_at">多个版本时长相差不到 2%% 时，切换后会从 %1$s 继续播放。</string>
+    <string name="detail_episode_not_found_reselect">未找到对应分集，请在下方分集列表重新选择</string>
+
+    <!-- :9978 手机控制台头显发现入口 -->
+    <string name="remote_card_title">手机网页遥控与免打字配源</string>
+    <string name="remote_card_sub_ready">同一 Wi-Fi 下扫码或打开地址，可免打字配源、推搜索词与遥控播放</string>
+    <string name="remote_card_sub_offline">连接与手机相同的 Wi-Fi 后，即可在浏览器打开 :9978 遥控与免打字配源</string>
+    <string name="remote_card_pin_fmt">PIN %1$s</string>
+    <string name="remote_card_open_qr">扫码连接</string>
+    <string name="remote_qr_title">手机浏览器控制台</string>
+    <string name="remote_qr_step">用手机扫码或在浏览器输入下方地址，输入 4 位配对码即可免打字输词、选片、配源与盲操遥控。</string>
+    <string name="remote_qr_badge">常驻端口 :%1$d</string>
+    <string name="remote_nav_desc">手机网页遥控</string>
+    <string name="plugin_form_remote_hint">已连上手机控制台 %1$s（PIN %2$s）？也可直接在手机浏览器里管理与遥控。</string>
 </resources>

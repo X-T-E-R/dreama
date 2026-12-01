@@ -6,9 +6,11 @@ import androidx.room.testing.MigrationTestHelper
 import androidx.test.platform.app.InstrumentationRegistry
 import com.limelight.local.media.WallDatabase
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -39,9 +41,16 @@ class LibraryDatabaseMigrationAndDaoTest {
         runCatching { db.close() }
     }
 
+    private fun migrationDbPath(name: String): String {
+        val file = app.getDatabasePath(name)
+        file.parentFile?.mkdirs()
+        file.delete()
+        return file.absolutePath
+    }
+
     @Test
     fun roomMigrationTestHelperV3ToV4PreservesEveryWatchProgressAndPluginRow() {
-        val dbName = "wall-migration-3-4-test.db"
+        val dbName = migrationDbPath("wall-migration-3-4-test.db")
         val helper = MigrationTestHelper(
             InstrumentationRegistry.getInstrumentation(),
             WallDatabase::class.java,
@@ -185,7 +194,7 @@ class LibraryDatabaseMigrationAndDaoTest {
 
     @Test
     fun roomMigrationTestHelperFullChainV1ToV4PreservesData() {
-        val dbName = "wall-migration-1-4-test.db"
+        val dbName = migrationDbPath("wall-migration-1-4-test.db")
         val helper = MigrationTestHelper(
             InstrumentationRegistry.getInstrumentation(),
             WallDatabase::class.java,
@@ -245,7 +254,7 @@ class LibraryDatabaseMigrationAndDaoTest {
 
     @Test
     fun roomMigrationTestHelperV4ToV5PreservesAllExistingLibraryAndPluginData() {
-        val dbName = "wall-migration-4-5-test.db"
+        val dbName = migrationDbPath("wall-migration-4-5-test.db")
         val helper = MigrationTestHelper(
             InstrumentationRegistry.getInstrumentation(),
             WallDatabase::class.java,
@@ -321,7 +330,7 @@ class LibraryDatabaseMigrationAndDaoTest {
 
     @Test
     fun roomMigrationTestHelperFullChainV1ToV5PreservesData() {
-        val dbName = "wall-migration-1-5-test.db"
+        val dbName = migrationDbPath("wall-migration-1-5-test.db")
         val helper = MigrationTestHelper(
             InstrumentationRegistry.getInstrumentation(),
             WallDatabase::class.java,
@@ -362,6 +371,225 @@ class LibraryDatabaseMigrationAndDaoTest {
                 assertEquals(2, c.getInt(1))
             }
         }
+    }
+
+    @Test
+    fun roomMigrationTestHelperV6ToV7BackfillsGenresPreservesPrivacyAndSupportsCascade(): Unit = runBlocking {
+        val dbName = migrationDbPath("wall-migration-6-7-test.db")
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            WallDatabase::class.java,
+        )
+
+        helper.createDatabase(dbName, 6).apply {
+            execSQL("PRAGMA foreign_keys = ON")
+            execSQL(
+                "INSERT INTO watch_progress (sourceId, itemId, title, positionMs, durationMs, updatedAt, parentId) " +
+                    "VALUES ('local', 'v:sintel', 'Sintel', 120000, 888000, 1730000000000, NULL)",
+            )
+            execSQL(
+                "INSERT INTO plugin_packages (pluginId, name, version, author, description, manifestJson, packagePath, " +
+                    "sourceUrl, repoUrl, sourceOrigin, sha256, enabled, needsPermissionReconfirm, approvedPermissionsJson, " +
+                    "installedAt, updatedAt) VALUES " +
+                    "('dev.dreama.jellyfin','Jellyfin','1.0.0','Dreama','','{}','/tmp/jf.d3plugin',NULL,NULL,'BUILTIN','abc',1,0,'{}',1700000000000,1700000000000)",
+            )
+            execSQL(
+                "INSERT INTO plugin_instances VALUES " +
+                    "('jf-1','dev.dreama.jellyfin','NAS','cipher',1,'AUTHENTICATED',NULL,1700000005000,1700000006000)",
+            )
+            execSQL("INSERT INTO source_privacy (sourceId, hidden, locked, updatedAtMs) VALUES ('smb:locked', 0, 1, 100)")
+            execSQL(
+                "INSERT INTO privacy_pin (id, algorithm, iterations, salt, hash, failedAttempts, cooldownUntilMs, cooldownMs, updatedAtMs) " +
+                    "VALUES (1, 'PBKDF2WithHmacSHA256', 10000, 'AQID', 'BAUG', 0, 0, 0, 100)",
+            )
+            execSQL("INSERT INTO privacy_reset_pending (sourceId) VALUES ('plugin:gone')")
+
+            // 1. Clean JSON array (visible source)
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:sintel','MOVIE','45745','tt1727587','Sintel','Sintel',2010," +
+                    "'A lonely young woman searches for a baby dragon.',7.5,820,15,'[\"Fantasy\",\"Adventure\"]'," +
+                    "NULL,NULL,NULL,NULL,'en','TMDB',1000,1000,1000)",
+            )
+            // 2. Dirty JSON array: whitespace, duplicate, numbers, boolean, null, nested object, blank strings
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:tears','MOVIE','130198','tt2285752','Tears of Steel','Tears of Steel',2012," +
+                    "'Scientists in Amsterdam attempt to save the world.',6.8,450,12," +
+                    "'[\" Sci-Fi \", 123, true, null, {\"bad\":1}, \"\", \"   \", \"Sci-Fi\", \"Action\"]'," +
+                    "NULL,NULL,NULL,NULL,'en','TMDB',1000,1000,2000)",
+            )
+            // 3. Empty array (excluded source only)
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:bunny','MOVIE','10378','tt1254207','Big Buck Bunny','Big Buck Bunny',2008," +
+                    "'A large rabbit deals with three rodents.',6.9,900,10,'[\"Comedy\"]'," +
+                    "NULL,NULL,NULL,NULL,'en','TMDB',1000,1000,3000)",
+            )
+            // 4. Malformed JSON string & JSON object (must skip safely without throwing)
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:malformed','MOVIE',NULL,NULL,'Charge','Charge',2022," +
+                    "'Action short film.',7.2,120,4,'[broken-json'," +
+                    "NULL,NULL,NULL,NULL,'en','NFO',1000,1000,4000)",
+            )
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:object','MOVIE',NULL,NULL,'Spring','Spring',2019," +
+                    "'A shepherd girl and her dog.',7.6,310,8,'{\"genre\":\"Fantasy\"}'," +
+                    "NULL,NULL,NULL,NULL,'en','NFO',1000,1000,5000)",
+            )
+            execSQL(
+                "INSERT INTO library_files (sourceId, itemId, folderPath, fileName, sizeBytes, modifiedAt, etag, " +
+                    "durationMs, height, hdr, codec, parsedTitle, parsedAltTitle, parsedYear, guessKind, edition, part, " +
+                    "titleKey, season, episode, episodeEnd, matchState, matchSource, confidence, locked, firstSeenAt, lastSeenAt, missingSince) VALUES " +
+                    "('local','f:sintel','/movies','Sintel.mkv',1000,1000,NULL,888000,1080,NULL,NULL,'Sintel',NULL,2010,'MOVIE',NULL,NULL,'tmdb:movie:sintel',NULL,NULL,NULL,'MATCHED','TMDB',1.0,0,1000,1000,NULL)," +
+                    "('local','f:tears','/movies','Tears.mkv',1000,1000,NULL,720000,2160,NULL,NULL,'Tears of Steel',NULL,2012,'MOVIE',NULL,NULL,'tmdb:movie:tears',NULL,NULL,NULL,'MATCHED','TMDB',1.0,0,1000,1000,NULL)," +
+                    "('smb:locked','f:bunny','/private','Bunny.mkv',1000,1000,NULL,600000,1080,NULL,NULL,'Big Buck Bunny',NULL,2008,'MOVIE',NULL,NULL,'tmdb:movie:bunny',NULL,NULL,NULL,'MATCHED','TMDB',1.0,0,1000,1000,NULL)",
+            )
+            close()
+        }
+
+        val migrated = helper.runMigrationsAndValidate(dbName, 7, true, WallDatabase.MIGRATION_6_7)
+        migrated.use { mdb ->
+            mdb.query("SELECT title, positionMs FROM watch_progress WHERE itemId = 'v:sintel'").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("Sintel", c.getString(0))
+                assertEquals(120000L, c.getLong(1))
+            }
+            mdb.query("SELECT displayName FROM plugin_instances WHERE instanceId = 'jf-1'").use { c ->
+                assertEquals(1, c.count)
+            }
+            mdb.query("SELECT COUNT(*) FROM privacy_pin").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(1, c.getInt(0))
+            }
+            mdb.query("SELECT sourceId FROM privacy_reset_pending").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("plugin:gone", c.getString(0))
+            }
+            val backfilled = LinkedHashMap<String, MutableList<String>>()
+            mdb.query("SELECT titleKey, genre FROM title_genres ORDER BY titleKey ASC, genre ASC").use { c ->
+                while (c.moveToNext()) {
+                    backfilled.getOrPut(c.getString(0)) { mutableListOf() }.add(c.getString(1))
+                }
+            }
+            assertEquals(
+                mapOf(
+                    "tmdb:movie:bunny" to listOf("Comedy"),
+                    "tmdb:movie:sintel" to listOf("Adventure", "Fantasy"),
+                    "tmdb:movie:tears" to listOf("Action", "Sci-Fi"),
+                ),
+                backfilled,
+            )
+        }
+
+        // Reopen through the production Room builder + PRIVACY_ON_OPEN callback
+        val roomDb = Room.databaseBuilder(app, WallDatabase::class.java, dbName)
+            .addMigrations(
+                WallDatabase.MIGRATION_1_2,
+                WallDatabase.MIGRATION_2_3,
+                WallDatabase.MIGRATION_3_4,
+                WallDatabase.MIGRATION_4_5,
+                WallDatabase.MIGRATION_5_6,
+                WallDatabase.MIGRATION_6_7,
+            )
+            .addCallback(WallDatabase.PRIVACY_ON_OPEN)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val titleDao = roomDb.titles()
+            assertEquals(listOf("Adventure", "Fantasy"), titleDao.listGenres("tmdb:movie:sintel"))
+            assertEquals(listOf("Action", "Sci-Fi"), titleDao.listGenres("tmdb:movie:tears"))
+            assertTrue(titleDao.listGenres("tmdb:movie:malformed").isEmpty())
+            assertTrue(titleDao.listGenres("tmdb:movie:object").isEmpty())
+
+            // Excluded locked source must be hidden at startup in BOTH rows and counts
+            val engine = LibraryQueryEngine(roomDb)
+            val rows = engine.loadFilteredTitlesPage(TitleKind.MOVIE, LibraryFilterSpec(), limit = 20, offset = 0)
+            val count = engine.observeFilteredTitlesCount(TitleKind.MOVIE, LibraryFilterSpec()).first()
+            assertEquals(2, count)
+            assertEquals(setOf("tmdb:movie:sintel", "tmdb:movie:tears"), rows.map { it.titleKey }.toSet())
+            val genres = engine.loadAvailableGenres(TitleKind.MOVIE, LibraryFilterSpec()).map { it.value }.toSet()
+            assertFalse("Comedy from excluded source must not leak into genre facets", "Comedy" in genres)
+
+            // Synchronized upsert & cascade delete
+            val sintel = titleDao.get("tmdb:movie:sintel")!!
+            titleDao.upsert(sintel.copy(genres = """["Animation","Short"]"""))
+            assertEquals(listOf("Animation", "Short"), titleDao.listGenres("tmdb:movie:sintel"))
+
+            titleDao.deleteTitle("tmdb:movie:bunny")
+            assertNull(titleDao.get("tmdb:movie:bunny"))
+            assertTrue(titleDao.listGenres("tmdb:movie:bunny").isEmpty())
+        } finally {
+            roomDb.close()
+            java.io.File(dbName).delete()
+        }
+    }
+
+    @Test
+    fun roomMigrationTestHelperV5ToV6ToV7AndFullChainV1ToV7PreserveData(): Unit = runBlocking {
+        // Chain 5 -> 6 (privacy) -> 7 (genres)
+        val db57 = migrationDbPath("wall-migration-5-6-7-test.db")
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            WallDatabase::class.java,
+        )
+        helper.createDatabase(db57, 5).apply {
+            execSQL(
+                "INSERT INTO watch_progress (sourceId, itemId, title, positionMs, durationMs, updatedAt, parentId) " +
+                    "VALUES ('local', '/movies/spring.mkv', 'Spring', 60000, 480000, 1730000000000, NULL)",
+            )
+            execSQL(
+                "INSERT INTO titles VALUES ('tmdb:movie:spring','MOVIE','591955',NULL,'Spring','Spring',2019," +
+                    "NULL,7.6,310,8,'[\"Animation\",\"Fantasy\"]',NULL,NULL,NULL,NULL,'en','TMDB',1000,1000,1000)",
+            )
+            close()
+        }
+        helper.runMigrationsAndValidate(
+            db57,
+            7,
+            true,
+            WallDatabase.MIGRATION_5_6,
+            WallDatabase.MIGRATION_6_7,
+        ).use { mdb ->
+            mdb.query("SELECT genre FROM title_genres WHERE titleKey = 'tmdb:movie:spring' ORDER BY genre ASC").use { c ->
+                val genres = mutableListOf<String>()
+                while (c.moveToNext()) genres += c.getString(0)
+                assertEquals(listOf("Animation", "Fantasy"), genres)
+            }
+            mdb.query("SELECT COUNT(*) FROM source_privacy").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+        }
+        java.io.File(db57).delete()
+
+        // Full chain 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7
+        val db17 = migrationDbPath("wall-migration-1-7-test.db")
+        helper.createDatabase(db17, 1).apply {
+            execSQL(
+                "INSERT INTO watch_progress (sourceId, itemId, title, positionMs, durationMs, updatedAt) " +
+                    "VALUES ('local', '/movies/cosmos.mkv', 'Cosmos Laundromat', 150000, 726000, 1700000000000)",
+            )
+            close()
+        }
+        helper.runMigrationsAndValidate(
+            db17,
+            7,
+            true,
+            WallDatabase.MIGRATION_1_2,
+            WallDatabase.MIGRATION_2_3,
+            WallDatabase.MIGRATION_3_4,
+            WallDatabase.MIGRATION_4_5,
+            WallDatabase.MIGRATION_5_6,
+            WallDatabase.MIGRATION_6_7,
+        ).use { mdb ->
+            mdb.query("SELECT title, positionMs FROM watch_progress").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("Cosmos Laundromat", c.getString(0))
+                assertEquals(150000L, c.getLong(1))
+            }
+        }
+        java.io.File(db17).delete()
     }
 
     @Test

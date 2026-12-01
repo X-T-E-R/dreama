@@ -285,11 +285,13 @@ class LibraryP4ComposeTest {
         composeRule.onNodeWithText("重试").assertIsDisplayed().performClick()
         assertTrue(retriedError)
         composeRule.onNodeWithText("版本 · 2 个").assertIsDisplayed()
-        // Subtitle & Audio blocks are non-focusable informational readouts (no OnClick semantics)
-        val subNode = composeRule.onNodeWithText("字幕").fetchSemanticsNode()
-        val audioNode = composeRule.onNodeWithText("音轨").fetchSemanticsNode()
-        assertFalse("Subtitle readout must not expose OnClick", SemanticsActions.OnClick in subNode.config)
-        assertFalse("Audio readout must not expose OnClick", SemanticsActions.OnClick in audioNode.config)
+        // Dead "字幕/音轨 · 开播后在调色板选" blocks were replaced by a single non-clickable "视频规格" readout
+        val specNode = composeRule.onNodeWithText("视频规格").fetchSemanticsNode()
+        assertFalse("Video spec readout must not expose OnClick", SemanticsActions.OnClick in specNode.config)
+        assertTrue(
+            "Dead '开播后在调色板选' copy must not appear",
+            composeRule.onAllNodes(androidx.compose.ui.test.hasText("调色板", substring = true)).fetchSemanticsNodes().isEmpty(),
+        )
     }
 
     @Test

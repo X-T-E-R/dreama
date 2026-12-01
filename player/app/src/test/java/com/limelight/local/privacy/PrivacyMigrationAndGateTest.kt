@@ -28,9 +28,17 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class PrivacyMigrationAndGateTest {
 
+    private fun migrationDbPath(name: String): String {
+        val app = RuntimeEnvironment.getApplication() as Application
+        val file = app.getDatabasePath(name)
+        file.parentFile?.mkdirs()
+        file.delete()
+        return file.absolutePath
+    }
+
     @Test
     fun migration5To6AddsEmptyPrivacyTablesAndKeepsEverything() {
-        val dbName = "wall-migration-5-6-test.db"
+        val dbName = migrationDbPath("wall-migration-5-6-test.db")
         val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), WallDatabase::class.java)
         helper.createDatabase(dbName, 5).apply {
             execSQL(
@@ -83,12 +91,12 @@ class PrivacyMigrationAndGateTest {
     @Test
     fun aMigratedDatabaseLoadsWithEverySourceVisibleAndNoPin() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Application
-        val dbName = "wall-migration-5-6-open-test.db"
+        val dbName = migrationDbPath("wall-migration-5-6-open-test.db")
         val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), WallDatabase::class.java)
         helper.createDatabase(dbName, 5).close()
 
         val db = Room.databaseBuilder(app, WallDatabase::class.java, dbName)
-            .addMigrations(WallDatabase.MIGRATION_5_6)
+            .addMigrations(WallDatabase.MIGRATION_5_6, WallDatabase.MIGRATION_6_7)
             .addCallback(WallDatabase.PRIVACY_ON_OPEN)
             .allowMainThreadQueries()
             .build()

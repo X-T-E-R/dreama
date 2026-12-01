@@ -25,15 +25,20 @@ import com.limelight.local.library.HomeRowEntity
 import com.limelight.local.library.HomeRowIds
 import com.limelight.local.library.HomeRowLimits
 import com.limelight.local.library.InstalledMetadataPluginInfo
+import com.limelight.local.library.LibraryFacetCount
 import com.limelight.local.library.LibraryFileEntity
 import com.limelight.local.library.LibraryFileStats
+import com.limelight.local.library.LibraryFilterSpec
 import com.limelight.local.library.LibraryFixMatchManager
+import com.limelight.local.library.LibraryQueryEngine
+import com.limelight.local.library.LibraryQuickSearchResult
 import com.limelight.local.library.LibraryScanner
 import com.limelight.local.library.LibrarySortOrder
 import com.limelight.local.library.LibrarySourceEntity
 import com.limelight.local.library.LibraryTab
 import com.limelight.local.library.LibraryTitleCardRow
 import com.limelight.local.library.LibraryWatchState
+import com.limelight.local.library.LibraryYearBucket
 import com.limelight.local.library.MediaStoreLocalLibraryDriver
 import com.limelight.local.library.MetaArtCache
 import com.limelight.local.library.MetadataPluginEntry
@@ -215,6 +220,20 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      * that keep their own pages of items (the 媒体库 grids) key on it and start over from Room.
      */
     val privacyEpoch: StateFlow<Int> get() = _privacyEpoch
+
+    private val _appliedSourceVersions = MutableStateFlow<Map<String, Long>>(emptyMap())
+
+    /** Monotonic per-source configuration revision bumped after live source list swaps. */
+    val sourceConfigVersions: StateFlow<Map<String, Long>> get() = _appliedSourceVersions
+
+    private fun bumpAppliedSourceVersions(sourceIds: Collection<String>) {
+        if (sourceIds.isEmpty()) return
+        val next = LinkedHashMap(_appliedSourceVersions.value)
+        for (id in sourceIds) {
+            next[id] = (next[id] ?: 0L) + 1L
+        }
+        _appliedSourceVersions.value = next
+    }
 
     val installedPlugins: StateFlow<List<InstalledPluginEntity>> =
         pluginHost.database.pluginPackages().observeAll()
@@ -485,11 +504,12 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) { db.titles().queryHomeUnwatchedSeries(limit) }
 
         override suspend fun loadFavorites(limit: Int): List<HomeFavoriteRow> = withContext(Dispatchers.IO) {
+            val p = SourcePrivacy.state.value
             val activeSourceIds = sources.value.mapTo(HashSet()) { it.source.id }
             db.titles().queryHomeFavorites(limit * 2)
                 .filter { row ->
                     val pluginPair = PluginFavoriteKey.decode(row.titleKey)
-                    pluginPair == null || pluginPair.first in activeSourceIds
+                    pluginPair == null || (!p.isExcluded(pluginPair.first) && pluginPair.first in activeSourceIds)
                 }
                 .take(limit)
         }
@@ -507,11 +527,12 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             chunkedKeyQuery(keys) { db.titles().listExistingUnwatchedSeriesKeys(it) }
 
         override suspend fun findExistingFavoriteKeys(keys: Collection<String>): Set<String> = withContext(Dispatchers.IO) {
+            val p = SourcePrivacy.state.value
             val activeSourceIds = sources.value.mapTo(HashSet()) { it.source.id }
             val existing = chunkedKeyQuery(keys) { db.titles().listExistingFavoriteTitleKeys(it) }
             existing.filterTo(HashSet()) { k ->
                 val pluginPair = PluginFavoriteKey.decode(k)
-                pluginPair == null || pluginPair.first in activeSourceIds
+                pluginPair == null || (!p.isExcluded(pluginPair.first) && pluginPair.first in activeSourceIds)
             }
         }
 
@@ -551,6 +572,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     )
 
     val searchAggregator = SearchAggregator(scope = viewModelScope)
+
+    /** Stateless Room v7 multi-dimensional filter, sort, facet, and quick-search engine. */
+    val libraryQueryEngine: LibraryQueryEngine = LibraryQueryEngine(WallDatabase.get(app))
 
     /** Serial FIFO queue for LibraryScanner scan/remove mutations so save -> remove never races. */
     private val libraryMutationQueue = LibrarySourceMutationQueue(viewModelScope, Dispatchers.IO)
@@ -764,6 +788,9 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                     }
                     reconciled.changedSourceIds.forEach { searchAggregator.invalidateSourceCache(it) }
                     pluginSources.value = reconciled.sources
+                    if (reconciled.changedSourceIds.isNotEmpty() || reconciled.removedSourceIds.isNotEmpty()) {
+                        bumpAppliedSourceVersions(reconciled.changedSourceIds + reconciled.removedSourceIds)
+                    }
                     reconcileHomeRowsAsync()
                     reconciled.sources.forEach { src ->
                         if (src.source.id in reconciled.changedSourceIds || shelves[src.source.id] == null) {
@@ -1418,6 +1445,72 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             }
         }
         existing
+    }
+
+    fun observeFilteredLibraryTitleCount(kind: TitleKind, spec: LibraryFilterSpec): Flow<Int> =
+        libraryQueryEngine.observeFilteredTitlesCount(kind, spec)
+
+    suspend fun loadFilteredLibraryTitlePage(
+        kind: TitleKind,
+        spec: LibraryFilterSpec,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryTitleCardRow> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.loadFilteredTitlesPage(kind, spec, limit, offset)
+    }
+
+    suspend fun findMatchingLibraryTitleKeys(
+        kind: TitleKind,
+        spec: LibraryFilterSpec,
+        keys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.findMatchingTitleKeys(kind, spec, keys)
+    }
+
+    fun observeFilteredLibraryOtherCount(spec: LibraryFilterSpec): Flow<Int> =
+        libraryQueryEngine.observeFilteredOtherCount(spec)
+
+    suspend fun loadFilteredLibraryOtherPage(
+        spec: LibraryFilterSpec,
+        limit: Int,
+        offset: Int,
+    ): List<LibraryFileEntity> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.loadFilteredOtherPage(spec, limit, offset)
+    }
+
+    suspend fun findMatchingLibraryOtherKeys(
+        spec: LibraryFilterSpec,
+        encodedKeys: Collection<String>,
+    ): Set<String> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.findMatchingOtherEncodedKeys(spec, encodedKeys)
+    }
+
+    suspend fun loadLibraryGenres(
+        kind: TitleKind,
+        spec: LibraryFilterSpec = LibraryFilterSpec(),
+    ): List<LibraryFacetCount> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.loadAvailableGenres(kind, spec)
+    }
+
+    suspend fun loadLibraryYearBuckets(
+        kind: TitleKind,
+        spec: LibraryFilterSpec = LibraryFilterSpec(),
+    ): List<LibraryYearBucket> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.loadAvailableYearBuckets(kind, spec)
+    }
+
+    suspend fun loadLibraryOtherYearBuckets(
+        spec: LibraryFilterSpec = LibraryFilterSpec(),
+    ): List<LibraryYearBucket> = withContext(Dispatchers.IO) {
+        libraryQueryEngine.loadAvailableOtherYearBuckets(spec)
+    }
+
+    suspend fun searchMergedLibrary(
+        query: String,
+        limitPerSection: Int = LibraryQueryEngine.DEFAULT_QUICK_SEARCH_LIMIT,
+        baseSpec: LibraryFilterSpec = LibraryFilterSpec(),
+    ): LibraryQuickSearchResult = withContext(Dispatchers.IO) {
+        libraryQueryEngine.searchLibrary(query, limitPerSection, baseSpec)
     }
 
     fun observeLibraryTitleBundle(titleKey: String): Flow<LibraryTitleBundle> {

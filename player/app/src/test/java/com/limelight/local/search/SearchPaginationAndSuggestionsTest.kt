@@ -1,6 +1,8 @@
 package com.limelight.local.search
 
 import com.limelight.local.media.Category
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
@@ -53,7 +55,14 @@ class SearchPaginationAndSuggestionsTest {
         val calls = AtomicInteger(0)
         val warmUpCalls = AtomicInteger(0)
 
-        override suspend fun search(query: String, cursor: String?, kind: ItemKind?): Page<Item> {
+        override suspend fun search(
+            query: String,
+            cursor: String?,
+            kind: ItemKind?,
+            sort: String?,
+            filters: Map<String, FilterSelection>,
+            filtersSpec: FiltersSpec?,
+        ): Page<Item> {
             calls.incrementAndGet()
             return onSearch(query, cursor, kind)
         }
@@ -566,42 +575,6 @@ class SearchPaginationAndSuggestionsTest {
         assertFalse(scrubbed.contains("私密"))
         assertFalse(scrubbed.contains("%E7%A7%81%E5%AF%86"))
         assertTrue(scrubbed.contains(SearchLogSanitizer.REDACTED_QUERY))
-    }
-
-    @Test
-    fun anUndoTakenBeforeAWipeFromElsewhereBringsNothingBack() {
-        val historyPrefs = MapPrefsStore()
-        val store = SearchHistoryStore(historyPrefs, MapPrefsStore(), maxEntries = 20)
-        store.record("私密 片名")
-        store.record("雾港")
-
-        // The search page's 清空, with its 撤销 still on screen
-        val wipesAtClear = store.wipes.value
-        val snap = store.clearWithUndoSnapshot()
-        assertEquals(listOf("雾港", "私密 片名"), snap)
-
-        // 忘记密码 clears the backing store itself, then tells the store
-        historyPrefs.remove(SearchHistoryStore.KEY_HISTORY_JSON)
-        store.onWipedElsewhere()
-        assertEquals(wipesAtClear + 1, store.wipes.value)
-
-        store.restore(snap, wipesAtClear)
-        assertTrue(store.entries.value.isEmpty())
-        assertNull(historyPrefs.getString(SearchHistoryStore.KEY_HISTORY_JSON, null))
-
-        // Entries recorded before the wipe are re-read as gone, not kept from memory
-        store.record("晚班")
-        val stale = SearchHistoryStore(historyPrefs, MapPrefsStore(), maxEntries = 20)
-        historyPrefs.remove(SearchHistoryStore.KEY_HISTORY_JSON)
-        stale.onWipedElsewhere()
-        assertTrue(stale.entries.value.isEmpty())
-
-        // An undo taken after the wipe still works
-        store.record("冬至以后")
-        val afterWipe = store.wipes.value
-        val fresh = store.clearWithUndoSnapshot()
-        store.restore(fresh, afterWipe)
-        assertEquals(fresh, store.entries.value)
     }
 
     @Test

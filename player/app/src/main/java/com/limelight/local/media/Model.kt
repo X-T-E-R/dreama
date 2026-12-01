@@ -61,16 +61,48 @@ data class Artwork(
     val sourceKind: SourceKind? = null,
 )
 
+enum class ScopedActionKind(val wireName: String) {
+    BROWSE("browse"),
+    SEARCH("search");
+
+    companion object {
+        fun fromWire(raw: String?): ScopedActionKind? =
+            entries.firstOrNull { it.wireName == raw }
+    }
+}
+
+/**
+ * Explicit browse/search routing target attached to a detail-page tag chip,
+ * person credit, or extra metadata row (Protocol v1.1).
+ */
+data class ScopedBrowseOrSearchAction(
+    val kind: ScopedActionKind,
+    val categoryId: String? = null,
+    val title: String? = null,
+    val query: String? = null,
+    val sort: String? = null,
+    val filters: Map<String, FilterSelection> = emptyMap(),
+)
+
+/** Clickable metadata chip returned by a source on [Item.tags]. */
+data class ActionChip(
+    val label: String,
+    val value: String? = null,
+    val action: ScopedBrowseOrSearchAction? = null,
+)
+
 data class PersonCredit(
     val name: String,
     val role: String? = null,
     val image: Artwork? = null,
     val id: String? = null,
+    val action: ScopedBrowseOrSearchAction? = null,
 )
 
 data class ExtraField(
     val label: String,
     val value: String,
+    val action: ScopedBrowseOrSearchAction? = null,
 )
 
 data class Item(
@@ -102,7 +134,10 @@ data class Item(
     val related: List<Item> = emptyList(),
     val people: List<PersonCredit> = emptyList(),
     val genres: List<String> = emptyList(),
+    val tags: List<ActionChip> = emptyList(),
     val extra: List<ExtraField> = emptyList(),
+    val sizeBytes: Long? = null,
+    val modifiedAtMs: Long? = null,
 ) {
     val isFolder: Boolean get() = kind == ItemKind.FOLDER
 }
@@ -190,7 +225,9 @@ data class PlaybackInfo(
     val nextItemId: String? = null,
     val sessionId: String? = null,
     val sourceKind: SourceKind? = null,
-)
+) {
+    val hasPlayableUrl: Boolean get() = url.isNotBlank()
+}
 
 /** The source cannot be reached right now; the wall shows it as "连不上". */
 open class SourceUnavailableException(message: String, cause: Throwable? = null) : Exception(message, cause)

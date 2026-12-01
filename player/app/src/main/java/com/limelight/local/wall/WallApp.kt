@@ -26,7 +26,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.limelight.R
 import com.limelight.local.library.FixMatchUndoToken
+import com.limelight.local.library.LibraryFilterSpec
 import com.limelight.local.library.LibraryTab
+import com.limelight.local.media.FilterSelection
 import com.limelight.local.media.Item
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
@@ -53,6 +55,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -62,6 +65,16 @@ import kotlinx.coroutines.withTimeout
 /** What the wall needs from the Activity: everything that leaves Compose. */
 interface WallActions {
     val hostActivity: Activity
+    fun launchPlayer(
+        info: PlaybackInfo,
+        sourceId: String,
+        itemId: String,
+        parentId: String? = null,
+        queueItems: List<Pair<String, PlaybackInfo>> = emptyList(),
+        queueIndex: Int = 0,
+    ) {
+        launchPlayer(info, sourceId, itemId, parentId)
+    }
     fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String? = null)
     fun launchPluginPlayer(
         instanceId: String,
@@ -73,18 +86,47 @@ interface WallActions {
         parentId: String? = null,
         stereoHint: StereoHint = StereoHint.MONO,
     )
+    fun launchPluginPlayer(
+        instanceId: String,
+        sourceId: String,
+        itemId: String,
+        title: String?,
+        startMs: Long,
+        durationMs: Long?,
+        parentId: String?,
+        siblingQueue: List<Pair<String, String>>,
+        stereoHint: StereoHint = StereoHint.MONO,
+    ) {
+        launchPluginPlayer(instanceId, sourceId, itemId, title, startMs, durationMs, parentId, stereoHint)
+    }
     fun requestStorage()
     fun toast(text: String)
     fun consumePendingTab()
 
     /** Starts a player intent that waited for the 隐私密码, as the app's own. */
-    fun startPendingPlayback(pending: android.os.Bundle)
-    fun consumePendingPlayback()
+    fun startPendingPlayback(pending: android.os.Bundle) {}
+    fun consumePendingPlayback() {}
 }
+
+/** Pending structured search launch payload (detail chip jump or source quick search). */
+data class PendingSearchLaunch(
+    val query: String,
+    val targetSourceId: String? = null,
+    val sort: String? = null,
+    val filters: Map<String, FilterSelection> = emptyMap(),
+)
 
 sealed interface Page {
     data class Tabs(val tab: Tab) : Page
-    data class Grid(val sourceId: String, val categoryId: String, val title: String, val count: Int?) : Page
+    data class Grid(
+        val sourceId: String,
+        val categoryId: String,
+        val title: String,
+        val count: Int?,
+        val initialQuery: String = "",
+        val initialSort: String? = null,
+        val initialSelections: Map<String, FilterSelection> = emptyMap(),
+    ) : Page
     data class Detail(
         val sourceId: String,
         val item: Item,
@@ -127,8 +169,15 @@ class WallNav(
     private val model: WallModel,
     private val actions: WallActions,
     private val scope: CoroutineScope,
-    private val starter: (MediaSource, Item, Long, ((Throwable) -> Unit)?) -> Unit,
+    private val starter: (MediaSource, Item, Long, ((Throwable) -> Unit)?, List<Pair<String, String>>) -> Unit,
 ) {
+    constructor(
+        model: WallModel,
+        actions: WallActions,
+        scope: CoroutineScope,
+        starter: (MediaSource, Item, Long, ((Throwable) -> Unit)?) -> Unit,
+    ) : this(model, actions, scope, { src, item, startMs, onErr, _ -> starter(src, item, startMs, onErr) })
+
     val stack = mutableStateListOf<Page>(Page.Tabs(Tab.Home))
     var webDavSheet by mutableStateOf<String?>(null)
         private set
@@ -139,6 +188,10 @@ class WallNav(
     var pendingLibrarySourceId by mutableStateOf<String?>(null)
         private set
     var pendingLibraryTab by mutableStateOf<LibraryTab?>(null)
+        private set
+    var pendingLibraryFilter by mutableStateOf<Pair<LibraryTab, LibraryFilterSpec>?>(null)
+        private set
+    var pendingSearchLaunch by mutableStateOf<PendingSearchLaunch?>(null)
         private set
     var pendingSettingsCategory by mutableStateOf<String?>(null)
         private set
@@ -171,6 +224,36 @@ class WallNav(
         while (iter.hasNext()) {
             val entry = iter.next()
             if (entry.key.first == page) {
+                iter.remove()
+                (entry.value as? java.io.Closeable)?.close()
+            }
+        }
+    }
+
+    /**
+     * Retires and closes any cached `filtered-grid:` or `listing:` holders bound to an older version
+     * of [sourceId] so edited/re-authenticated/deleted sources never serve stale paginator rows.
+     */
+    fun evictStaleSourceHolders(sourceId: String, currentVersion: Long, sourceIdentityHash: Int? = null) {
+        val gridPrefix = "filtered-grid:$sourceId:"
+        val listPrefix = "listing:$sourceId:"
+        val keepSuffix = if (sourceIdentityHash != null) {
+            ":$currentVersion:$sourceIdentityHash"
+        } else {
+            ":$currentVersion:"
+        }
+        val legacyExactSuffix = ":$currentVersion"
+        val iter = kept.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            val key = entry.key.second
+            val matchesSource = key.startsWith(gridPrefix) || key.startsWith(listPrefix)
+            val isCurrent = if (sourceIdentityHash != null) {
+                key.endsWith(keepSuffix)
+            } else {
+                key.contains(keepSuffix) || key.endsWith(legacyExactSuffix)
+            }
+            if (matchesSource && !isCurrent) {
                 iter.remove()
                 (entry.value as? java.io.Closeable)?.close()
             }
@@ -218,6 +301,38 @@ class WallNav(
     fun consumePendingLibraryTab(): LibraryTab? {
         val v = pendingLibraryTab
         pendingLibraryTab = null
+        return v
+    }
+
+    fun openLibraryWithFilter(targetTab: LibraryTab, spec: LibraryFilterSpec) {
+        pendingLibraryFilter = targetTab to spec
+        tab(Tab.Library)
+    }
+
+    fun consumePendingLibraryFilter(): Pair<LibraryTab, LibraryFilterSpec>? {
+        val v = pendingLibraryFilter
+        pendingLibraryFilter = null
+        return v
+    }
+
+    fun openSearchWith(
+        query: String,
+        targetSourceId: String? = null,
+        sort: String? = null,
+        filters: Map<String, FilterSelection> = emptyMap(),
+    ) {
+        pendingSearchLaunch = PendingSearchLaunch(
+            query = query,
+            targetSourceId = targetSourceId,
+            sort = sort,
+            filters = filters,
+        )
+        open(Page.Search)
+    }
+
+    fun consumePendingSearchLaunch(): PendingSearchLaunch? {
+        val v = pendingSearchLaunch
+        pendingSearchLaunch = null
         return v
     }
 
@@ -306,6 +421,7 @@ class WallNav(
         startMs: Long,
         parentId: String? = null,
         forceProbe: Boolean = false,
+        siblingQueue: List<Pair<String, String>> = emptyList(),
         onError: ((Throwable) -> Unit)? = null,
         onComplete: (() -> Unit)? = null,
     ) {
@@ -316,7 +432,7 @@ class WallNav(
             // Hidden, or being deleted: plays from nowhere. Locked (or not read yet): waits
             if (verdict == LaunchVerdict.BLOCKED) return
             requireUnlock(listOf(sourceId)) {
-                playLibraryFile(sourceId, itemId, fallbackTitle, startMs, parentId, forceProbe, onError, onComplete)
+                playLibraryFile(sourceId, itemId, fallbackTitle, startMs, parentId, forceProbe, siblingQueue, onError, onComplete)
             }
             return
         }
@@ -341,6 +457,7 @@ class WallNav(
                 startMs = startMs,
                 durationMs = null,
                 parentId = parentId,
+                siblingQueue = siblingQueue,
             )
             onComplete?.invoke()
             return
@@ -355,7 +472,20 @@ class WallNav(
                     shouldProbeWebDav = src is ReachabilityProbe && (forceProbe || model.isSourceUnavailable(sourceId)),
                     onWebDavProbeSuccess = { model.refresh(sourceId) },
                 )
-                actions.launchPlayer(info, src.source.id, itemId, parentId)
+                val (resolvedQueue, resolvedQueueIndex) = buildResolvedSiblingQueue(
+                    itemId = itemId,
+                    primaryInfo = info,
+                    siblingQueue = siblingQueue,
+                    resolveSibling = { sibId, sibTitle ->
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                val base = src.playback(sibId)
+                                if (sibTitle.isNotBlank()) base.copy(title = sibTitle) else base
+                            }.getOrNull()
+                        }
+                    },
+                )
+                actions.launchPlayer(info, src.source.id, itemId, parentId, resolvedQueue, resolvedQueueIndex)
             } catch (te: TimeoutCancellationException) {
                 failed(SourceUnavailableException("WebDAV probe timed out", te))
             } catch (ce: CancellationException) {
@@ -569,7 +699,10 @@ class WallNav(
         val iter = kept.entries.iterator()
         while (iter.hasNext()) {
             val entry = iter.next()
-            if (dropped.any { entry.key.second.startsWith("listing:$it:") }) {
+            if (dropped.any {
+                    entry.key.second.startsWith("listing:$it:") || entry.key.second.startsWith("filtered-grid:$it:")
+                }
+            ) {
                 iter.remove()
                 (entry.value as? java.io.Closeable)?.close()
                 evicted = true
@@ -661,18 +794,34 @@ class WallNav(
 
     fun backAndRefresh(sourceId: String) {
         back()
-        kept.keys.removeAll { (_, key) -> key.startsWith("listing:$sourceId:") }
+        val iter = kept.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            val key = entry.key.second
+            if (key.startsWith("listing:$sourceId:") || key.startsWith("filtered-grid:$sourceId:")) {
+                iter.remove()
+                (entry.value as? java.io.Closeable)?.close()
+            }
+        }
         refreshSignal++
         model.refresh(sourceId)
     }
 
-    fun detail(source: MediaSource, item: Item) = open(Page.Detail(source.source.id, item))
+    fun detail(source: MediaSource, item: Item, focusSeasonId: String? = null, focusEpisodeId: String? = null) =
+        open(Page.Detail(source.source.id, item, focusSeasonId, focusEpisodeId))
 
     fun openSearchEpisode(source: MediaSource, item: Item) =
         open(Page.Detail(source.source.id, item, resolveEpisodeParent = true))
 
-    fun category(source: MediaSource, categoryId: String, title: String, count: Int? = null) =
-        open(Page.Grid(source.source.id, categoryId, title, count))
+    fun category(
+        source: MediaSource,
+        categoryId: String,
+        title: String,
+        count: Int? = null,
+        initialQuery: String = "",
+        initialSort: String? = null,
+        initialSelections: Map<String, FilterSelection> = emptyMap(),
+    ) = open(Page.Grid(source.source.id, categoryId, title, count, initialQuery, initialSort, initialSelections))
 
     fun item(source: MediaSource, item: Item) =
         if (item.isFolder) category(source, item.id, item.title, item.childCount) else detail(source, item)
@@ -682,11 +831,17 @@ class WallNav(
      * is shown there with the source's 重试 / 检查设置; otherwise a toast says it
      * ([playFailureText]).
      */
-    fun play(source: MediaSource, item: Item, startMs: Long, onError: ((Throwable) -> Unit)? = null) {
+    fun play(
+        source: MediaSource,
+        item: Item,
+        startMs: Long,
+        onError: ((Throwable) -> Unit)? = null,
+        siblingQueue: List<Pair<String, String>> = emptyList(),
+    ) {
         val id = source.source.id
         val privacy = model.privacy.value
         if (privacy.isHidden(id) || privacy.isResetPending(id)) return
-        requireUnlock(listOf(id)) { starter(source, item, startMs, onError) }
+        requireUnlock(listOf(id)) { starter(source, item, startMs, onError, siblingQueue) }
     }
 
     fun openSearch() = open(Page.Search)
@@ -812,16 +967,18 @@ class WallNav(
     val storage: () -> Unit = actions::requestStorage
 }
 
+private val EMPTY_PENDING_PLAYBACK_FLOW: StateFlow<android.os.Bundle?> = MutableStateFlow(null)
+
 @Composable
 fun WallApp(
     model: WallModel,
     actions: WallActions,
     pendingTab: StateFlow<Tab?>,
-    pendingPlayback: StateFlow<android.os.Bundle?>,
+    pendingPlayback: StateFlow<android.os.Bundle?> = EMPTY_PENDING_PLAYBACK_FLOW,
 ) {
     val scope = rememberCoroutineScope()
     val nav = remember {
-        WallNav(model, actions, scope) { source, item, startMs, onError ->
+        WallNav(model, actions, scope) { source, item, startMs, onError, siblingQueue ->
             if (PluginHostGuards.isPluginSource(source.source.kind)) {
                 val instanceId = (source as? PluginMediaSource)?.instanceId
                     ?: source.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
@@ -833,6 +990,7 @@ fun WallApp(
                     startMs = startMs,
                     durationMs = item.durationMs,
                     parentId = item.parentId,
+                    siblingQueue = siblingQueue,
                     stereoHint = item.stereoHint,
                 )
             } else {
@@ -868,6 +1026,19 @@ fun WallApp(
         requestedTab?.let { target ->
             nav.tab(target)
             actions.consumePendingTab()
+        }
+    }
+
+    LaunchedEffect(model) {
+        var previousVersions: Map<String, Long> = emptyMap()
+        model.sourceConfigVersions.collect { versions ->
+            for ((sourceId, ver) in versions) {
+                if (previousVersions[sourceId] != ver) {
+                    val activeIdentity = model.source(sourceId)?.let { System.identityHashCode(it) }
+                    nav.evictStaleSourceHolders(sourceId, ver, activeIdentity)
+                }
+            }
+            previousVersions = versions
         }
     }
 
@@ -974,6 +1145,44 @@ fun WallApp(
             }
         }
     }
+}
+
+/**
+ * Resolves a non-plugin sibling queue (`Local` / `WebDAV` / `SMB`) while deduplicating entries,
+ * skipping empty/unresolvable URIs, and accurately recomputing the index of [itemId].
+ * If [itemId] is not present in the filtered queue (or only one playable item survives), degrades
+ * cleanly to a single-item queue so playback never binds index `0` to the wrong episode.
+ */
+internal suspend fun buildResolvedSiblingQueue(
+    itemId: String,
+    primaryInfo: PlaybackInfo,
+    siblingQueue: List<Pair<String, String>>,
+    resolveSibling: suspend (sibId: String, sibTitle: String) -> PlaybackInfo?,
+): Pair<List<Pair<String, PlaybackInfo>>, Int> {
+    if (siblingQueue.size <= 1 || siblingQueue.size > 64) {
+        return emptyList<Pair<String, PlaybackInfo>>() to 0
+    }
+    val resolvedQueue = ArrayList<Pair<String, PlaybackInfo>>(siblingQueue.size)
+    val seenIds = HashSet<String>(siblingQueue.size)
+    var resolvedIndex = -1
+    for ((sibId, sibTitle) in siblingQueue) {
+        if (sibId.isBlank() || !seenIds.add(sibId)) continue
+        val sibInfo = if (sibId == itemId) {
+            primaryInfo
+        } else {
+            resolveSibling(sibId, sibTitle)
+        }
+        if (sibInfo != null && sibInfo.hasPlayableUrl) {
+            if (sibId == itemId) {
+                resolvedIndex = resolvedQueue.size
+            }
+            resolvedQueue.add(sibId to sibInfo)
+        }
+    }
+    if (resolvedIndex !in resolvedQueue.indices || resolvedQueue.size <= 1) {
+        return listOf(itemId to primaryInfo) to 0
+    }
+    return resolvedQueue to resolvedIndex
 }
 
 /**

@@ -255,6 +255,7 @@ fun NavBar(
     solid: Boolean,
     settingsSelected: Boolean = false,
     onSearch: (() -> Unit)? = null,
+    onRemoteConsole: (() -> Unit)? = null,
 ) {
     val bg by animateColorAsState(if (solid) Wall.Bg else Color.Transparent, tween(240), label = "nav")
     Row(
@@ -270,6 +271,13 @@ fun NavBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (onRemoteConsole != null) {
+                RoundButton(
+                    icon = WallIcons.Phone,
+                    onClick = onRemoteConsole,
+                    contentDescription = androidx.compose.ui.res.stringResource(com.limelight.R.string.remote_nav_desc),
+                )
+            }
             if (onSearch != null) {
                 RoundButton(WallIcons.Search, onSearch)
             }
@@ -494,6 +502,8 @@ fun Poster(
     width: Dp = 168.dp,
     height: Dp = 252.dp,
     dim: Boolean = false,
+    badgeText: String? = null,
+    metaLine: String? = null,
     onHoverChanged: ((Boolean) -> Unit)? = null,
 ) {
     val source = remember { MutableInteractionSource() }
@@ -508,10 +518,47 @@ fun Poster(
         modifier.width(width).height(height).lift(scale, PosterShape)
             .graphicsLayer { alpha = if (dim) 0.4f else 1f }.ray(source, onClick)) {
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            0.45f to Color.Transparent, 1f to Wall.Bg.copy(alpha = 0.82f))))
-        Text(title, style = WallType.Head.copy(fontSize = 26.sp, lineHeight = 31.sp, letterSpacing = 0.5.sp),
-            color = Wall.PosterText, maxLines = 3, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.BottomStart).padding(start = 14.dp, end = 14.dp, bottom = 18.dp))
+            0.42f to Color.Transparent, 1f to Wall.Bg.copy(alpha = 0.86f))))
+        if (!badgeText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xC80E0F12))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = badgeText,
+                    style = WallType.Caption.copy(fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+                    color = Wall.Accent,
+                    maxLines = 1,
+                )
+            }
+        }
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                title,
+                style = WallType.Head.copy(fontSize = 24.sp, lineHeight = 29.sp, letterSpacing = 0.3.sp),
+                color = Wall.PosterText,
+                maxLines = if (metaLine.isNullOrBlank()) 3 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!metaLine.isNullOrBlank()) {
+                Text(
+                    text = metaLine,
+                    style = WallType.Caption.copy(fontSize = 19.sp, lineHeight = 23.sp),
+                    color = Wall.Text2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -543,10 +590,23 @@ fun FolderTile(title: String, caption: String?, previews: List<Artwork>, onClick
         if (selected) {
             Box(Modifier.fillMaxSize().background(Wall.Sel))
         }
-        Column(Modifier.align(Alignment.BottomStart).padding(start = 20.dp, end = 20.dp, bottom = 14.dp)) {
-            Text(title, style = WallType.Head, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.align(Alignment.BottomStart).padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
+            Text(
+                title,
+                style = WallType.Label.copy(fontSize = 25.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold),
+                color = Wall.Text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (caption != null) {
-                Text(caption, style = WallType.Caption, color = Color(0xFFC9CBD0))
+                Text(
+                    caption,
+                    style = WallType.Caption.copy(fontSize = 20.sp, lineHeight = 25.sp),
+                    color = Color(0xFFC9CBD0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
     }
@@ -769,6 +829,13 @@ fun localVideoFrameArtwork(file: LibraryFileEntity): Artwork? {
  * - Top-right 7%-white monogram (`120sp` portrait / `84sp` landscape).
  * - Optional bottom-left title (`28sp` SemiBold, max 2 lines) and year (`24sp` Text2).
  */
+/** Formats a clean geometric episode badge (`01`..`24`, or `SP` for specials/unnumbered) to replace giant `第` watermarks (``). */
+internal fun formatEpisodeBadge(episodeNumber: Int, seasonNumber: Int? = null): String = when {
+    seasonNumber == 0 || episodeNumber <= 0 -> "SP"
+    episodeNumber < 10 -> "0$episodeNumber"
+    else -> episodeNumber.toString()
+}
+
 @Composable
 fun GeneratedPoster(
     title: String,
@@ -777,9 +844,12 @@ fun GeneratedPoster(
     modifier: Modifier = Modifier,
     isLandscape: Boolean = false,
     showText: Boolean = !isLandscape,
+    monogramOverride: String? = null,
 ) {
     val baseColor = remember(seedKey) { Color(GeneratedPosterSpec.tintColorHex(seedKey)) }
-    val monogram = remember(title) { GeneratedPosterSpec.monogram(title) }
+    val monogram = remember(title, monogramOverride) {
+        monogramOverride ?: GeneratedPosterSpec.monogram(title)
+    }
     Box(
         modifier
             .background(baseColor)
@@ -792,19 +862,28 @@ fun GeneratedPoster(
             ),
     ) {
         if (monogram.isNotEmpty()) {
+            val isNumericBadge = monogramOverride != null
             Text(
                 text = monogram,
                 style = WallType.Display.copy(
-                    fontSize = if (isLandscape) 84.sp else 120.sp,
-                    lineHeight = if (isLandscape) 88.sp else 124.sp,
+                    fontSize = when {
+                        isNumericBadge -> 68.sp
+                        isLandscape -> 84.sp
+                        else -> 120.sp
+                    },
+                    lineHeight = when {
+                        isNumericBadge -> 74.sp
+                        isLandscape -> 88.sp
+                        else -> 124.sp
+                    },
                     fontWeight = FontWeight.Bold,
                 ),
-                color = Color.White.copy(alpha = 0.07f),
+                color = Color.White.copy(alpha = if (isNumericBadge) 0.16f else 0.07f),
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = if (isLandscape) 8.dp else 12.dp, end = if (isLandscape) 12.dp else 14.dp),
+                    .padding(top = if (isLandscape) 8.dp else 12.dp, end = if (isLandscape) 14.dp else 14.dp),
             )
         }
         if (showText) {
@@ -876,6 +955,7 @@ fun MetaArtBox(
     modifier: Modifier = Modifier,
     isLandscape: Boolean = false,
     showGeneratedText: Boolean = !isLandscape,
+    monogramOverride: String? = null,
     fallbackArtwork: Artwork? = null,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
@@ -893,6 +973,7 @@ fun MetaArtBox(
             modifier = Modifier.fillMaxSize(),
             isLandscape = isLandscape,
             showText = showGeneratedText,
+            monogramOverride = monogramOverride,
         )
         AnimatedVisibility(
             visible = effectiveBmp != null,
@@ -928,6 +1009,7 @@ fun LibraryPosterCard(
     modifier: Modifier = Modifier,
     width: Dp = 172.dp,
     height: Dp = 258.dp,
+    ratingText: String? = null,
     onHoverChanged: ((Boolean) -> Unit)? = null,
 ) {
     val source = remember { MutableInteractionSource() }
@@ -955,7 +1037,25 @@ fun LibraryPosterCard(
             .lift(scale, PosterShape)
             .semantics { contentDescription = title }
             .ray(source, onClick),
-    )
+    ) {
+        if (!ratingText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xC80E0F12))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = ratingText,
+                    style = WallType.Caption.copy(fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+                    color = Wall.Accent,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -970,12 +1070,22 @@ fun PersonAvatar(
     seedKey: String,
     tmdbClient: TmdbClient?,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
 ) {
     val baseColor = remember(seedKey) { Color(GeneratedPosterSpec.tintColorHex(seedKey)) }
     val initial = remember(name) { GeneratedPosterSpec.monogram(name) }
     val bmp by rememberMetaArt(profileUrl, MetaArtKind.PROFILE, tmdbClient)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by rememberRayHover(interaction)
+    val scale = hoverScale(onClick != null && hovered, 1.05f, 120)
     Column(
-        modifier = modifier.width(136.dp),
+        modifier = modifier
+            .width(136.dp)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (onClick != null && hovered) Wall.Fill else Color.Transparent)
+            .then(if (onClick != null) Modifier.ray(interaction, onClick) else Modifier)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(

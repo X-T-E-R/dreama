@@ -348,7 +348,7 @@ class PrivacyCoreTest {
         val none = PrivacySnapshot(loaded = true, flags = emptyMap(), pinSet = true, unlocked = false)
         assertFalse(none.hidesSearchHistory)
         val hiddenOnly = none.copy(flags = mapOf("local" to SourcePrivacyFlags(hidden = true)))
-        assertFalse("hiding alone keeps history", hiddenOnly.hidesSearchHistory)
+        assertTrue("Hiding a source also hides search history", hiddenOnly.hidesSearchHistory)
         val locked = none.copy(flags = mapOf("smb:a" to SourcePrivacyFlags(locked = true)))
         assertTrue(locked.hidesSearchHistory)
         assertFalse(locked.copy(unlocked = true).hidesSearchHistory)

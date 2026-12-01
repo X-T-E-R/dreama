@@ -42,17 +42,24 @@ data class SeriesInitialResolution(
     val seasonId: String,
     val seasonNumber: Int?,
     val target: SeriesPlayTarget?,
+    val focusMissing: Boolean = false,
 )
 
 /**
  * Resolved detail screen target: when opened from an [ItemKind.EPISODE] (e.g. a search result
  * card per `ux-spec.md` §3.9.7), resolves up through its parent Season/Series (or multi-part video)
  * so the user lands on the series detail page focused directly on that episode.
+ *
+ * When opened from a concrete playable item (e.g. AnimeCatalog single video belonging to a series, or
+ * Bilibili UGC collection item), [strictConcreteFocus] is `true` and [focusEpisodeId] holds the
+ * canonical episode ID so `DetailScreen` locks onto that exact episode instead of episode 1.
  */
 data class EpisodeTargetResolution(
     val displayItem: Item,
     val focusSeasonId: String? = null,
     val focusEpisodeId: String? = null,
+    val strictConcreteFocus: Boolean = false,
+    val concreteFallbackItem: Item? = null,
     val fallbackParentId: String? = null,
     val fallbackSeasonId: String? = null,
 )
@@ -72,6 +79,55 @@ object DetailStateLogic {
 
     fun isSeriesLayout(item: Item): Boolean =
         item.kind == ItemKind.SERIES || item.seasons.isNotEmpty() || item.episodes.isNotEmpty()
+
+    /**
+     * Container entries (`SERIES`, `SEASON`, `COLLECTION`, `FOLDER`, `PERSON`, or playlist/bangumi
+     * container IDs like `pl:` / `ss:`) use history / next-unwatched / episode 1 defaults; concrete
+     * video/episode entries lock onto their own canonical ID.
+     */
+    fun isContainerEntry(item: Item): Boolean =
+        item.isFolder ||
+            item.kind == ItemKind.SERIES ||
+            item.kind == ItemKind.SEASON ||
+            item.kind == ItemKind.COLLECTION ||
+            item.kind == ItemKind.PERSON ||
+            item.id.startsWith("pl:") ||
+            item.id.startsWith("ss:")
+
+    private fun resolveConcreteFocusId(initialItem: Item, loaded: Item, requestedFocusEpisodeId: String?): Pair<String?, Boolean> {
+        if (!requestedFocusEpisodeId.isNullOrBlank()) {
+            return requestedFocusEpisodeId to true
+        }
+        if (isContainerEntry(initialItem) || isContainerEntry(loaded)) {
+            return null to false
+        }
+        val candidates = linkedSetOf(loaded.id, initialItem.id).filter { it.isNotBlank() }
+        // Exact match in seasonless episodes list (e.g. AnimeCatalog series episode, Bilibili UGC season item)
+        if (loaded.episodes.isNotEmpty()) {
+            val matched = candidates.firstOrNull { cid -> loaded.episodes.any { it.id == cid } }
+            if (matched != null) {
+                return matched to true
+            }
+            // Explicit EPISODE entry whose episodes list doesn't contain it: keep strict focus so we never jump to ep 1
+            if (initialItem.kind == ItemKind.EPISODE || loaded.kind == ItemKind.EPISODE) {
+                return (loaded.id.ifBlank { initialItem.id }) to true
+            }
+            // Concrete multi-P video container (e.g. Bilibili v:BV1xx with episodes v:BV1xx:1..N): treat as container
+            return null to false
+        }
+        if (loaded.seasons.isNotEmpty()) {
+            val preloadedMatch = candidates.firstOrNull { cid ->
+                loaded.seasons.any { s -> s.episodes.any { it.id == cid } }
+            }
+            if (preloadedMatch != null) {
+                return preloadedMatch to true
+            }
+            if (initialItem.kind == ItemKind.EPISODE || loaded.kind == ItemKind.EPISODE) {
+                return (loaded.id.ifBlank { initialItem.id }) to true
+            }
+        }
+        return null to false
+    }
 
     /**
      * Pure readiness gate for one-shot initial horizontal scrolling on [SeriesDetailContent]:
@@ -110,10 +166,19 @@ object DetailStateLogic {
         if (!resolveEpisodeParent ||
             (initialItem.kind != ItemKind.EPISODE && initialItem.kind != ItemKind.SEASON)
         ) {
+            val loaded = source.detail(initialItem.id)
+            val (concreteFocusId, strictFocus) = resolveConcreteFocusId(initialItem, loaded, requestedFocusEpisodeId)
+            val fallbackPlayable = if (strictFocus && !isContainerEntry(initialItem)) {
+                if (!isContainerEntry(loaded) && loaded.id == concreteFocusId) loaded else initialItem
+            } else {
+                null
+            }
             return EpisodeTargetResolution(
-                displayItem = source.detail(initialItem.id),
+                displayItem = loaded,
                 focusSeasonId = requestedFocusSeasonId,
-                focusEpisodeId = requestedFocusEpisodeId,
+                focusEpisodeId = concreteFocusId,
+                strictConcreteFocus = strictFocus,
+                concreteFallbackItem = fallbackPlayable,
             )
         }
 
@@ -186,6 +251,8 @@ object DetailStateLogic {
                             displayItem = series,
                             focusSeasonId = parent.id,
                             focusEpisodeId = epDetail.id,
+                            strictConcreteFocus = true,
+                            concreteFallbackItem = epDetail,
                         )
                     }
                 }
@@ -194,6 +261,8 @@ object DetailStateLogic {
                         displayItem = parent,
                         focusSeasonId = parent.id.takeIf { parent.kind == ItemKind.SEASON },
                         focusEpisodeId = epDetail.id,
+                        strictConcreteFocus = true,
+                        concreteFallbackItem = epDetail,
                     )
                 }
             }
@@ -281,10 +350,11 @@ object DetailStateLogic {
 
     /**
      * Picks the primary button target for a series/season:
-     * - When [explicitFocusEpisodeId] is explicitly provided (only from Search episode clicks
-     *   or callers explicitly targeting a specific episode), prefers that episode so the user
-     *   can play the exact episode they selected.
-     * - Otherwise (all standard entries: Home, Continue Watching, Library, Next Episode):
+     * - When [explicitFocusEpisodeId] is provided, strictly prefers that exact episode.
+     *   If [allowFallbackWhenFocusMissing] is `false` (concrete episode / Search focus), a missing
+     *   focus NEVER silently substitutes episode 1 or another watched episode: it returns a direct
+     *   target for [concreteFallbackItem] if playable, otherwise `null`.
+     * - For container entries (`explicitFocusEpisodeId == null`), applies:
      *   1. In-progress episode (prefers most recently updated local progress)
      *   2. First unwatched episode after any watched episode
      *   3. First episode in the season
@@ -294,9 +364,9 @@ object DetailStateLogic {
         episodes: List<Item>,
         localProgress: Map<String, WatchProgress>,
         explicitFocusEpisodeId: String? = null,
+        allowFallbackWhenFocusMissing: Boolean = true,
+        concreteFallbackItem: Item? = null,
     ): SeriesPlayTarget? {
-        if (episodes.isEmpty()) return null
-
         if (!explicitFocusEpisodeId.isNullOrBlank()) {
             val focusIdx = episodes.indexOfFirst { it.id == explicitFocusEpisodeId }
             if (focusIdx >= 0) {
@@ -310,7 +380,19 @@ object DetailStateLogic {
                     isResume = ws is WatchState.InProgress,
                 )
             }
+            if (!allowFallbackWhenFocusMissing) {
+                val direct = concreteFallbackItem?.takeIf { !isContainerEntry(it) } ?: return null
+                val ws = computeWatchState(direct, localProgress[direct.id])
+                return SeriesPlayTarget(
+                    seasonNumber = seasonNumber,
+                    episodeNumber = direct.index?.takeIf { it > 0 } ?: 1,
+                    episode = direct,
+                    resumePositionMs = (ws as? WatchState.InProgress)?.positionMs ?: 0L,
+                    isResume = ws is WatchState.InProgress,
+                )
+            }
         }
+        if (episodes.isEmpty()) return null
 
         val states = episodes.mapIndexed { idx, ep ->
             Triple(idx, ep, computeWatchState(ep, localProgress[ep.id]))
@@ -379,6 +461,8 @@ object DetailStateLogic {
         timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
         focusSeasonId: String? = null,
         focusEpisodeId: String? = null,
+        strictFocus: Boolean = !focusEpisodeId.isNullOrBlank(),
+        concreteFallbackItem: Item? = null,
     ): SeriesInitialResolution? {
         if (seasons.isEmpty()) return null
         val ordered = orderSeasons(seasons)
@@ -395,39 +479,79 @@ object DetailStateLogic {
                 }
             }
 
-            // Explicit episode focus (e.g. clicking an episode card in Search results, §3.9.7)
+            // Explicit episode focus: search preferred season first (with multi-page expansion),
+            // then scan remaining seasons if inferred season missed. Never hijack to ep 1 when missing.
             if (!focusEpisodeId.isNullOrBlank()) {
-                val explicitSeasonIdx = focusSeasonId?.let { seasonIndexById[it] }
+                val preferredIdx = focusSeasonId?.let { seasonIndexById[it] }
                     ?: preloadedSeasonByEpId[focusEpisodeId]
                     ?: defaultIdx
-                val targetSeason = ordered[explicitSeasonIdx]
-                val targetSeasonNum = seasonNumberFor(ordered, explicitSeasonIdx)
-                var eps = try {
-                    loadSeasonEpisodes(targetSeason.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    emptyList()
+                val probeOrder = buildList {
+                    add(preferredIdx)
+                    for (i in ordered.indices) {
+                        if (i != preferredIdx) add(i)
+                    }
                 }
-                var epIdx = eps.indexOfFirst { it.id == focusEpisodeId }
-                var pagesTried = 0
-                while (epIdx < 0 && loadMoreInSeason != null && pagesTried < 5) {
-                    pagesTried++
-                    val expanded = try {
-                        loadMoreInSeason(targetSeason.id)
+                for (sIdx in probeOrder) {
+                    val candidateSeason = ordered[sIdx]
+                    val candidateSeasonNum = seasonNumberFor(ordered, sIdx)
+                    var eps = try {
+                        loadSeasonEpisodes(candidateSeason.id)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        break
+                        emptyList()
                     }
-                    if (expanded.size <= eps.size) break
-                    eps = expanded
-                    epIdx = eps.indexOfFirst { it.id == focusEpisodeId }
+                    var epIdx = eps.indexOfFirst { it.id == focusEpisodeId }
+                    var pagesTried = 0
+                    while (epIdx < 0 && loadMoreInSeason != null && pagesTried < 20) {
+                        pagesTried++
+                        val expanded = try {
+                            loadMoreInSeason(candidateSeason.id)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (expanded.size <= eps.size) break
+                        eps = expanded
+                        epIdx = eps.indexOfFirst { it.id == focusEpisodeId }
+                    }
+                    if (epIdx >= 0) {
+                        return@withTimeoutOrNull SeriesInitialResolution(
+                            seasonId = candidateSeason.id,
+                            seasonNumber = candidateSeasonNum,
+                            target = pickPlayTarget(
+                                seasonNumber = candidateSeasonNum,
+                                episodes = eps,
+                                localProgress = localProgress,
+                                explicitFocusEpisodeId = focusEpisodeId,
+                                allowFallbackWhenFocusMissing = false,
+                                concreteFallbackItem = concreteFallbackItem,
+                            ),
+                            focusMissing = false,
+                        )
+                    }
+                }
+                // Focus episode was NOT found in any season: never silently fall back to episode 1!
+                val fallbackSeason = ordered[preferredIdx]
+                val fallbackSeasonNum = seasonNumberFor(ordered, preferredIdx)
+                val fallbackTarget = if (strictFocus) {
+                    pickPlayTarget(
+                        seasonNumber = fallbackSeasonNum,
+                        episodes = emptyList(),
+                        localProgress = localProgress,
+                        explicitFocusEpisodeId = focusEpisodeId,
+                        allowFallbackWhenFocusMissing = false,
+                        concreteFallbackItem = concreteFallbackItem,
+                    )
+                } else {
+                    null
                 }
                 return@withTimeoutOrNull SeriesInitialResolution(
-                    seasonId = targetSeason.id,
-                    seasonNumber = targetSeasonNum,
-                    target = pickPlayTarget(targetSeasonNum, eps, localProgress, focusEpisodeId),
+                    seasonId = fallbackSeason.id,
+                    seasonNumber = fallbackSeasonNum,
+                    target = fallbackTarget,
+                    focusMissing = true,
                 )
             }
 
@@ -594,11 +718,24 @@ object DetailStateLogic {
             }
         }
 
-        // Overall timeout elapsed (default 2s): fall back immediately to default regular season
+        // Overall timeout elapsed (default 2s): fall back immediately to default regular season;
+        // if strict concrete focus timed out, preserve direct concrete fallback or null (never ep 1).
         return resolved ?: SeriesInitialResolution(
             seasonId = defaultSeasonItem.id,
             seasonNumber = defaultSeasonNum,
-            target = null,
+            target = if (strictFocus && !focusEpisodeId.isNullOrBlank()) {
+                pickPlayTarget(
+                    seasonNumber = defaultSeasonNum,
+                    episodes = emptyList(),
+                    localProgress = localProgress,
+                    explicitFocusEpisodeId = focusEpisodeId,
+                    allowFallbackWhenFocusMissing = false,
+                    concreteFallbackItem = concreteFallbackItem,
+                )
+            } else {
+                null
+            },
+            focusMissing = strictFocus && !focusEpisodeId.isNullOrBlank(),
         )
     }
 

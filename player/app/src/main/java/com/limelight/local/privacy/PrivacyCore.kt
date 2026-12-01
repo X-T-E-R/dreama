@@ -337,12 +337,12 @@ data class PrivacySnapshot(
         before.unlocked && !unlocked && lockedIds.isNotEmpty() && !resetPending
 
     /**
-     * Search history and history-based suggestions stay off while anything is locked: past
-     * queries can name what a protected source holds. Also before the first read, and while
-     * 忘记密码 is still deleting.
+     * Unattributed plain-text search history and history-based suggestions stay off whenever
+     * any source is excluded (hidden, locked while closed, or pending reset) or before the
+     * first read: past unattributed queries can name what a hidden or protected source holds.
      */
     val hidesSearchHistory: Boolean
-        get() = !loaded || resetPending || (!unlocked && lockedIds.isNotEmpty())
+        get() = !loaded || resetPending || excludedSourceIds.isNotEmpty()
 
     fun flagsFor(sourceId: String): SourcePrivacyFlags = flags[sourceId] ?: SourcePrivacyFlags()
 

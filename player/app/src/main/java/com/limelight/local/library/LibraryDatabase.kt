@@ -2,14 +2,20 @@ package com.limelight.local.library
 
 import androidx.room.Dao
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.RawQuery
 import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteQuery
+import androidx.sqlite.db.SupportSQLiteStatement
+import com.limelight.local.media.WatchProgress
 import com.limelight.local.privacy.PRIVACY_EXCLUDED_SOURCES_SQL
+import com.limelight.local.privacy.PrivacyExcludedSourceEntity
 import kotlinx.coroutines.flow.Flow
 
 enum class MatchState {
@@ -65,6 +71,7 @@ object HomeRowIds {
         Index(value = ["titleKey"]),
         Index(value = ["sourceId", "folderPath"]),
         Index(value = ["matchState"]),
+        Index(value = ["titleKey", "missingSince", "sourceId"]),
     ],
 )
 data class LibraryFileEntity(
@@ -108,6 +115,9 @@ data class LibraryFileEntity(
     tableName = "titles",
     indices = [
         Index(value = ["kind"]),
+        Index(value = ["kind", "lastAddedAt"], orders = [Index.Order.ASC, Index.Order.DESC]),
+        Index(value = ["kind", "year"], orders = [Index.Order.ASC, Index.Order.DESC]),
+        Index(value = ["kind", "rating"], orders = [Index.Order.ASC, Index.Order.DESC]),
     ],
 )
 data class TitleEntity(
@@ -135,6 +145,30 @@ data class TitleEntity(
     val fetchedAt: Long,
     val addedAt: Long,
     val lastAddedAt: Long,
+)
+
+/**
+ * Normalized genre index table synchronized transactionally with [TitleEntity.genres].
+ * Foreign-key cascade deletes rows automatically whenever the parent title is removed.
+ */
+@Entity(
+    tableName = "title_genres",
+    primaryKeys = ["titleKey", "genre"],
+    foreignKeys = [
+        ForeignKey(
+            entity = TitleEntity::class,
+            parentColumns = ["titleKey"],
+            childColumns = ["titleKey"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index(value = ["genre", "titleKey"]),
+    ],
+)
+data class TitleGenreEntity(
+    val titleKey: String,
+    val genre: String,
 )
 
 /**
@@ -176,6 +210,9 @@ data class TitleEpisodeEntity(
 @Entity(
     tableName = "title_people",
     primaryKeys = ["titleKey", "ord"],
+    indices = [
+        Index(value = ["name", "titleKey"]),
+    ],
 )
 data class TitlePersonEntity(
     val titleKey: String,
@@ -322,6 +359,18 @@ data class SourceItemKey(
     val itemId: String,
 )
 
+/** Dynamic facet value and active item count (e.g. genres). */
+data class LibraryFacetCount(
+    val value: String,
+    val itemCount: Int,
+)
+
+/** Raw year-to-count projection aggregated in SQL before bucketing into eras/decades. */
+data class LibraryYearCountRow(
+    val year: Int,
+    val itemCount: Int,
+)
+
 /** Slim projection for Home 「收藏」 row (covers both merged library works and local plugin favorites). */
 data class HomeFavoriteRow(
     val titleKey: String,
@@ -447,6 +496,21 @@ interface LibraryFileDao {
     )
     suspend fun listExistingOtherVideoKeys(sourceId: String?, itemIds: List<String>): List<SourceItemKey>
 
+    @RawQuery
+    suspend fun queryFilteredOtherRaw(query: SupportSQLiteQuery): List<LibraryFileEntity>
+
+    @RawQuery(observedEntities = [LibraryFileEntity::class, WatchProgress::class, PrivacyExcludedSourceEntity::class])
+    fun observeFilteredOtherCountRaw(query: SupportSQLiteQuery): Flow<Int>
+
+    @RawQuery
+    suspend fun countFilteredOtherRaw(query: SupportSQLiteQuery): Int
+
+    @RawQuery
+    suspend fun queryFilteredOtherKeysRaw(query: SupportSQLiteQuery): List<SourceItemKey>
+
+    @RawQuery
+    suspend fun queryOtherYearCountsRaw(query: SupportSQLiteQuery): List<LibraryYearCountRow>
+
     @Query(
         "SELECT titleKey FROM library_files " +
             "WHERE sourceId = :sourceId AND itemId = :itemId AND missingSince IS NULL LIMIT 1",
@@ -559,10 +623,63 @@ interface LibraryFileDao {
 interface TitleDao {
 
     @Upsert
-    suspend fun upsert(title: TitleEntity)
+    suspend fun upsertTitleRow(title: TitleEntity)
 
     @Upsert
-    suspend fun upsertAll(titles: List<TitleEntity>)
+    suspend fun upsertTitleRows(titles: List<TitleEntity>)
+
+    @Query("DELETE FROM title_genres WHERE titleKey = :titleKey")
+    suspend fun deleteGenresForTitle(titleKey: String)
+
+    @Query("DELETE FROM title_genres WHERE titleKey IN (:titleKeys)")
+    suspend fun deleteGenresForTitles(titleKeys: List<String>)
+
+    @Upsert
+    suspend fun upsertGenres(genres: List<TitleGenreEntity>)
+
+    @Query("SELECT genre FROM title_genres WHERE titleKey = :titleKey ORDER BY genre COLLATE NOCASE ASC")
+    suspend fun listGenres(titleKey: String): List<String>
+
+    /**
+     * Atomically upserts [title] and replaces its normalized `title_genres` rows in the same
+     * Room transaction (clearing stale rows when genres change or become empty).
+     */
+    @Transaction
+    suspend fun upsert(title: TitleEntity) {
+        upsertTitleRow(title)
+        deleteGenresForTitle(title.titleKey)
+        val parsed = LibraryFormatting.parseGenres(title.genres)
+        if (parsed.isNotEmpty()) {
+            upsertGenres(parsed.map { TitleGenreEntity(title.titleKey, it) })
+        }
+    }
+
+    /**
+     * Atomically upserts all [titles] and replaces their normalized `title_genres` rows in the
+     * same Room transaction using SQLite-safe bind chunks.
+     */
+    @Transaction
+    suspend fun upsertAll(titles: List<TitleEntity>) {
+        if (titles.isEmpty()) return
+        upsertTitleRows(titles)
+        val byKey = LinkedHashMap<String, TitleEntity>(titles.size)
+        for (t in titles) {
+            byKey[t.titleKey] = t
+        }
+        val keys = byKey.keys.toList()
+        for (chunk in keys.chunked(500)) {
+            deleteGenresForTitles(chunk)
+        }
+        val genreRows = ArrayList<TitleGenreEntity>(keys.size * 2)
+        for ((tk, entity) in byKey) {
+            for (g in LibraryFormatting.parseGenres(entity.genres)) {
+                genreRows += TitleGenreEntity(tk, g)
+            }
+        }
+        for (chunk in genreRows.chunked(500)) {
+            upsertGenres(chunk)
+        }
+    }
 
     @Query("SELECT * FROM titles WHERE titleKey = :titleKey")
     suspend fun get(titleKey: String): TitleEntity?
@@ -583,7 +700,7 @@ interface TitleDao {
         "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
-            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeRecentTitles(limit: Int): List<LibraryTitleCardRow>
 
@@ -617,7 +734,7 @@ interface TitleDao {
             "WHERE t.kind = 'MOVIE' " +
             "AND wm.titleKey IS NULL " +
             "AND EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
-            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeUnwatchedMovies(limit: Int): List<LibraryTitleCardRow>
 
@@ -691,7 +808,7 @@ interface TitleDao {
             "SELECT t.titleKey, t.kind, t.title, t.year, t.rating, t.voteCount, t.posterUrl, t.lastAddedAt " +
             "FROM titles t " +
             "INNER JOIN unwatched_series u ON u.titleKey = t.titleKey " +
-            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit",
     )
     suspend fun queryHomeUnwatchedSeries(limit: Int): List<LibraryTitleCardRow>
 
@@ -764,7 +881,7 @@ interface TitleDao {
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
-            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC LIMIT :limit",
     )
     fun observeAllActive(limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
 
@@ -776,7 +893,7 @@ interface TitleDao {
         "SELECT t.* FROM titles t " +
             "WHERE t.kind = :kind AND " +
             "EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
-            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC LIMIT :limit",
     )
     fun observeActiveByKind(kind: String, limit: Int = DEFAULT_TITLE_LIMIT): Flow<List<TitleEntity>>
 
@@ -797,7 +914,7 @@ interface TitleDao {
     @Query(
         "SELECT COUNT(DISTINCT f.titleKey) FROM library_files f " +
             "INNER JOIN titles t ON t.titleKey = f.titleKey " +
-            "WHERE f.sourceId = :sourceId AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "",
+            "WHERE f.sourceId = :sourceId AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL,
     )
     fun observeActiveWorkCountBySource(sourceId: String): Flow<Int>
 
@@ -806,7 +923,7 @@ interface TitleDao {
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
-            "ORDER BY t.lastAddedAt DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit OFFSET :offset",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.title COLLATE NOCASE ASC, t.titleKey ASC LIMIT :limit OFFSET :offset",
     )
     suspend fun queryActiveTitlePageByRecent(
         kind: String,
@@ -834,7 +951,7 @@ interface TitleDao {
             "FROM titles t WHERE t.kind = :kind AND EXISTS (" +
             "SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + " " +
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
-            "ORDER BY CASE WHEN t.year IS NULL THEN 1 ELSE 0 END ASC, t.year DESC, t.lastAddedAt DESC, t.titleKey ASC " +
+            "ORDER BY CASE WHEN t.year IS NULL THEN 1 ELSE 0 END ASC, t.year DESC, CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.titleKey ASC " +
             "LIMIT :limit OFFSET :offset",
     )
     suspend fun queryActiveTitlePageByYear(
@@ -851,8 +968,8 @@ interface TitleDao {
             "AND (:sourceId IS NULL OR f.sourceId = :sourceId)) " +
             "ORDER BY CASE WHEN t.rating IS NULL OR t.rating <= 0 " +
             "OR (t.voteCount IS NOT NULL AND t.voteCount < 20) " +
-            "OR (t.provider = 'tmdb' AND t.voteCount IS NULL) THEN 1 ELSE 0 END ASC, " +
-            "t.rating DESC, COALESCE(t.voteCount, 0) DESC, t.lastAddedAt DESC, t.titleKey ASC " +
+            "OR (LOWER(t.provider) = 'tmdb' AND t.voteCount IS NULL) THEN 1 ELSE 0 END ASC, " +
+            "t.rating DESC, COALESCE(t.voteCount, 0) DESC, CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC, t.titleKey ASC " +
             "LIMIT :limit OFFSET :offset",
     )
     suspend fun queryActiveTitlePageByRating(
@@ -873,6 +990,34 @@ interface TitleDao {
         titleKeys: List<String>,
     ): List<String>
 
+    @RawQuery
+    suspend fun queryFilteredTitlesRaw(query: SupportSQLiteQuery): List<LibraryTitleCardRow>
+
+    @RawQuery(
+        observedEntities = [
+            TitleEntity::class,
+            LibraryFileEntity::class,
+            TitleGenreEntity::class,
+            TitlePersonEntity::class,
+            TitlePrefsEntity::class,
+            WatchProgress::class,
+            PrivacyExcludedSourceEntity::class,
+        ],
+    )
+    fun observeFilteredTitlesCountRaw(query: SupportSQLiteQuery): Flow<Int>
+
+    @RawQuery
+    suspend fun countFilteredTitlesRaw(query: SupportSQLiteQuery): Int
+
+    @RawQuery
+    suspend fun queryFilteredTitleKeysRaw(query: SupportSQLiteQuery): List<String>
+
+    @RawQuery
+    suspend fun queryFacetCountsRaw(query: SupportSQLiteQuery): List<LibraryFacetCount>
+
+    @RawQuery
+    suspend fun queryYearCountsRaw(query: SupportSQLiteQuery): List<LibraryYearCountRow>
+
     /**
      * Observes recently added active works (`LIMIT :limit`).
      * P4+/P6 UI consumers MUST apply `.distinctUntilChanged()` on this Flow.
@@ -880,7 +1025,7 @@ interface TitleDao {
     @Query(
         "SELECT t.* FROM titles t " +
             "WHERE EXISTS (SELECT 1 FROM library_files f WHERE f.titleKey = t.titleKey AND f.missingSince IS NULL AND f.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") " +
-            "ORDER BY t.lastAddedAt DESC LIMIT :limit",
+            "ORDER BY CASE WHEN EXISTS (SELECT 1 FROM library_files ef WHERE ef.titleKey = t.titleKey AND ef.missingSince IS NULL AND ef.sourceId IN " + PRIVACY_EXCLUDED_SOURCES_SQL + ") THEN COALESCE((SELECT MAX(vf.firstSeenAt) FROM library_files vf WHERE vf.titleKey = t.titleKey AND vf.missingSince IS NULL AND vf.sourceId NOT IN " + PRIVACY_EXCLUDED_SOURCES_SQL + "), 0) ELSE t.lastAddedAt END DESC LIMIT :limit",
     )
     fun observeRecentActive(limit: Int): Flow<List<TitleEntity>>
 
@@ -1004,10 +1149,13 @@ interface TitleDao {
     @Query("DELETE FROM title_people WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_people.titleKey)")
     suspend fun deleteOrphanPeople()
 
+    @Query("DELETE FROM title_genres WHERE NOT EXISTS (SELECT 1 FROM titles t WHERE t.titleKey = title_genres.titleKey)")
+    suspend fun deleteOrphanGenres()
+
     /**
      * Purges cached `titles` rows that have no remaining file references and whose `fetchedAt`
-     * and `lastAddedAt` are older than [cutoffMs], along with their seasons, episodes, and people
-     * rows. Never touches `title_prefs`. See [deleteOrphanTitleRowsOlderThan] for approximation notes.
+     * and `lastAddedAt` are older than [cutoffMs], along with their seasons, episodes, people,
+     * and genre rows. Never touches `title_prefs`. See [deleteOrphanTitleRowsOlderThan] for approximation notes.
      */
     @Transaction
     suspend fun deleteOrphanTitlesOlderThan(cutoffMs: Long): Int {
@@ -1016,6 +1164,7 @@ interface TitleDao {
             deleteOrphanSeasons()
             deleteOrphanEpisodes()
             deleteOrphanPeople()
+            deleteOrphanGenres()
         }
         return deleted
     }
@@ -1496,5 +1645,72 @@ val WALL_DATABASE_MIGRATION_4_5: Migration = object : Migration(4, 5) {
             )
             """.trimIndent(),
         )
+    }
+}
+
+/**
+ * WallDatabase migration from v6 to v7 (applied on top of upstream v6 privacy tables):
+ * - Creates normalized `title_genres` table with `ON DELETE CASCADE` FK to `titles(titleKey)` and
+ *   covering `(genre, titleKey)` index.
+ * - Adds query-acceleration indices on `title_people(name, titleKey)`,
+ *   `titles(kind ASC, lastAddedAt DESC)`, `titles(kind ASC, year DESC)`,
+ *   `titles(kind ASC, rating DESC)`, and `library_files(titleKey, missingSince, sourceId)`.
+ * - Stream-backfills `title_genres` from existing `titles.genres` in pure Kotlin inside Room's
+ *   migration transaction (zero SQLite JSON1 dependency; safe on minSdk 23+ and Robolectric).
+ */
+val WALL_DATABASE_MIGRATION_6_7: Migration = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `title_genres` (
+                `titleKey` TEXT NOT NULL,
+                `genre` TEXT NOT NULL,
+                PRIMARY KEY(`titleKey`, `genre`),
+                FOREIGN KEY(`titleKey`) REFERENCES `titles`(`titleKey`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_title_genres_genre_titleKey` ON `title_genres` (`genre`, `titleKey`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_title_people_name_titleKey` ON `title_people` (`name`, `titleKey`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_titles_kind_lastAddedAt` ON `titles` (`kind` ASC, `lastAddedAt` DESC)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_titles_kind_year` ON `titles` (`kind` ASC, `year` DESC)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_titles_kind_rating` ON `titles` (`kind` ASC, `rating` DESC)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_library_files_titleKey_missingSince_sourceId` " +
+                "ON `library_files` (`titleKey`, `missingSince`, `sourceId`)",
+        )
+
+        var insertStmt: SupportSQLiteStatement? = null
+        try {
+            db.query("SELECT `titleKey`, `genres` FROM `titles`").use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(0) || cursor.isNull(1)) continue
+                    val titleKey = cursor.getString(0)
+                    val genres = LibraryFormatting.parseGenres(cursor.getString(1))
+                    if (genres.isEmpty()) continue
+                    val stmt = insertStmt ?: db.compileStatement(
+                        "INSERT OR IGNORE INTO `title_genres` (`titleKey`, `genre`) VALUES (?, ?)",
+                    ).also { insertStmt = it }
+                    for (genre in genres) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, titleKey)
+                        stmt.bindString(2, genre)
+                        stmt.executeInsert()
+                    }
+                }
+            }
+        } finally {
+            insertStmt?.close()
+        }
     }
 }

@@ -14,7 +14,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.json.JSONArray
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.Locale
 import kotlin.math.abs
 
@@ -43,6 +45,13 @@ enum class LibrarySortOrder(val prefValue: String) {
     NAME("name"),
     YEAR("year"),
     RATING("rating");
+
+    fun toSortField(): LibrarySortField = when (this) {
+        RECENT_ADDED -> LibrarySortField.RECENT_ADDED
+        NAME -> LibrarySortField.NAME
+        YEAR -> LibrarySortField.YEAR
+        RATING -> LibrarySortField.RATING
+    }
 
     companion object {
         fun fromPref(raw: String?): LibrarySortOrder =
@@ -642,7 +651,7 @@ object LibraryRating {
     fun displayRating(rating: Float?, voteCount: Int?, provider: String? = null): Float? {
         val r = rating?.takeIf { it > 0f } ?: return null
         if (voteCount != null && voteCount < MIN_VOTE_COUNT) return null
-        if (provider == "tmdb" && voteCount == null) return null
+        if (provider.equals("tmdb", ignoreCase = true) && voteCount == null) return null
         return r
     }
 }
@@ -659,24 +668,37 @@ object LibraryGridDeduplicator {
 /** Formatting helpers shared across LibraryScreen and LibraryDetailScreen. */
 object LibraryFormatting {
 
+    const val UHD_4K_MIN_HEIGHT = 2000
+    const val QHD_1440P_MIN_HEIGHT = 1400
+    const val FHD_1080P_MIN_HEIGHT = 1000
+
+    /**
+     * Strictly parses a JSON array of genre strings (`["科幻","冒险"]`), keeping only JSON string
+     * elements (never coercing numbers/booleans/objects/nulls), trimming whitespace, dropping blank
+     * entries, and deduplicating per work in encounter order. Malformed or non-array inputs safely
+     * return `emptyList()`.
+     */
     fun parseGenres(genresJson: String?): List<String> {
         if (genresJson.isNullOrBlank()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(genresJson)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val g = arr.optString(i).trim()
-                    if (g.isNotEmpty()) add(g)
+        val element = runCatching { Json.parseToJsonElement(genresJson) }.getOrNull() ?: return emptyList()
+        if (element !is JsonArray) return emptyList()
+        val seen = LinkedHashSet<String>(element.size)
+        for (item in element) {
+            if (item is JsonPrimitive && item.isString) {
+                val trimmed = item.content.trim()
+                if (trimmed.isNotEmpty()) {
+                    seen.add(trimmed)
                 }
             }
-        }.getOrDefault(emptyList())
+        }
+        return if (seen.isEmpty()) emptyList() else seen.toList()
     }
 
     fun resolutionLabel(height: Int?): String? = when {
         height == null || height <= 0 -> null
-        height >= 2000 -> "4K"
-        height >= 1400 -> "1440p"
-        height >= 1000 -> "1080p"
+        height >= UHD_4K_MIN_HEIGHT -> "4K"
+        height >= QHD_1440P_MIN_HEIGHT -> "1440p"
+        height >= FHD_1080P_MIN_HEIGHT -> "1080p"
         height >= 700 -> "720p"
         height >= 450 -> "480p"
         else -> "${height}p"

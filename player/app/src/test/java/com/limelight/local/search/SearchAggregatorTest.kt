@@ -1,5 +1,7 @@
 package com.limelight.local.search
 
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.Page
@@ -38,7 +40,14 @@ class SearchAggregatorTest {
         val searchCalls = AtomicInteger(0)
         val cancelledCalls = AtomicInteger(0)
 
-        override suspend fun search(query: String, cursor: String?, kind: ItemKind?): Page<Item> {
+        override suspend fun search(
+            query: String,
+            cursor: String?,
+            kind: ItemKind?,
+            sort: String?,
+            filters: Map<String, FilterSelection>,
+            filtersSpec: FiltersSpec?,
+        ): Page<Item> {
             searchCalls.incrementAndGet()
             return try {
                 onSearch(query, cursor, kind)

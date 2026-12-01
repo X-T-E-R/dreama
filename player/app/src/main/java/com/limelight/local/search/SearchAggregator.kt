@@ -1,6 +1,9 @@
 package com.limelight.local.search
 
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
+import com.limelight.local.media.SourceSearchSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +64,7 @@ class SearchAggregator(
         val query: String,
         val kindFilter: SearchKindFilter,
         val sourceId: String,
+        val filtersKey: String,
     )
 
     private data class CacheEntry(
@@ -69,10 +73,15 @@ class SearchAggregator(
         val storedAtMs: Long,
     )
 
-    private data class SingleSourceOutcome(
-        val status: SearchRowStatus,
-        val discoveredKinds: Set<SearchKindFilter>,
-        val cacheable: Boolean,
+    private data class RetryPrep(
+        val source: SearchableSource,
+        val query: String,
+        val kindFilter: SearchKindFilter,
+        val sort: String?,
+        val filters: Map<String, FilterSelection>,
+        val filtersTargetSourceId: String?,
+        val filtersSpec: FiltersSpec?,
+        val totalSourceCount: Int,
     )
 
     private val _state = MutableStateFlow(AggregatedSearchState())
@@ -94,6 +103,10 @@ class SearchAggregator(
     private var activeSourceOrder: Map<String, Int> = emptyMap()
     private var activeQueryNormalized: String = ""
     private var activeKindFilter: SearchKindFilter = SearchKindFilter.ALL
+    private var activeSort: String? = null
+    private var activeFilters: Map<String, FilterSelection> = emptyMap()
+    private var activeFiltersTargetSourceId: String? = null
+    private var activeFiltersSpec: FiltersSpec? = null
     private var activeNonSearchableNames: List<String> = emptyList()
     private var activeAllSearchableNames: List<String> = emptyList()
     private var activeVisibleRows: MutableList<SearchSourceRow> = ArrayList()
@@ -118,9 +131,14 @@ class SearchAggregator(
         nonSearchableNames: List<String> = emptyList(),
         bypassCache: Boolean = false,
         resolveFreshSource: (suspend (String) -> SearchableSource?)? = null,
+        sort: String? = null,
+        filters: Map<String, FilterSelection> = emptyMap(),
+        filtersTargetSourceId: String? = null,
+        filtersSpec: FiltersSpec? = null,
     ): Long {
         val normalized = SearchQueryNormalizer.normalize(rawQuery)
         if (normalized.isEmpty()) return 0L
+        val cleanSort = sort?.trim()?.takeIf { it.isNotEmpty() }
 
         val gen = generationSeq.incrementAndGet()
         activeSessionJob?.cancel()
@@ -134,6 +152,9 @@ class SearchAggregator(
             generation = gen,
             query = normalized,
             kindFilter = kindFilter,
+            sort = cleanSort,
+            filters = filters,
+            filtersTargetSourceId = filtersTargetSourceId,
             totalSearchableSources = sources.size,
             allSearchableSourceNames = sources.map { it.displayName },
             nonSearchableSourceNames = nonSearchableNames.toList(),
@@ -155,6 +176,10 @@ class SearchAggregator(
                 gen = gen,
                 query = normalized,
                 kindFilter = kindFilter,
+                sort = cleanSort,
+                filters = filters,
+                filtersTargetSourceId = filtersTargetSourceId,
+                filtersSpec = filtersSpec,
                 sources = sources,
                 nonSearchableNames = nonSearchableNames,
                 bypassCache = bypassCache,
@@ -210,11 +235,34 @@ class SearchAggregator(
                         activePendingIds.add(sourceId)
                     }
                     emitStateLocked(gen)
-                    Triple(resolved, activeQueryNormalized, activeKindFilter)
+                    RetryPrep(
+                        source = resolved,
+                        query = activeQueryNormalized,
+                        kindFilter = activeKindFilter,
+                        sort = activeSort,
+                        filters = activeFilters,
+                        filtersTargetSourceId = activeFiltersTargetSourceId,
+                        filtersSpec = activeFiltersSpec,
+                        totalSourceCount = activeAllSearchableNames.size,
+                    )
                 } ?: return@launch
-                var targetSrc = prep.first
-                val query = prep.second
-                val filter = prep.third
+                var targetSrc = prep.source
+                val query = prep.query
+                val filter = prep.kindFilter
+                val (scopedSort, scopedFilters, scopedSpec) = StatelessSourceSearch.resolveScopedSortAndFilters(
+                    source = targetSrc,
+                    totalSourceCount = prep.totalSourceCount,
+                    sort = prep.sort,
+                    filters = prep.filters,
+                    filtersTargetSourceId = prep.filtersTargetSourceId,
+                    filtersSpec = prep.filtersSpec,
+                )
+                val cacheKey = CacheKey(
+                    query = query,
+                    kindFilter = filter,
+                    sourceId = sourceId,
+                    filtersKey = SourceSearchSpec(query, filter.toPluginKind(), scopedSort, scopedFilters).canonicalFiltersKey(),
+                )
 
                 if ((forceResolveFresh || targetSrc.isClosed) && resolveFreshSource != null) {
                     val live = resolveFreshSafe(resolveFreshSource, sourceId)
@@ -224,13 +272,16 @@ class SearchAggregator(
                 }
 
                 synchronized(cacheLock) {
-                    cache.remove(CacheKey(query, filter, sourceId))
+                    cache.remove(cacheKey)
                 }
 
                 var singleOutcome = executeSingleSource(
                     source = targetSrc,
                     query = query,
                     kindFilter = filter,
+                    sort = scopedSort,
+                    filters = scopedFilters,
+                    filtersSpec = scopedSpec,
                     respectKnownNeedsAuth = false,
                 )
                 if (singleOutcome.status is SearchRowStatus.Failed &&
@@ -244,6 +295,9 @@ class SearchAggregator(
                             source = targetSrc,
                             query = query,
                             kindFilter = filter,
+                            sort = scopedSort,
+                            filters = scopedFilters,
+                            filtersSpec = scopedSpec,
                             respectKnownNeedsAuth = false,
                         )
                     }
@@ -263,7 +317,7 @@ class SearchAggregator(
                         (outcome is SearchRowStatus.Results || outcome is SearchRowStatus.Empty)
                     ) {
                         synchronized(cacheLock) {
-                            cache[CacheKey(query, filter, sourceId)] = CacheEntry(
+                            cache[cacheKey] = CacheEntry(
                                 status = outcome,
                                 availableKinds = discoveredKinds,
                                 storedAtMs = clockMs(),
@@ -371,6 +425,10 @@ class SearchAggregator(
         gen: Long,
         query: String,
         kindFilter: SearchKindFilter,
+        sort: String?,
+        filters: Map<String, FilterSelection>,
+        filtersTargetSourceId: String?,
+        filtersSpec: FiltersSpec?,
         sources: List<SearchableSource>,
         nonSearchableNames: List<String>,
         bypassCache: Boolean,
@@ -378,12 +436,32 @@ class SearchAggregator(
         resolveFreshSource: (suspend (String) -> SearchableSource?)?,
     ) {
         val now = clockMs()
+        val scopedCriteriaBySourceId = LinkedHashMap<String, Triple<String?, Map<String, FilterSelection>, FiltersSpec?>>(sources.size)
+        val cacheKeyBySourceId = LinkedHashMap<String, CacheKey>(sources.size)
+        for (src in sources) {
+            val scoped = StatelessSourceSearch.resolveScopedSortAndFilters(
+                source = src,
+                totalSourceCount = sources.size,
+                sort = sort,
+                filters = filters,
+                filtersTargetSourceId = filtersTargetSourceId,
+                filtersSpec = filtersSpec,
+            )
+            scopedCriteriaBySourceId[src.sourceId] = scoped
+            cacheKeyBySourceId[src.sourceId] = CacheKey(
+                query = query,
+                kindFilter = kindFilter,
+                sourceId = src.sourceId,
+                filtersKey = SourceSearchSpec(query, kindFilter.toPluginKind(), scoped.first, scoped.second).canonicalFiltersKey(),
+            )
+        }
+
         val cachedOutcomes = LinkedHashMap<String, CacheEntry>()
         if (!bypassCache) {
             synchronized(cacheLock) {
                 for (src in sources) {
                     if (src.knownNeedsAuth) continue
-                    val key = CacheKey(query, kindFilter, src.sourceId)
+                    val key = cacheKeyBySourceId.getValue(src.sourceId)
                     val hit = cache[key]
                     if (hit != null && now - hit.storedAtMs < cacheTtlMs) {
                         cachedOutcomes[src.sourceId] = hit
@@ -403,6 +481,10 @@ class SearchAggregator(
             activeSourceOrder = sources.withIndex().associate { (i, s) -> s.sourceId to i }
             activeQueryNormalized = query
             activeKindFilter = kindFilter
+            activeSort = sort
+            activeFilters = filters
+            activeFiltersTargetSourceId = filtersTargetSourceId
+            activeFiltersSpec = filtersSpec
             activeNonSearchableNames = nonSearchableNames.toList()
             activeAllSearchableNames = sources.map { it.displayName }
             activeVisibleRows = ArrayList()
@@ -481,6 +563,8 @@ class SearchAggregator(
 
         // Launch independent per-source concurrent search tasks (all sources simultaneously)
         for (src in toQuery) {
+            val (scopedSort, scopedFilters, scopedSpec) = scopedCriteriaBySourceId.getValue(src.sourceId)
+            val cacheKey = cacheKeyBySourceId.getValue(src.sourceId)
             sessionScope.launch {
                 var effectiveSrc = src
                 if (effectiveSrc.isClosed && resolveFreshSource != null) {
@@ -493,6 +577,9 @@ class SearchAggregator(
                     source = effectiveSrc,
                     query = query,
                     kindFilter = kindFilter,
+                    sort = scopedSort,
+                    filters = scopedFilters,
+                    filtersSpec = scopedSpec,
                     respectKnownNeedsAuth = true,
                 )
                 if (singleOutcome.status is SearchRowStatus.Failed &&
@@ -506,6 +593,9 @@ class SearchAggregator(
                             source = effectiveSrc,
                             query = query,
                             kindFilter = kindFilter,
+                            sort = scopedSort,
+                            filters = scopedFilters,
+                            filtersSpec = scopedSpec,
                             respectKnownNeedsAuth = true,
                         )
                     }
@@ -517,7 +607,7 @@ class SearchAggregator(
                     (status is SearchRowStatus.Results || status is SearchRowStatus.Empty)
                 ) {
                     synchronized(cacheLock) {
-                        cache[CacheKey(query, kindFilter, effectiveSrc.sourceId)] = CacheEntry(
+                        cache[cacheKey] = CacheEntry(
                             status = status,
                             availableKinds = discoveredKinds,
                             storedAtMs = clockMs(),
@@ -557,115 +647,24 @@ class SearchAggregator(
         source: SearchableSource,
         query: String,
         kindFilter: SearchKindFilter,
+        sort: String?,
+        filters: Map<String, FilterSelection>,
+        filtersSpec: FiltersSpec?,
         respectKnownNeedsAuth: Boolean,
-    ): SingleSourceOutcome {
-        if (respectKnownNeedsAuth && source.knownNeedsAuth) {
-            return SingleSourceOutcome(SearchRowStatus.NeedsAuth(), emptySet(), cacheable = false)
-        }
-        val seenIds = LinkedHashSet<String>()
-        val seenCursors = HashSet<String>()
-        val discoveredKinds = LinkedHashSet<SearchKindFilter>()
-        val collected = ArrayList<Item>()
-        var lastValidNextCursor: String? = null
-
-        return try {
-            val completedWithinBudget = withTimeoutOrNull(sourceTimeoutMs) {
-                var cursor: String? = null
-                var autoExtraPages = 0
-
-                while (true) {
-                    val page = withContext(ioDispatcher) {
-                        source.search(query = query, cursor = cursor, kind = kindFilter.toPluginKind())
-                    }
-                    val pageDeduped = deduplicateItems(page.items)
-                    for (item in pageDeduped) {
-                        discoveredKinds.addAll(SearchKindFilter.filtersMatching(item))
-                        if (kindFilter.matches(item) && seenIds.add(item.id)) {
-                            collected += item
-                        }
-                    }
-
-                    val rawNext = page.nextCursor?.takeIf { it.isNotEmpty() }
-                    val validNext = if (rawNext != null && rawNext != cursor && seenCursors.add(rawNext)) {
-                        rawNext
-                    } else {
-                        null
-                    }
-                    lastValidNextCursor = validNext
-
-                    val pluginIgnoredKind = pageDeduped.any { !kindFilter.matches(it) }
-                    val needMore = kindFilter != SearchKindFilter.ALL &&
-                        (pluginIgnoredKind || collected.isEmpty()) &&
-                        collected.size < minFilteredItems &&
-                        validNext != null &&
-                        autoExtraPages < maxAutoFilterPages
-
-                    if (!needMore) break
-                    cursor = validNext
-                    autoExtraPages++
-                }
-                true
-            } == true
-
-            when {
-                completedWithinBudget -> {
-                    val status = if (collected.isEmpty()) {
-                        SearchRowStatus.Empty
-                    } else {
-                        SearchRowStatus.Results(
-                            items = collected.toList(),
-                            nextCursor = lastValidNextCursor,
-                            hasMore = lastValidNextCursor != null || collected.size > SearchConfig.ROW_PREVIEW_LIMIT,
-                        )
-                    }
-                    SingleSourceOutcome(status, discoveredKinds.toSet(), cacheable = true)
-                }
-                collected.isNotEmpty() -> {
-                    // Timed out while auto-fetching additional pages for local kind filtering:
-                    // return the items already collected and preserve `lastValidNextCursor` so the
-                    // user can still browse and paginate further instead of seeing TimedOut.
-                    SingleSourceOutcome(
-                        status = SearchRowStatus.Results(
-                            items = collected.toList(),
-                            nextCursor = lastValidNextCursor,
-                            hasMore = lastValidNextCursor != null || collected.size > SearchConfig.ROW_PREVIEW_LIMIT,
-                        ),
-                        discoveredKinds = discoveredKinds.toSet(),
-                        cacheable = false,
-                    )
-                }
-                else -> {
-                    val sec = ((sourceTimeoutMs + 999L) / 1000L).toInt().coerceAtLeast(1)
-                    SingleSourceOutcome(SearchRowStatus.TimedOut(sec), discoveredKinds.toSet(), cacheable = false)
-                }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            if (collected.isNotEmpty()) {
-                SingleSourceOutcome(
-                    status = SearchRowStatus.Results(
-                        items = collected.toList(),
-                        nextCursor = lastValidNextCursor,
-                        hasMore = lastValidNextCursor != null || collected.size > SearchConfig.ROW_PREVIEW_LIMIT,
-                    ),
-                    discoveredKinds = discoveredKinds.toSet(),
-                    cacheable = false,
-                )
-            } else {
-                SingleSourceOutcome(
-                    status = SearchErrorClassifier.classifyFailure(
-                        error = t,
-                        sourceKind = source.sourceKind,
-                        sourceName = source.displayName,
-                        nowMs = clockMs(),
-                    ),
-                    discoveredKinds = discoveredKinds.toSet(),
-                    cacheable = false,
-                )
-            }
-        }
-    }
+    ): SingleSourceSearchOutcome = StatelessSourceSearch.searchSource(
+        source = source,
+        query = query,
+        kindFilter = kindFilter,
+        sort = sort,
+        filters = filters,
+        filtersSpec = filtersSpec,
+        respectKnownNeedsAuth = respectKnownNeedsAuth,
+        ioDispatcher = ioDispatcher,
+        clockMs = clockMs,
+        sourceTimeoutMs = sourceTimeoutMs,
+        minFilteredItems = minFilteredItems,
+        maxAutoFilterPages = maxAutoFilterPages,
+    )
 
     /**
      * Flushes all responses collected within the initial batch window in configured
@@ -779,6 +778,9 @@ class SearchAggregator(
             generation = gen,
             query = activeQueryNormalized,
             kindFilter = activeKindFilter,
+            sort = activeSort,
+            filters = activeFilters,
+            filtersTargetSourceId = activeFiltersTargetSourceId,
             totalSearchableSources = activeAllSearchableNames.size,
             allSearchableSourceNames = activeAllSearchableNames.toList(),
             nonSearchableSourceNames = activeNonSearchableNames.toList(),

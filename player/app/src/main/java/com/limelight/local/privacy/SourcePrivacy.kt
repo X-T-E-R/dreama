@@ -74,6 +74,9 @@ object SourcePrivacy {
 
     val state: StateFlow<PrivacySnapshot> get() = controller?.state ?: unloaded
 
+    @JvmStatic
+    val isInitialized: Boolean get() = controller != null
+
     fun controller(): PrivacyController = controller ?: error("SourcePrivacy.initialize was not called")
 
     @JvmStatic

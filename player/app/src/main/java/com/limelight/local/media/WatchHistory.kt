@@ -26,12 +26,14 @@ import com.limelight.local.library.MetadataPluginLookupCacheEntity
 import com.limelight.local.library.TitleDao
 import com.limelight.local.library.TitleEntity
 import com.limelight.local.library.TitleEpisodeEntity
+import com.limelight.local.library.TitleGenreEntity
 import com.limelight.local.library.TitlePersonEntity
 import com.limelight.local.library.TitlePrefsDao
 import com.limelight.local.library.TitlePrefsEntity
 import com.limelight.local.library.TitleSeasonEntity
 import com.limelight.local.library.WALL_DATABASE_MIGRATION_3_4
 import com.limelight.local.library.WALL_DATABASE_MIGRATION_4_5
+import com.limelight.local.library.WALL_DATABASE_MIGRATION_6_7
 import com.limelight.local.plugin.InstalledPluginEntity
 import com.limelight.local.plugin.PluginInstanceDao
 import com.limelight.local.plugin.PluginInstanceEntity
@@ -158,6 +160,7 @@ interface WatchProgressDao {
         PluginRepoEntity::class,
         LibraryFileEntity::class,
         TitleEntity::class,
+        TitleGenreEntity::class,
         TitleSeasonEntity::class,
         TitleEpisodeEntity::class,
         TitlePersonEntity::class,
@@ -172,7 +175,7 @@ interface WatchProgressDao {
         PrivacyExcludedSourceEntity::class,
         PrivacyResetPendingEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 abstract class WallDatabase : RoomDatabase() {
@@ -201,6 +204,7 @@ abstract class WallDatabase : RoomDatabase() {
         val MIGRATION_3_4 = WALL_DATABASE_MIGRATION_3_4
         val MIGRATION_4_5 = WALL_DATABASE_MIGRATION_4_5
         val MIGRATION_5_6 = WALL_DATABASE_MIGRATION_5_6
+        val MIGRATION_6_7 = WALL_DATABASE_MIGRATION_6_7
 
         /** Rebuilds the excluded-source table as the database opens (the session starts locked). */
         val PRIVACY_ON_OPEN: RoomDatabase.Callback = object : RoomDatabase.Callback() {
@@ -212,7 +216,7 @@ abstract class WallDatabase : RoomDatabase() {
 
         fun get(context: Context): WallDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, WallDatabase::class.java, "wall.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .addCallback(PRIVACY_ON_OPEN)
                 .build().also { instance = it }
         }

@@ -87,11 +87,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.limelight.R
+import com.limelight.local.library.LibraryFileEntity
+import com.limelight.local.library.LibraryFilterSpec
+import com.limelight.local.library.LibraryQuickSearchResult
+import com.limelight.local.library.LibraryRating
+import com.limelight.local.library.LibrarySpecFilter
+import com.limelight.local.library.LibraryTab
+import com.limelight.local.library.LibraryTitleCardRow
+import com.limelight.local.library.LibraryWatchFilter
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.Artworks
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
+import com.limelight.local.media.ResolvedSourceScope
+import com.limelight.local.media.SourceCapabilityResolver
+import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.search.AggregatedSearchState
@@ -119,10 +132,12 @@ import com.limelight.local.search.SearchableSource
 import com.limelight.local.search.SuggestionRow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import java.io.Closeable
 import kotlin.math.ceil
 
@@ -143,6 +158,11 @@ private class SearchUiHolder : Closeable {
     var savedDraftText by mutableStateOf("")
     var isEditing by mutableStateOf(false)
     var kindFilter by mutableStateOf(SearchKindFilter.ALL)
+    var scopedSourceId by mutableStateOf<String?>(null)
+    var localLibraryQuery by mutableStateOf("")
+    var localLibraryLoading by mutableStateOf(false)
+    var localLibraryResult by mutableStateOf<LibraryQuickSearchResult?>(null)
+    var localSearchJob: Job? = null
     var undoHistorySnapshot by mutableStateOf<List<String>?>(null)
 
     /** [com.limelight.local.search.SearchHistoryStore.wipes] when [undoHistorySnapshot] was taken; a wipe since voids it. */
@@ -169,6 +189,7 @@ private class SearchUiHolder : Closeable {
     }
 
     override fun close() {
+        localSearchJob?.cancel()
         closeExpanded()
         paginatorScope.cancel()
     }
@@ -189,18 +210,42 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
 
     val allSources by model.sources.collectAsState()
     val pluginInstances by model.pluginInstances.collectAsState()
+    val libraryStats by model.libraryStats.collectAsState()
+    val tmdbClient by model.tmdbClient.collectAsState()
     val storedHistory by model.searchHistory.entries.collectAsState()
     val privacy by model.privacy.collectAsState()
-    // Past queries can name what a locked source holds: none shown, nor suggested, while anything is locked
+    val privacyEpoch by model.privacyEpoch.collectAsState()
     val historyHidden = privacy.hidesSearchHistory
     val history = if (historyHidden) emptyList() else storedHistory
-    // 忘记密码 wiped the history: an undo taken before must not bring it back (the holder
-    // can outlive the wipe, kept while a detail page is on top)
     val historyWipes by model.searchHistory.wipes.collectAsState()
     LaunchedEffect(historyWipes) {
         if (holder.undoHistoryWipes != historyWipes) holder.undoHistorySnapshot = null
     }
     val undoHistory = holder.undoHistorySnapshot?.takeIf { holder.undoHistoryWipes == historyWipes }
+    LaunchedEffect(privacy, holder.scopedSourceId) {
+        val scoped = holder.scopedSourceId
+        if (scoped != null && privacy.loaded && privacy.isExcluded(scoped)) {
+            holder.scopedSourceId = null
+        }
+    }
+    LaunchedEffect(privacyEpoch) {
+        val q = holder.localLibraryQuery
+        if (q.isNotBlank()) {
+            holder.localSearchJob?.cancel()
+            holder.localLibraryLoading = true
+            holder.localSearchJob = holder.paginatorScope.launch {
+                try {
+                    holder.localLibraryResult = model.searchMergedLibrary(q)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    holder.localLibraryResult = null
+                } finally {
+                    holder.localLibraryLoading = false
+                }
+            }
+        }
+    }
     val recentProgress by model.recentWatchProgress.collectAsState()
     val progressMap by model.recentWatchProgressMap.collectAsState()
     val aggState by model.searchAggregator.state.collectAsState()
@@ -216,8 +261,19 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
         }
     }
     val searchableSources = partition.searchable
-    val nonSearchableNames = partition.nonSearchableNames
-    val hasSearchableSources = searchableSources.isNotEmpty()
+    val hasLocalLibrary = libraryStats.total > 0
+    val nonSearchableNames = remember(partition.nonSearchableNames, allSources, hasLocalLibrary) {
+        if (!hasLocalLibrary) {
+            partition.nonSearchableNames
+        } else {
+            val libraryBackedNames = allSources
+                .filter { it.source.kind == SourceKind.LOCAL || it.source.kind == SourceKind.WEBDAV || it.source.kind == SourceKind.SMB }
+                .mapTo(HashSet()) { it.source.name }
+            partition.nonSearchableNames.filterNot { it in libraryBackedNames }
+        }
+    }
+    // Fix Local/WebDAV/SMB merged library is ALWAYS searchable when populated!
+    val hasSearchableSources = searchableSources.isNotEmpty() || hasLocalLibrary
 
     val recentWatched by remember(recentProgress, allSources) {
         derivedStateOf {
@@ -243,6 +299,13 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
         model.resolveFreshSearchableSource(id, genericPluginLabel)
     }
 
+    // Fix sync external/programmatic aggregator submissions into the input bar when not editing
+    LaunchedEffect(aggState.query, holder.isEditing) {
+        if (!holder.isEditing && aggState.query.isNotEmpty() && holder.draftText != aggState.query) {
+            holder.draftText = aggState.query
+        }
+    }
+
     // Returning from post-login flow re-searches ONLY that source in place (§3.9.3).
     // Always resolves the live PluginMediaSource from PluginHost in case async reconcile
     // has not yet published the newly authenticated instance to `model.sources`.
@@ -262,13 +325,16 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
         }
     }
 
+    val activeQuery = aggState.query.ifEmpty { holder.localLibraryQuery }
+    val hasActiveQuery = activeQuery.isNotEmpty()
+
     fun exitEditing(restoreSubmittedQuery: Boolean, clearSavedDraft: Boolean = false) {
         holder.isEditing = false
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        if (aggState.hasActiveQuery) {
+        if (hasActiveQuery) {
             if (restoreSubmittedQuery) {
-                holder.draftText = aggState.query
+                holder.draftText = activeQuery
             }
         } else {
             holder.savedDraftText = if (clearSavedDraft) "" else holder.draftText
@@ -276,7 +342,13 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
         }
     }
 
-    fun submitSearch(raw: String, filter: SearchKindFilter = SearchKindFilter.ALL) {
+    fun submitSearch(
+        raw: String,
+        filter: SearchKindFilter = SearchKindFilter.ALL,
+        targetSourceId: String? = holder.scopedSourceId,
+        sort: String? = null,
+        filters: Map<String, FilterSelection> = emptyMap(),
+    ) {
         val norm = SearchQueryNormalizer.normalize(raw)
         if (norm.isEmpty() || !hasSearchableSources) return
         holder.closeExpanded()
@@ -291,27 +363,95 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         model.searchHistory.record(norm)
-        model.searchAggregator.search(
-            rawQuery = norm,
-            kindFilter = filter,
-            sources = searchableSources,
-            nonSearchableNames = nonSearchableNames,
-            resolveFreshSource = resolveFreshSource,
-        )
+
+        // 1. Search merged local/WebDAV/SMB library via LibraryQueryEngine
+        holder.localSearchJob?.cancel()
+        if (hasLocalLibrary && targetSourceId == null) {
+            holder.localLibraryQuery = norm
+            holder.localLibraryLoading = true
+            holder.localSearchJob = holder.paginatorScope.launch {
+                try {
+                    holder.localLibraryResult = model.searchMergedLibrary(norm)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    holder.localLibraryResult = null
+                } finally {
+                    holder.localLibraryLoading = false
+                }
+            }
+        } else {
+            holder.localLibraryQuery = ""
+            holder.localLibraryResult = null
+            holder.localLibraryLoading = false
+        }
+
+        // 2. Search online plugin sources concurrently via SearchAggregator
+        val scopedPlugins = if (targetSourceId != null) {
+            searchableSources.filter { it.sourceId == targetSourceId }
+        } else {
+            searchableSources
+        }
+        if (scopedPlugins.isNotEmpty()) {
+            model.searchAggregator.search(
+                rawQuery = norm,
+                kindFilter = filter,
+                sources = scopedPlugins,
+                nonSearchableNames = nonSearchableNames,
+                resolveFreshSource = resolveFreshSource,
+                sort = sort,
+                filters = filters,
+                filtersTargetSourceId = targetSourceId,
+            )
+        } else {
+            model.searchAggregator.resetToIdle()
+        }
+    }
+
+    // Consume pending search launch from Detail action chips, BySource "搜此源", or `:9978` remote push
+    val pendingLaunch = nav.pendingSearchLaunch
+    LaunchedEffect(pendingLaunch, hasSearchableSources) {
+        if (pendingLaunch != null && hasSearchableSources) {
+            val req = nav.consumePendingSearchLaunch()
+            if (req != null) {
+                holder.scopedSourceId = req.targetSourceId
+                if (req.query.isNotBlank()) {
+                    submitSearch(
+                        raw = req.query,
+                        filter = SearchKindFilter.ALL,
+                        targetSourceId = req.targetSourceId,
+                        sort = req.sort,
+                        filters = req.filters,
+                    )
+                } else {
+                    holder.isEditing = true
+                }
+            }
+        }
     }
 
     fun switchAggregatedKind(newFilter: SearchKindFilter) {
-        if (!aggState.hasActiveQuery || holder.kindFilter == newFilter) return
+        if (!hasActiveQuery || holder.kindFilter == newFilter) return
         holder.clearRowListStates()
         holder.fadeTracker.clear()
         holder.kindFilter = newFilter
-        model.searchAggregator.search(
-            rawQuery = aggState.query,
-            kindFilter = newFilter,
-            sources = searchableSources,
-            nonSearchableNames = nonSearchableNames,
-            resolveFreshSource = resolveFreshSource,
-        )
+        if (aggState.hasActiveQuery) {
+            val scopedPlugins = holder.scopedSourceId?.let { tid ->
+                searchableSources.filter { it.sourceId == tid }
+            } ?: searchableSources
+            if (scopedPlugins.isNotEmpty()) {
+                model.searchAggregator.search(
+                    rawQuery = aggState.query,
+                    kindFilter = newFilter,
+                    sources = scopedPlugins,
+                    nonSearchableNames = nonSearchableNames,
+                    resolveFreshSource = resolveFreshSource,
+                    sort = aggState.sort,
+                    filters = aggState.filters,
+                    filtersTargetSourceId = aggState.filtersTargetSourceId,
+                )
+            }
+        }
     }
 
     fun liveMediaSource(candidate: MediaSource?): MediaSource? {
@@ -345,6 +485,8 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
             initialKindFilter = aggState.kindFilter,
             initialItems = results.items,
             initialNextCursor = results.nextCursor,
+            initialSort = aggState.sort,
+            initialFilters = aggState.filters,
         )
     }
 
@@ -446,12 +588,27 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                 )
             }
 
-            !aggState.hasActiveQuery -> {
+            !hasActiveQuery -> {
                 SearchIdleView(
                     listState = holder.idleListState,
                     history = history,
                     undoSnapshot = if (historyHidden) null else undoHistory,
                     recentWatched = recentWatched,
+                    hasLocalLibrary = hasLocalLibrary,
+                    scopedSourceName = holder.scopedSourceId?.let { id ->
+                        allSources.firstOrNull { it.source.id == id }?.source?.name
+                            ?: model.sourceDisplayName(id)
+                    },
+                    onClearScopedSource = {
+                        holder.scopedSourceId = null
+                        if (holder.draftText.isNotBlank()) {
+                            submitSearch(
+                                raw = holder.draftText,
+                                filter = holder.kindFilter,
+                                targetSourceId = null,
+                            )
+                        }
+                    },
                     onSelectHistory = { submitSearch(it) },
                     onClearHistory = {
                         holder.undoHistoryWipes = model.searchHistory.wipes.value
@@ -470,6 +627,10 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                             openResultItem(entry.source, entry.item)
                         }
                     },
+                    onQuickDiscoverLibrary = { spec ->
+                        nav.openLibraryWithFilter(LibraryTab.MOVIES, spec)
+                    },
+                    onOpenRemoteConsole = null,
                     onPromptFocus = {
                         if (holder.draftText.isEmpty() && holder.savedDraftText.isNotEmpty()) {
                             holder.draftText = holder.savedDraftText
@@ -480,29 +641,79 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
             }
 
             else -> {
-                // Fixed kind filter strip + status counter (y = 112..172)
-                SearchKindFilterStrip(
-                    selected = aggState.kindFilter,
-                    availableKinds = aggState.availableKinds,
-                    onSelect = ::switchAggregatedKind,
-                    modifier = Modifier.offset(64.dp, 112.dp),
-                )
+                val localRes = holder.localLibraryResult
+                val localHasMatches = localRes != null && when (holder.kindFilter) {
+                    SearchKindFilter.ALL -> !localRes.isEmpty
+                    SearchKindFilter.MOVIE -> localRes.movies.isNotEmpty()
+                    SearchKindFilter.SERIES -> localRes.series.isNotEmpty()
+                    SearchKindFilter.VIDEO -> localRes.otherVideos.isNotEmpty()
+                }
+                val mergedAvailableKinds = remember(aggState.availableKinds, localRes, holder.kindFilter) {
+                    LinkedHashSet<SearchKindFilter>().apply {
+                        addAll(aggState.availableKinds)
+                        add(SearchKindFilter.ALL)
+                        add(holder.kindFilter)
+                        if (localRes != null) {
+                            if (localRes.movies.isNotEmpty()) add(SearchKindFilter.MOVIE)
+                            if (localRes.series.isNotEmpty()) add(SearchKindFilter.SERIES)
+                            if (localRes.otherVideos.isNotEmpty()) add(SearchKindFilter.VIDEO)
+                        }
+                    }
+                }
+                val isTrueNoResultCombined = !holder.localLibraryLoading && !localHasMatches && (
+                    !aggState.hasActiveQuery || aggState.isTrueNoResult
+                    )
+
+                // Fixed kind filter strip + optional scoped-source removable chip + status counter (y = 112..172)
+                Row(
+                    modifier = Modifier
+                        .offset(64.dp, 112.dp)
+                        .height(60.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SearchKindFilterStrip(
+                        selected = holder.kindFilter,
+                        availableKinds = mergedAvailableKinds,
+                        onSelect = ::switchAggregatedKind,
+                    )
+                    val activeScopedId = holder.scopedSourceId
+                    if (activeScopedId != null) {
+                        val scopedName = allSources.firstOrNull { it.source.id == activeScopedId }?.source?.name
+                            ?: model.sourceDisplayName(activeScopedId)
+                        RemovableCriteriaPill(
+                            label = stringResource(
+                                R.string.search_scoped_source_fmt,
+                                scopedName,
+                            ),
+                            onRemove = {
+                                holder.scopedSourceId = null
+                                submitSearch(
+                                    raw = activeQuery,
+                                    filter = holder.kindFilter,
+                                    targetSourceId = null,
+                                )
+                            },
+                        )
+                    }
+                }
                 SearchStatusCounter(
                     state = aggState,
+                    includeLocalLibrary = hasLocalLibrary && holder.scopedSourceId == null,
+                    localLoading = holder.localLibraryLoading,
                     modifier = Modifier.align(Alignment.TopEnd).padding(top = 112.dp, end = 64.dp),
                 )
 
-                // Clipped results viewport (y = 184..720, height = 536 dp)
+                // Full dynamic height viewport (Fix no hardcoded 536dp cutoff at 800dp+)
                 Box(
                     Modifier
-                        .offset(0.dp, 184.dp)
-                        .fillMaxWidth()
-                        .height(536.dp)
+                        .fillMaxSize()
+                        .padding(top = 184.dp)
                         .clipToBounds(),
                 ) {
-                    if (aggState.isTrueNoResult) {
+                    if (isTrueNoResultCombined) {
                         SearchNoResultView(
-                            state = aggState,
+                            state = aggState.copy(query = activeQuery),
                             listSep = listSep,
                             onSelectSuggestion = { submitSearch(it) },
                             onGoLibrary = { nav.tab(Tab.Library) },
@@ -510,11 +721,31 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                     } else {
                         AggregatedResultsList(
                             state = aggState,
+                            localLibraryResult = localRes,
+                            localLibraryLoading = holder.localLibraryLoading,
+                            activeKindFilter = holder.kindFilter,
+                            tmdbClient = tmdbClient,
+                            sourceNameFor = { model.sourceDisplayName(it) },
                             listState = holder.resultsListState,
                             rowListStateFor = holder::rowListState,
                             fadeTracker = holder.fadeTracker,
                             progressMap = progressMap,
                             listSep = listSep,
+                            onOpenLibraryTitle = { titleKey -> nav.openLibraryTitle(titleKey) },
+                            onPlayOtherVideo = { file ->
+                                val prog = progressMap[file.sourceId to file.itemId]
+                                val resumeMs = if (com.limelight.local.library.LibraryWatchState.isResumable(prog)) {
+                                    prog!!.positionMs
+                                } else {
+                                    0L
+                                }
+                                nav.playLibraryFile(
+                                    sourceId = file.sourceId,
+                                    itemId = file.itemId,
+                                    fallbackTitle = cleanedOtherTitle(file),
+                                    startMs = resumeMs,
+                                )
+                            },
                             onExpandSource = ::openExpandedSource,
                             onItemClick = ::openResultItem,
                             onRetrySource = { row ->
@@ -721,7 +952,7 @@ private fun NoSearchableSourcesView(
             modifier = Modifier.padding(top = 28.dp),
         )
         val body = if (nonSearchableNames.isNotEmpty()) {
-            stringResource(R.string.search_nosource_body, nonSearchableNames.joinToString(listSep))
+            stringResource(R.string.search_nosource_body_spaced, nonSearchableNames.joinToString(listSep))
         } else {
             stringResource(R.string.search_nosource_body_none)
         }
@@ -760,42 +991,45 @@ private fun SearchIdleView(
     history: List<String>,
     undoSnapshot: List<String>?,
     recentWatched: List<IdleWatchedEntry>,
+    hasLocalLibrary: Boolean,
+    scopedSourceName: String? = null,
+    onClearScopedSource: (() -> Unit)? = null,
     onSelectHistory: (String) -> Unit,
     onClearHistory: () -> Unit,
     onUndoClearHistory: () -> Unit,
     onClickWatched: (IdleWatchedEntry) -> Unit,
+    onQuickDiscoverLibrary: (LibraryFilterSpec) -> Unit,
+    onOpenRemoteConsole: (() -> Unit)? = null,
     onPromptFocus: () -> Unit,
 ) {
     val showHistorySection = history.isNotEmpty() || undoSnapshot != null
-    val allEmpty = !showHistorySection && recentWatched.isEmpty()
 
-    if (allEmpty) {
-        Box(
-            Modifier
-                .offset(0.dp, 112.dp)
-                .fillMaxWidth()
-                .height(608.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            WallButton(
-                text = stringResource(R.string.search_idle_empty_hint),
-                onClick = onPromptFocus,
-                icon = WallIcons.Search,
-                kind = ButtonKind.Ghost,
-            )
-        }
-        return
-    }
-
-    LazyColumn(
-        state = listState,
+    Column(
         modifier = Modifier
-            .offset(0.dp, 108.dp)
-            .fillMaxWidth()
-            .height(612.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 56.dp),
+            .fillMaxSize()
+            .padding(top = 108.dp),
     ) {
-        if (showHistorySection) {
+        if (!scopedSourceName.isNullOrBlank() && onClearScopedSource != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = Wall.Margin, end = Wall.Margin, top = 4.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RemovableCriteriaPill(
+                    label = stringResource(R.string.search_scoped_source_fmt, scopedSourceName),
+                    onRemove = onClearScopedSource,
+                )
+            }
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 56.dp),
+        ) {
+            if (showHistorySection) {
             item("idle-history") {
                 Column(Modifier.fillMaxWidth()) {
                     Row(
@@ -854,9 +1088,72 @@ private fun SearchIdleView(
             }
         }
 
+        if (hasLocalLibrary) {
+            item("idle-quick-discover") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (showHistorySection) 28.dp else 8.dp, start = Wall.Margin, end = Wall.Margin),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(stringResource(R.string.search_quick_tags), style = WallType.Head)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SearchPillChip(
+                            text = stringResource(R.string.lib_spec_4k),
+                            icon = WallIcons.Sliders,
+                            onClick = { onQuickDiscoverLibrary(LibraryFilterSpec(specs = setOf(LibrarySpecFilter.UHD_4K))) },
+                        )
+                        SearchPillChip(
+                            text = stringResource(R.string.lib_spec_3d),
+                            icon = WallIcons.Cube,
+                            onClick = { onQuickDiscoverLibrary(LibraryFilterSpec(specs = setOf(LibrarySpecFilter.STEREO_3D))) },
+                        )
+                        SearchPillChip(
+                            text = stringResource(R.string.lib_rating_fmt, "8.0"),
+                            icon = WallIcons.Heart,
+                            onClick = { onQuickDiscoverLibrary(LibraryFilterSpec(minRating = 8.0f)) },
+                        )
+                        SearchPillChip(
+                            text = stringResource(R.string.lib_watch_unwatched),
+                            icon = WallIcons.Eye,
+                            onClick = { onQuickDiscoverLibrary(LibraryFilterSpec(watchFilter = LibraryWatchFilter.UNWATCHED)) },
+                        )
+                    }
+                }
+            }
+        }
+
+        item("idle-phone-tip") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = Wall.Margin, end = Wall.Margin, top = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (onOpenRemoteConsole != null) {
+                    ActionStripPill(
+                        label = stringResource(R.string.search_phone_tip),
+                        icon = WallIcons.Phone,
+                        accent = true,
+                        onClick = onOpenRemoteConsole,
+                    )
+                }
+                if (!showHistorySection && !hasLocalLibrary) {
+                    WallButton(
+                        text = stringResource(R.string.search_idle_empty_hint),
+                        onClick = onPromptFocus,
+                        icon = WallIcons.Search,
+                        kind = ButtonKind.Ghost,
+                        small = true,
+                    )
+                }
+            }
+        }
+
         if (recentWatched.isNotEmpty()) {
             item("idle-watched") {
-                Column(Modifier.padding(top = if (showHistorySection) 32.dp else 8.dp)) {
+                Column(Modifier.padding(top = 28.dp)) {
                     Text(
                         stringResource(R.string.search_idle_recent_watched),
                         style = WallType.Head,
@@ -881,6 +1178,7 @@ private fun SearchIdleView(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1268,9 +1566,12 @@ private fun SearchKindFilterStrip(
 @Composable
 private fun SearchStatusCounter(
     state: AggregatedSearchState,
+    includeLocalLibrary: Boolean = false,
+    localLoading: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val busy = !state.allSettled
+    val totalCount = state.totalSearchableSources + if (includeLocalLibrary) 1 else 0
+    val busy = localLoading || (state.hasActiveQuery && !state.allSettled)
     Row(
         modifier.height(60.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1282,7 +1583,7 @@ private fun SearchStatusCounter(
         Text(
             stringResource(
                 if (busy) R.string.search_stat_searching else R.string.search_stat_searched,
-                state.totalSearchableSources,
+                totalCount,
             ),
             style = WallType.Caption,
             color = Wall.Text2,
@@ -1326,22 +1627,81 @@ private fun PostBatchFadeIn(
 @Composable
 private fun AggregatedResultsList(
     state: AggregatedSearchState,
+    localLibraryResult: LibraryQuickSearchResult?,
+    localLibraryLoading: Boolean,
+    activeKindFilter: SearchKindFilter,
+    tmdbClient: com.limelight.local.library.TmdbClient?,
+    sourceNameFor: (String) -> String,
     listState: LazyListState,
     rowListStateFor: (String) -> LazyListState,
     fadeTracker: SearchRowFadeTracker,
     progressMap: Map<Pair<String, String>, WatchProgress>,
     listSep: String,
+    onOpenLibraryTitle: (String) -> Unit,
+    onPlayOtherVideo: (LibraryFileEntity) -> Unit,
     onExpandSource: (SearchSourceRow) -> Unit,
     onItemClick: (MediaSource?, Item) -> Unit,
     onRetrySource: (SearchSourceRow) -> Unit,
     onLoginSource: (SearchSourceRow) -> Unit,
 ) {
+    val localMovies = remember(localLibraryResult, activeKindFilter) {
+        if (activeKindFilter == SearchKindFilter.ALL || activeKindFilter == SearchKindFilter.MOVIE) {
+            localLibraryResult?.movies.orEmpty()
+        } else {
+            emptyList()
+        }
+    }
+    val localSeries = remember(localLibraryResult, activeKindFilter) {
+        if (activeKindFilter == SearchKindFilter.ALL || activeKindFilter == SearchKindFilter.SERIES) {
+            localLibraryResult?.series.orEmpty()
+        } else {
+            emptyList()
+        }
+    }
+    val localOther = remember(localLibraryResult, activeKindFilter) {
+        if (activeKindFilter == SearchKindFilter.ALL || activeKindFilter == SearchKindFilter.VIDEO) {
+            localLibraryResult?.otherVideos.orEmpty()
+        } else {
+            emptyList()
+        }
+    }
+    val hasLocalHits = localMovies.isNotEmpty() || localSeries.isNotEmpty() || localOther.isNotEmpty()
+
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = 8.dp, bottom = 56.dp),
     ) {
-        if (state.visibleRows.isEmpty() && state.showInitialSkeleton && !state.allSettled) {
+        if (hasLocalHits && localLibraryResult != null) {
+            item("local-library-section") {
+                LocalLibrarySearchSection(
+                    movies = localMovies,
+                    series = localSeries,
+                    otherVideos = localOther,
+                    totalMovies = localLibraryResult.totalMovies,
+                    totalSeries = localLibraryResult.totalSeries,
+                    totalOther = localLibraryResult.totalOtherVideos,
+                    tmdbClient = tmdbClient,
+                    sourceNameFor = sourceNameFor,
+                    onOpenTitle = onOpenLibraryTitle,
+                    onPlayOther = onPlayOtherVideo,
+                )
+            }
+        } else if (localLibraryLoading && state.visibleRows.isEmpty()) {
+            item("local-loading-skeleton") {
+                Column(
+                    Modifier.padding(start = Wall.Margin, top = 8.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    SearchSkeletonBox(Modifier.size(220.dp, 28.dp), 10.dp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        repeat(5) { SearchSkeletonBox(Modifier.size(168.dp, 252.dp), Wall.RadiusPoster) }
+                    }
+                }
+            }
+        }
+
+        if (!hasLocalHits && state.visibleRows.isEmpty() && state.showInitialSkeleton && !state.allSettled) {
             item("initial-skeleton") {
                 Column(
                     Modifier.padding(start = Wall.Margin, top = 8.dp, bottom = 20.dp),
@@ -1759,6 +2119,149 @@ private fun SearchNoResultView(
 // ---------------------------------------------------------------------------
 
 @Composable
+private fun LocalLibrarySearchSection(
+    movies: List<LibraryTitleCardRow>,
+    series: List<LibraryTitleCardRow>,
+    otherVideos: List<LibraryFileEntity>,
+    totalMovies: Int,
+    totalSeries: Int,
+    totalOther: Int,
+    tmdbClient: com.limelight.local.library.TmdbClient?,
+    sourceNameFor: (String) -> String,
+    onOpenTitle: (String) -> Unit,
+    onPlayOther: (LibraryFileEntity) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 22.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Wall.Margin),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.search_local_section),
+                style = WallType.Label.copy(fontWeight = FontWeight.SemiBold),
+                color = Wall.Text,
+            )
+            Text(
+                text = stringResource(R.string.search_local_sub, totalMovies, totalSeries, totalOther),
+                style = WallType.Caption,
+                color = Wall.Text2,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (movies.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.search_local_movies, totalMovies),
+                style = WallType.Caption,
+                color = Wall.Accent,
+                modifier = Modifier.padding(horizontal = Wall.Margin),
+            )
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = Wall.Margin),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                items(movies.size, key = { "loc-m:${movies[it].titleKey}" }) { idx ->
+                    val row = movies[idx]
+                    val ratingBadge = LibraryRating.displayRating(row.rating, row.voteCount)?.let { "%.1f".format(it) }
+                    LibraryPosterCard(
+                        title = row.title,
+                        year = row.year,
+                        titleKey = row.titleKey,
+                        posterUrl = row.posterUrl,
+                        tmdbClient = tmdbClient,
+                        width = 160.dp,
+                        height = 240.dp,
+                        ratingText = ratingBadge,
+                        onClick = { onOpenTitle(row.titleKey) },
+                    )
+                }
+            }
+        }
+
+        if (series.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.search_local_series, totalSeries),
+                style = WallType.Caption,
+                color = Wall.Accent,
+                modifier = Modifier.padding(horizontal = Wall.Margin),
+            )
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = Wall.Margin),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                items(series.size, key = { "loc-s:${series[it].titleKey}" }) { idx ->
+                    val row = series[idx]
+                    val ratingBadge = LibraryRating.displayRating(row.rating, row.voteCount)?.let { "%.1f".format(it) }
+                    LibraryPosterCard(
+                        title = row.title,
+                        year = row.year,
+                        titleKey = row.titleKey,
+                        posterUrl = row.posterUrl,
+                        tmdbClient = tmdbClient,
+                        width = 160.dp,
+                        height = 240.dp,
+                        ratingText = ratingBadge,
+                        onClick = { onOpenTitle(row.titleKey) },
+                    )
+                }
+            }
+        }
+
+        if (otherVideos.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.search_local_other, totalOther),
+                style = WallType.Caption,
+                color = Wall.Accent,
+                modifier = Modifier.padding(horizontal = Wall.Margin),
+            )
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = Wall.Margin),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                items(otherVideos.size, key = { "loc-o:${otherVideos[it].sourceId}/${otherVideos[it].itemId}" }) { idx ->
+                    val file = otherVideos[idx]
+                    val title = cleanedOtherTitle(file)
+                    val src = remember { MutableInteractionSource() }
+                    val hovered by rememberRayHover(src)
+                    Column(
+                        modifier = Modifier
+                            .width(248.dp)
+                            .clip(RoundedCornerShape(Wall.RadiusPoster))
+                            .background(if (hovered) Wall.SurfaceHi else Wall.Surface)
+                            .ray(src) { onPlayOther(file) }
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = title,
+                            style = WallType.Caption.copy(fontWeight = FontWeight.SemiBold),
+                            color = Wall.Text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = sourceNameFor(file.sourceId),
+                            style = WallType.Caption.copy(fontSize = 20.sp),
+                            color = Wall.Text2,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ExpandedSourceView(
     paginator: ExpandedSourcePaginator,
     mediaSource: MediaSource?,
@@ -1770,8 +2273,18 @@ private fun ExpandedSourceView(
     val state by paginator.state.collectAsState()
     val packedRows = remember(state.items) { SearchRowPacker.pack(state.items) }
 
+    var resolvedScope by remember(mediaSource?.source?.id) { mutableStateOf<ResolvedSourceScope?>(null) }
+    var showSortSheet by remember { mutableStateOf(false) }
+    var showFilterSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(mediaSource) {
+        resolvedScope = mediaSource?.let { SourceCapabilityResolver.resolve(it, MediaSource.ROOT) }
+    }
+    val supportsSearchFilters = resolvedScope?.supportsSearchWithFilters == true
+    val filtersSpec = resolvedScope?.filtersSpec ?: FiltersSpec.EMPTY
+    val activeFilterCount = remember(state.filters) { countActiveSourceSelections(state.filters) }
+
     // Preload next page when within ~1.5 screens (3 packed rows) of bottom (§3.9.4)
-    LaunchedEffect(listState, paginator, state.kindFilter) {
+    LaunchedEffect(listState, paginator, state.kindFilter, state.sort, state.filters) {
         snapshotFlow {
             val info = listState.layoutInfo
             val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -1796,134 +2309,198 @@ private fun ExpandedSourceView(
         state.items.size,
     )
 
-    Box(Modifier.fillMaxSize().background(Wall.Bg)) {
-        Box(Modifier.offset(64.dp, 32.dp)) {
-            RoundButton(WallIcons.ChevL, onBack, filled = true)
-        }
-        Row(
-            Modifier
-                .offset(152.dp, 32.dp)
-                .width(1064.dp)
-                .height(64.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            Text(
-                stringResource(R.string.search_expanded_title, state.displayName, state.query),
-                style = WallType.Title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Text(subText, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
-        }
-
-        SearchKindFilterStrip(
-            selected = state.kindFilter,
-            availableKinds = null,
-            onSelect = {
-                paginator.switchKindFilter(it)
-            },
-            modifier = Modifier.offset(64.dp, 112.dp),
-        )
-
-        Box(
-            Modifier
-                .offset(0.dp, 184.dp)
-                .fillMaxWidth()
-                .height(536.dp)
-                .clipToBounds(),
-        ) {
-            CompositionLocalProvider(LocalMediaSource provides mediaSource) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 12.dp, bottom = 56.dp),
-                    verticalArrangement = Arrangement.spacedBy(28.dp),
+    LibraryModalFocusHost(
+        hasOpenSheet = showSortSheet || showFilterSheet,
+        modifier = Modifier.fillMaxSize().background(Wall.Bg),
+        content = {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.offset(64.dp, 32.dp)) {
+                    RoundButton(WallIcons.ChevL, onBack, filled = true)
+                }
+                Row(
+                    Modifier
+                        .offset(152.dp, 32.dp)
+                        .width(1064.dp)
+                        .height(64.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
-                    if (packedRows.isEmpty() && !state.loadingNextPage && state.pageError == null) {
-                        item("expanded-empty") {
-                            Box(
-                                Modifier.fillMaxWidth().padding(top = 80.dp, start = Wall.Margin, end = Wall.Margin),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    stringResource(
-                                        R.string.search_expanded_kind_empty,
-                                        state.displayName,
-                                        kindFilterLabel(state.kindFilter),
-                                    ),
-                                    style = WallType.Body,
-                                    color = Wall.Text2,
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        stringResource(R.string.search_expanded_title, state.displayName, state.query),
+                        style = WallType.Title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(subText, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
+                }
 
-                    itemsIndexed(packedRows, key = { rowIdx, _ -> "exp-row:$rowIdx" }) { _, packedRow ->
-                        Row(
-                            Modifier.padding(horizontal = Wall.Margin),
-                            horizontalArrangement = Arrangement.spacedBy(SearchConfig.EXPANDED_ITEM_GAP_DP.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = Wall.Margin, end = Wall.Margin, top = 112.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SearchKindFilterStrip(
+                        selected = state.kindFilter,
+                        availableKinds = null,
+                        onSelect = { paginator.switchKindFilter(it) },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (supportsSearchFilters && filtersSpec.sorts.isNotEmpty()) {
+                        val sortLabel = filtersSpec.sorts.firstOrNull { it.value == (state.sort ?: filtersSpec.defaultSort) }?.label
+                            ?: filtersSpec.sorts.first().label
+                        CompactFilterPill(
+                            text = sortLabel,
+                            trailing = WallIcons.ChevD,
+                            selected = state.sort != null && state.sort != filtersSpec.defaultSort,
+                            onClick = { showSortSheet = true },
+                        )
+                    }
+                    if (supportsSearchFilters && filtersSpec.filters.isNotEmpty()) {
+                        CompactFilterPill(
+                            text = if (activeFilterCount > 0) {
+                                stringResource(R.string.filter_btn_count, activeFilterCount)
+                            } else {
+                                stringResource(R.string.filter_btn)
+                            },
+                            icon = WallIcons.Sliders,
+                            selected = activeFilterCount > 0,
+                            onClick = { showFilterSheet = true },
+                        )
+                    }
+                }
+
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(top = 184.dp)
+                        .clipToBounds(),
+                ) {
+                    CompositionLocalProvider(LocalMediaSource provides mediaSource) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(top = 12.dp, bottom = 56.dp),
+                            verticalArrangement = Arrangement.spacedBy(28.dp),
                         ) {
-                            for (entry: PackedSearchItem in packedRow) {
-                                SearchResultCard(
-                                    item = entry.item,
-                                    shape = entry.shape,
-                                    localProgress = progressMap[state.sourceId to entry.item.id],
-                                    onClick = { onItemClick(entry.item) },
-                                )
-                            }
-                        }
-                    }
-
-                    if (state.loadingNextPage && state.showLoadingSkeleton) {
-                        item("exp-skeleton") {
-                            Column {
-                                Row(
-                                    Modifier.padding(horizontal = Wall.Margin),
-                                    horizontalArrangement = Arrangement.spacedBy(24.dp),
-                                ) {
-                                    repeat(3) {
-                                        SearchSkeletonBox(Modifier.size(128.dp, 192.dp), Wall.RadiusPoster)
+                            if (packedRows.isEmpty() && !state.loadingNextPage && state.pageError == null) {
+                                item("expanded-empty") {
+                                    Box(
+                                        Modifier.fillMaxWidth().padding(top = 80.dp, start = Wall.Margin, end = Wall.Margin),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            stringResource(
+                                                R.string.search_expanded_kind_empty,
+                                                state.displayName,
+                                                kindFilterLabel(state.kindFilter),
+                                            ),
+                                            style = WallType.Body,
+                                            color = Wall.Text2,
+                                        )
                                     }
                                 }
-                                SearchTailLine(
-                                    text = stringResource(R.string.search_expanded_loading_page, state.loadingPageNumber),
-                                    busy = true,
-                                )
                             }
-                        }
-                    }
 
-                    if (state.pageError != null) {
-                        item("exp-error") {
-                            val failedPage = state.failedPageNumber ?: (state.loadedPages + 1)
-                            SearchStatusLine(
-                                icon = WallIcons.Alert,
-                                text = stringResource(R.string.search_expanded_page_error, failedPage),
-                                danger = true,
-                                action = {
-                                    WallButton(
-                                        text = stringResource(R.string.action_retry),
-                                        onClick = { paginator.retryPage() },
-                                        icon = WallIcons.Refresh,
-                                        small = true,
+                            itemsIndexed(packedRows, key = { rowIdx, _ -> "exp-row:$rowIdx" }) { _, packedRow ->
+                                Row(
+                                    Modifier.padding(horizontal = Wall.Margin),
+                                    horizontalArrangement = Arrangement.spacedBy(SearchConfig.EXPANDED_ITEM_GAP_DP.dp),
+                                ) {
+                                    for (entry: PackedSearchItem in packedRow) {
+                                        SearchResultCard(
+                                            item = entry.item,
+                                            shape = entry.shape,
+                                            localProgress = progressMap[state.sourceId to entry.item.id],
+                                            onClick = { onItemClick(entry.item) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (state.loadingNextPage && state.showLoadingSkeleton) {
+                                item("exp-skeleton") {
+                                    Column {
+                                        Row(
+                                            Modifier.padding(horizontal = Wall.Margin),
+                                            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                        ) {
+                                            repeat(3) {
+                                                SearchSkeletonBox(Modifier.size(128.dp, 192.dp), Wall.RadiusPoster)
+                                            }
+                                        }
+                                        SearchTailLine(
+                                            text = stringResource(R.string.search_expanded_loading_page, state.loadingPageNumber),
+                                            busy = true,
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (state.pageError != null) {
+                                item("exp-error") {
+                                    val failedPage = state.failedPageNumber ?: (state.loadedPages + 1)
+                                    SearchStatusLine(
+                                        icon = WallIcons.Alert,
+                                        text = stringResource(R.string.search_expanded_page_error, failedPage),
+                                        danger = true,
+                                        action = {
+                                            WallButton(
+                                                text = stringResource(R.string.action_retry),
+                                                onClick = { paginator.retryPage() },
+                                                icon = WallIcons.Refresh,
+                                                small = true,
+                                            )
+                                        },
                                     )
-                                },
-                            )
-                        }
-                    } else if (state.reachedEnd && state.items.isNotEmpty()) {
-                        item("exp-end") {
-                            SearchTailLine(
-                                text = stringResource(R.string.search_expanded_end_no_more, state.items.size),
-                                busy = false,
-                            )
+                                }
+                            } else if (state.reachedEnd && state.items.isNotEmpty()) {
+                                item("exp-end") {
+                                    SearchTailLine(
+                                        text = stringResource(R.string.search_expanded_end_no_more, state.items.size),
+                                        busy = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-    }
+        },
+        modal = {
+            if (showSortSheet && filtersSpec.sorts.isNotEmpty()) {
+                SourceSortSheet(
+                    sorts = filtersSpec.sorts,
+                    selectedSort = state.sort,
+                    defaultSort = filtersSpec.defaultSort,
+                    onSelect = { chosenSort ->
+                        showSortSheet = false
+                        paginator.updateCriteria(
+                            newSort = chosenSort,
+                            newFiltersSpec = filtersSpec,
+                        )
+                    },
+                    onDismiss = { showSortSheet = false },
+                )
+            }
+            if (showFilterSheet && filtersSpec.filters.isNotEmpty()) {
+                SourceFilterSheet(
+                    title = "${state.displayName} · ${stringResource(R.string.filter_sheet_title)}",
+                    spec = filtersSpec,
+                    initialSelections = state.filters,
+                    onApply = { chosenSelections ->
+                        paginator.updateCriteria(
+                            newFilters = chosenSelections,
+                            newFiltersSpec = filtersSpec,
+                        )
+                    },
+                    onDismiss = { showFilterSheet = false },
+                )
+            }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,19 +2591,20 @@ private fun SearchResultCard(
 
         Text(
             item.title,
-            style = WallType.Caption.copy(fontWeight = FontWeight.SemiBold, lineHeight = 34.sp),
+            style = WallType.Caption.copy(fontSize = 21.sp, fontWeight = FontWeight.SemiBold, lineHeight = 27.sp),
             color = Wall.Text,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 10.dp),
         )
         if (metaText.isNotEmpty()) {
             Text(
                 metaText,
-                style = WallType.Caption.copy(lineHeight = 34.sp),
+                style = WallType.Caption.copy(fontSize = 19.sp, lineHeight = 25.sp),
                 color = Wall.Text2,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
             )
         }
     }

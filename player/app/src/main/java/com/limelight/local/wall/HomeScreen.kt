@@ -1001,7 +1001,8 @@ private fun heroMetaLine(hero: HomeHero): String = when (hero) {
             minutesLeft(e.progress.remainingMs),
         )
         is UpNextEntry.PluginItem -> listOfNotNull(
-            e.entry.item.subtitle?.takeIf { it.isNotBlank() },
+            e.entry.item.subtitle
+                ?.takeIf { it.isNotBlank() && !it.equals(e.entry.item.title, ignoreCase = true) },
             stringResource(R.string.home_hero_remaining_min, minutesLeft(e.entry.progress.remainingMs)),
         ).joinToString(" · ")
     }
@@ -1014,7 +1015,8 @@ private fun heroMetaLine(hero: HomeHero): String = when (hero) {
         parts.joinToString(" · ")
     }
     is HomeHero.FromPluginItem -> listOfNotNull(
-        hero.item.subtitle?.takeIf { it.isNotBlank() },
+        hero.item.subtitle
+            ?.takeIf { it.isNotBlank() && !it.equals(hero.item.title, ignoreCase = true) },
         hero.item.durationMs?.let { formatDuration(it) },
     ).joinToString(" · ")
 }

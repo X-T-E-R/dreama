@@ -6,11 +6,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +27,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -52,18 +57,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.limelight.R
+import com.limelight.local.media.ActionChip
 import com.limelight.local.media.Artworks
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
+import com.limelight.local.media.ScopedActionKind
+import com.limelight.local.media.ScopedBrowseOrSearchAction
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.plugin.PluginMediaSource
@@ -85,7 +91,13 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
-    val src = model.source(page.sourceId)
+    val allSources by model.sources.collectAsState()
+    val sourceVersions by model.sourceConfigVersions.collectAsState()
+    val sourceVersion = sourceVersions[page.sourceId] ?: 0L
+    val src = remember(allSources, page.sourceId, sourceVersion) {
+        allSources.firstOrNull { it.source.id == page.sourceId }
+            ?.takeIf { (it as? PluginMediaSource)?.isClosed != true }
+    }
     val context = LocalContext.current
     val strings = remember(context) { AndroidStringLookup(context) }
     val scope = rememberCoroutineScope()
@@ -97,29 +109,45 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
     var resolvedFocusEpisodeId by remember(page.sourceId, page.item.id, page.focusEpisodeId) {
         mutableStateOf(page.focusEpisodeId)
     }
+    var resolvedStrictFocus by remember(page.sourceId, page.item.id, page.focusEpisodeId) {
+        mutableStateOf(!page.focusEpisodeId.isNullOrBlank())
+    }
+    var resolvedConcreteFallback by remember(page.sourceId, page.item.id) {
+        mutableStateOf<Item?>(page.item.takeIf { !DetailStateLogic.isContainerEntry(it) })
+    }
     var resolvedFallbackParentId by remember(page.sourceId, page.item.id) {
         mutableStateOf<String?>(null)
     }
     var resolvedFallbackSeasonId by remember(page.sourceId, page.item.id) {
         mutableStateOf<String?>(null)
     }
-    var loadingDetail by remember(page.sourceId, page.item.id) { mutableStateOf(src != null) }
-    var detailError by remember(page.sourceId, page.item.id) { mutableStateOf<Throwable?>(null) }
+    var loadingDetail by remember(page.sourceId, page.item.id, src, sourceVersion) { mutableStateOf(src != null) }
+    var detailError by remember(page.sourceId, page.item.id, src, sourceVersion) { mutableStateOf<Throwable?>(null) }
     var retryToken by remember(page.sourceId, page.item.id) { mutableIntStateOf(0) }
     var actionNotice by remember(page.sourceId, page.item.id) { mutableStateOf<String?>(null) }
     // A play on an SMB or WebDAV share that could not start is shown where the detail's own
     // errors are, with the source's 重试 / 检查设置 (as the library's detail does); 重试 plays it again
     var playAgain by remember(page.sourceId, page.item.id) { mutableStateOf<(() -> Unit)?>(null) }
 
-    fun play(target: Item, startMs: Long) {
+    fun play(
+        target: Item,
+        startMs: Long,
+        siblingQueue: List<Pair<String, String>> = emptyList(),
+    ) {
         val s = src ?: return
         val inline = s.source.kind == SourceKind.SMB || s.source.kind == SourceKind.WEBDAV
         detailError = null
         playAgain = null
-        nav.play(s, target, startMs, onError = if (!inline) null else { e ->
-            detailError = e
-            playAgain = { play(target, startMs) }
-        })
+        nav.play(
+            source = s,
+            item = target,
+            startMs = startMs,
+            siblingQueue = siblingQueue,
+            onError = if (!inline) null else { e ->
+                detailError = e
+                playAgain = { play(target, startMs, siblingQueue) }
+            },
+        )
     }
 
     fun retry() {
@@ -129,7 +157,8 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
     }
 
     LaunchedEffect(
-        src?.source?.id,
+        src,
+        sourceVersion,
         page.item.id,
         page.focusSeasonId,
         page.focusEpisodeId,
@@ -153,6 +182,8 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
             detailed = resolved.displayItem
             resolvedFocusSeasonId = resolved.focusSeasonId
             resolvedFocusEpisodeId = resolved.focusEpisodeId
+            resolvedStrictFocus = resolved.strictConcreteFocus
+            resolvedConcreteFallback = resolved.concreteFallbackItem
             resolvedFallbackParentId = resolved.fallbackParentId
             resolvedFallbackSeasonId = resolved.fallbackSeasonId
         } catch (e: CancellationException) {
@@ -262,8 +293,11 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
                 },
                 onPlay = ::play,
                 strings = strings,
+                sourceVersion = sourceVersion,
                 focusSeasonId = resolvedFocusSeasonId,
                 focusEpisodeId = resolvedFocusEpisodeId,
+                strictFocus = resolvedStrictFocus,
+                concreteFallbackItem = resolvedConcreteFallback,
             )
         } else {
             MovieDetailContent(
@@ -285,7 +319,7 @@ fun DetailScreen(model: WallModel, nav: WallNav, page: Page.Detail) {
                     detailError = null
                     playAgain = null
                 },
-                onPlay = ::play,
+                onPlay = { target, startMs -> play(target, startMs) },
                 strings = strings,
                 onOpenSeries = resolvedFallbackParentId?.let { parentId ->
                     {
@@ -346,224 +380,249 @@ private fun MovieDetailContent(
         DetailStateLogic.buildMovieInfoCards(item, source?.source?.name, strings)
     }
 
-    Box(Modifier.fillMaxSize()) {
-        ArtBox(
-            art = item.backdrop ?: item.poster ?: item.thumb,
-            seed = item.title,
-            size = Artworks.Size.BACKDROP,
+    Box(Modifier.fillMaxSize().background(Wall.Bg)) {
+        LazyColumn(
             modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 72.dp),
         ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0f to Wall.Bg.copy(alpha = 0.88f),
-                            0.34f to Wall.Bg.copy(alpha = 0.62f),
-                            0.66f to Color.Transparent,
-                        ),
-                    ),
-            )
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.5f)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
-            )
+            item("plugin-movie-hero") {
+                Box(Modifier.fillMaxWidth().heightIn(min = 660.dp)) {
+                    ArtBox(
+                        art = item.backdrop ?: item.poster ?: item.thumb,
+                        seed = item.title,
+                        size = Artworks.Size.BACKDROP,
+                        modifier = Modifier.matchParentSize(),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.horizontalGradient(
+                                        0f to Wall.Bg.copy(alpha = 0.88f),
+                                        0.34f to Wall.Bg.copy(alpha = 0.62f),
+                                        0.66f to Color.Transparent,
+                                    ),
+                                ),
+                        )
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .fillMaxHeight(0.5f)
+                                .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
+                        )
+                    }
+
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = Wall.Margin, end = Wall.Margin, top = 132.dp, bottom = 28.dp),
+                    ) {
+                        Column(Modifier.width(740.dp)) {
+                            Text(
+                                item.title,
+                                style = WallType.Display,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (metaText.isNotEmpty()) {
+                                Text(
+                                    metaText,
+                                    style = WallType.Caption,
+                                    color = Wall.Text2,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 14.dp),
+                                )
+                            }
+                            item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                                Text(
+                                    overview,
+                                    style = WallType.Body,
+                                    color = Color(0xFFC4C6CB),
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 14.dp),
+                                )
+                            }
+
+                            if (source == null) {
+                                Box(Modifier.padding(top = 32.dp)) {
+                                    Notice(stringResource(R.string.library_source_missing))
+                                }
+                            } else {
+                                Row(
+                                    Modifier.padding(top = 32.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (loadingDetail && detailError == null) {
+                                        WallButton(
+                                            text = stringResource(R.string.detail_preparing),
+                                            onClick = {},
+                                            kind = ButtonKind.Primary,
+                                            enabled = false,
+                                        )
+                                    } else if (inProgress != null) {
+                                        WallButton(
+                                            text = stringResource(R.string.home_action_resume),
+                                            onClick = { onPlay(item, inProgress.positionMs) },
+                                            icon = WallIcons.Play,
+                                            kind = ButtonKind.Primary,
+                                        )
+                                        WallButton(
+                                            text = stringResource(R.string.detail_restart),
+                                            onClick = { onPlay(item, 0L) },
+                                            icon = WallIcons.Restart,
+                                        )
+                                    } else {
+                                        WallButton(
+                                            text = stringResource(R.string.home_action_play),
+                                            onClick = { onPlay(item, 0L) },
+                                            icon = WallIcons.Play,
+                                            kind = ButtonKind.Primary,
+                                        )
+                                    }
+
+                                    if (onOpenSeries != null && !loadingDetail) {
+                                        WallButton(
+                                            text = stringResource(R.string.detail_open_series),
+                                            onClick = onOpenSeries,
+                                            kind = ButtonKind.Plain,
+                                        )
+                                    }
+
+                                    if (canFavorite) {
+                                        FavoriteButton(
+                                            favorited = item.favorite == true,
+                                            enabled = !favoriteBusy,
+                                            onClick = onToggleFavorite,
+                                        )
+                                    }
+                                    if (canPlayed) {
+                                        val isPlayed = item.played == true || watchState is WatchState.Watched
+                                        WallButton(
+                                            text = stringResource(if (isPlayed) R.string.detail_marked_played else R.string.detail_mark_played),
+                                            onClick = onTogglePlayed,
+                                            icon = WallIcons.Check,
+                                            kind = if (isPlayed) ButtonKind.Plain else ButtonKind.Ghost,
+                                            small = true,
+                                            enabled = !playedBusy,
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (inProgress != null) {
+                                Row(
+                                    Modifier.padding(top = 22.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .width(200.dp)
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(Color.White.copy(alpha = 0.22f)),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .fillMaxHeight()
+                                                .fillMaxWidth(inProgress.fraction)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(Wall.Accent),
+                                        )
+                                    }
+                                    Text(
+                                        stringResource(R.string.home_hero_remaining_min, minutesLeft(inProgress.remainingMs)),
+                                        style = WallType.Caption,
+                                        color = Wall.Text2,
+                                    )
+                                }
+                            }
+
+                            if (detailError != null && source != null) {
+                                val presentation = rememberErrorPresentation(
+                                    error = detailError,
+                                    source = source,
+                                    needsPermissionReconfirm = model.needsPermissionReconfirm(source),
+                                )
+                                Row(
+                                    Modifier.padding(top = 20.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    Notice(presentation.message, danger = presentation.danger)
+                                    SourceErrorActionButtons(
+                                        presentation = presentation,
+                                        source = source,
+                                        nav = nav,
+                                        onRetry = onRetryDetail,
+                                        onDismiss = onDismissError,
+                                        small = true,
+                                        primaryAsWhite = false,
+                                    )
+                                }
+                            } else if (actionNotice != null) {
+                                Box(Modifier.padding(top = 18.dp)) {
+                                    Notice(actionNotice, icon = WallIcons.Check, danger = false)
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(48.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (loadingDetail && infoCards.size <= 1) {
+                                repeat(4) {
+                                    Skeleton(Modifier.weight(1f).height(96.dp), Wall.Radius)
+                                }
+                            } else {
+                                for ((label, value) in infoCards) {
+                                    Column(
+                                        Modifier
+                                            .weight(1f)
+                                            .height(96.dp)
+                                            .clip(RoundedCornerShape(Wall.Radius))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .padding(horizontal = 22.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Text(label, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
+                                        Text(
+                                            value,
+                                            style = WallType.Label,
+                                            color = Wall.Text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (source != null) {
+                item("plugin-movie-discovery") {
+                    DetailDiscoverySections(
+                        item = item,
+                        source = source,
+                        nav = nav,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+            }
         }
 
         Box(Modifier.offset(64.dp, 32.dp)) {
             RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
-        }
-
-        Column(Modifier.offset(64.dp, 140.dp).width(720.dp)) {
-            Text(
-                item.title,
-                style = WallType.Display,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (metaText.isNotEmpty()) {
-                Text(
-                    metaText,
-                    style = WallType.Caption,
-                    color = Wall.Text2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 14.dp),
-                )
-            }
-            item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
-                Text(
-                    overview,
-                    style = WallType.Body,
-                    color = Color(0xFFC4C6CB),
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 14.dp),
-                )
-            }
-
-            if (source == null) {
-                Box(Modifier.padding(top = 32.dp)) {
-                    Notice(stringResource(R.string.library_source_missing))
-                }
-            } else {
-                Row(
-                    Modifier.padding(top = 32.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (loadingDetail && detailError == null) {
-                        WallButton(
-                            text = stringResource(R.string.detail_preparing),
-                            onClick = {},
-                            kind = ButtonKind.Primary,
-                            enabled = false,
-                        )
-                    } else if (inProgress != null) {
-                        WallButton(
-                            text = stringResource(R.string.home_action_resume),
-                            onClick = { onPlay(item, inProgress.positionMs) },
-                            icon = WallIcons.Play,
-                            kind = ButtonKind.Primary,
-                        )
-                        WallButton(
-                            text = stringResource(R.string.detail_restart),
-                            onClick = { onPlay(item, 0L) },
-                            icon = WallIcons.Restart,
-                        )
-                    } else {
-                        WallButton(
-                            text = stringResource(R.string.home_action_play),
-                            onClick = { onPlay(item, 0L) },
-                            icon = WallIcons.Play,
-                            kind = ButtonKind.Primary,
-                        )
-                    }
-
-                    if (onOpenSeries != null && !loadingDetail) {
-                        WallButton(
-                            text = stringResource(R.string.detail_open_series),
-                            onClick = onOpenSeries,
-                            kind = ButtonKind.Plain,
-                        )
-                    }
-
-                    if (canFavorite) {
-                        FavoriteButton(
-                            favorited = item.favorite == true,
-                            enabled = !favoriteBusy,
-                            onClick = onToggleFavorite,
-                        )
-                    }
-                    if (canPlayed) {
-                        val isPlayed = item.played == true || watchState is WatchState.Watched
-                        WallButton(
-                            text = stringResource(if (isPlayed) R.string.detail_marked_played else R.string.detail_mark_played),
-                            onClick = onTogglePlayed,
-                            icon = WallIcons.Check,
-                            kind = if (isPlayed) ButtonKind.Plain else ButtonKind.Ghost,
-                            small = true,
-                            enabled = !playedBusy,
-                        )
-                    }
-                }
-            }
-
-            if (inProgress != null) {
-                Row(
-                    Modifier.padding(top = 22.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .width(200.dp)
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Color.White.copy(alpha = 0.22f)),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(inProgress.fraction)
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(Wall.Accent),
-                        )
-                    }
-                    Text(
-                        stringResource(R.string.home_hero_remaining_min, minutesLeft(inProgress.remainingMs)),
-                        style = WallType.Caption,
-                        color = Wall.Text2,
-                    )
-                }
-            }
-
-            if (detailError != null && source != null) {
-                val presentation = rememberErrorPresentation(
-                    error = detailError,
-                    source = source,
-                    needsPermissionReconfirm = model.needsPermissionReconfirm(source),
-                )
-                Row(
-                    Modifier.padding(top = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Notice(presentation.message, danger = presentation.danger)
-                    SourceErrorActionButtons(
-                        presentation = presentation,
-                        source = source,
-                        nav = nav,
-                        onRetry = onRetryDetail,
-                        onDismiss = onDismissError,
-                        small = true,
-                        primaryAsWhite = false,
-                    )
-                }
-            } else if (actionNotice != null) {
-                Box(Modifier.padding(top = 18.dp)) {
-                    Notice(actionNotice, icon = WallIcons.Check, danger = false)
-                }
-            }
-        }
-
-        // Bottom metadata bar matching movie.html (.vbtn row at top: 584px)
-        Row(
-            Modifier
-                .offset(64.dp, 584.dp)
-                .width(1152.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            if (loadingDetail && infoCards.size <= 1) {
-                repeat(4) {
-                    Skeleton(Modifier.weight(1f).height(96.dp), Wall.Radius)
-                }
-            } else {
-                for ((label, value) in infoCards) {
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .height(96.dp)
-                            .clip(RoundedCornerShape(Wall.Radius))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .padding(horizontal = 22.dp),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Text(label, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
-                        Text(
-                            value,
-                            style = WallType.Label,
-                            color = Wall.Text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -585,10 +644,13 @@ private fun SeriesDetailContent(
     onTogglePlayed: () -> Unit,
     onRetryDetail: () -> Unit,
     onDismissError: () -> Unit,
-    onPlay: (Item, Long) -> Unit,
+    onPlay: (Item, Long, List<Pair<String, String>>) -> Unit,
     strings: AndroidStringLookup,
+    sourceVersion: Long = 0L,
     focusSeasonId: String? = null,
     focusEpisodeId: String? = null,
+    strictFocus: Boolean = false,
+    concreteFallbackItem: Item? = null,
 ) {
     val seasons = remember(item.seasons) { DetailStateLogic.orderSeasons(item.seasons) }
     val hasSeasons = seasons.isNotEmpty()
@@ -598,20 +660,21 @@ private fun SeriesDetailContent(
     }.collectAsState(null)
     val localProgress = localProgressNullable.orEmpty()
 
-    var selectedSeasonId by remember(item.id) {
+    var selectedSeasonId by remember(item.id, source, sourceVersion) {
         mutableStateOf(DetailStateLogic.defaultSeason(seasons)?.id ?: SERIES_DIRECT_SEASON_ID)
     }
-    var userSelectedSeason by remember(item.id) { mutableStateOf(false) }
-    var initialResolution by remember(item.id) { mutableStateOf<SeriesInitialResolution?>(null) }
+    var userSelectedSeason by remember(item.id, source, sourceVersion) { mutableStateOf(false) }
+    var userSelectedEpisodeId by remember(item.id, source, sourceVersion) { mutableStateOf<String?>(null) }
+    var userInteracted by remember(item.id, source, sourceVersion) { mutableStateOf(false) }
+    var initialResolution by remember(item.id, source, sourceVersion) { mutableStateOf<SeriesInitialResolution?>(null) }
 
     // Cache one SeasonEpisodeLoader per season via SeriesLoaderCoordinator (#8):
-    // never creates a loader or triggers browse() before detail() completes, and replaces
-    // the direct-episodes loader whenever preloaded item.episodes updates.
-    val coordinator = remember(source?.source?.id, item.id) {
+    // keyed on source identity + sourceVersion so source edits immediately retire old loaders.
+    val coordinator = remember(source, sourceVersion, item.id) {
         source?.let { SeriesLoaderCoordinator(it) }
     }
-    val pageStates = remember(source?.source?.id, item.id) { mutableStateMapOf<String, SeasonEpisodePageState>() }
-    var episodeRetryToken by remember(item.id) { mutableIntStateOf(0) }
+    val pageStates = remember(source, sourceVersion, item.id) { mutableStateMapOf<String, SeasonEpisodePageState>() }
+    var episodeRetryToken by remember(item.id, source, sourceVersion) { mutableIntStateOf(0) }
 
     suspend fun ensureSeasonEpisodesLoaded(seasonId: String): List<Item> {
         val coord = coordinator ?: return emptyList()
@@ -649,7 +712,7 @@ private fun SeriesDetailContent(
     // Cross-season initial default season & play target (#3, #5, #10):
     // matches only parentId hitting this series within a 2s overall timeout, skips Specials by default,
     // and shares mutex-serialized loader.ensureLoaded() so concurrent effects never observe empty items.
-    LaunchedEffect(source?.source?.id, item.id, seasons, loadingDetail, localProgressNullable, focusSeasonId, focusEpisodeId) {
+    LaunchedEffect(source, sourceVersion, item.id, seasons, loadingDetail, localProgressNullable, focusSeasonId, focusEpisodeId, strictFocus) {
         if (source == null || loadingDetail) return@LaunchedEffect
         if (!hasSeasons) {
             selectedSeasonId = SERIES_DIRECT_SEASON_ID
@@ -670,9 +733,11 @@ private fun SeriesDetailContent(
             knownParentIds = model.knownParentIdsForSource(source.source.id),
             focusSeasonId = focusSeasonId,
             focusEpisodeId = focusEpisodeId,
+            strictFocus = strictFocus,
+            concreteFallbackItem = concreteFallbackItem,
         )
         initialResolution = resolved
-        if (resolved != null && !userSelectedSeason) {
+        if (resolved != null && !userSelectedSeason && !userInteracted) {
             selectedSeasonId = resolved.seasonId
         }
     }
@@ -685,7 +750,7 @@ private fun SeriesDetailContent(
     }
 
     val directEpisodeIds = remember(item.episodes) { item.episodes.map { it.id } }
-    LaunchedEffect(source?.source?.id, selectedSeasonId, hasSeasons, loadingDetail, directEpisodeIds, episodeRetryToken) {
+    LaunchedEffect(source, sourceVersion, selectedSeasonId, hasSeasons, loadingDetail, directEpisodeIds, episodeRetryToken) {
         val coord = coordinator ?: return@LaunchedEffect
         if (loadingDetail) return@LaunchedEffect
         val key = if (hasSeasons) selectedSeasonId else SERIES_DIRECT_SEASON_ID
@@ -710,24 +775,75 @@ private fun SeriesDetailContent(
     val activeState = pageStates[activeKey] ?: SeasonEpisodePageState(loading = source != null)
     val episodes = activeState.items
 
-    val activeExplicitFocusId = remember(hasSeasons, userSelectedSeason, focusSeasonId, focusEpisodeId, activeKey) {
-        if (userSelectedSeason || focusEpisodeId.isNullOrBlank()) {
-            null
-        } else if (!hasSeasons || focusSeasonId == null || focusSeasonId == activeKey) {
-            focusEpisodeId
-        } else {
-            null
+    val activeExplicitFocusId = remember(
+        userSelectedEpisodeId,
+        userInteracted,
+        hasSeasons,
+        userSelectedSeason,
+        focusSeasonId,
+        focusEpisodeId,
+        activeKey,
+    ) {
+        when {
+            !userSelectedEpisodeId.isNullOrBlank() -> userSelectedEpisodeId
+            userSelectedSeason || userInteracted || focusEpisodeId.isNullOrBlank() -> null
+            !hasSeasons || focusSeasonId == null || focusSeasonId == activeKey -> focusEpisodeId
+            else -> null
         }
     }
 
-    val playTarget = remember(activeKey, activeSeasonNumber, episodes, localProgress, initialResolution, activeExplicitFocusId) {
-        val res = initialResolution
-        if (hasSeasons && res != null && res.seasonId == activeKey && res.target != null) {
-            res.target
+    val strictEntryActive = remember(userInteracted, userSelectedSeason, userSelectedEpisodeId, strictFocus, focusEpisodeId) {
+        !userInteracted && !userSelectedSeason && userSelectedEpisodeId == null && strictFocus && !focusEpisodeId.isNullOrBlank()
+    }
+
+    val playTarget = remember(
+        activeKey,
+        activeSeasonNumber,
+        episodes,
+        localProgress,
+        initialResolution,
+        activeExplicitFocusId,
+        strictEntryActive,
+        concreteFallbackItem,
+        userInteracted,
+        userSelectedEpisodeId,
+    ) {
+        if (!userSelectedEpisodeId.isNullOrBlank()) {
+            DetailStateLogic.pickPlayTarget(
+                seasonNumber = activeSeasonNumber,
+                episodes = episodes,
+                localProgress = localProgress,
+                explicitFocusEpisodeId = userSelectedEpisodeId,
+                allowFallbackWhenFocusMissing = true,
+            )
         } else {
-            DetailStateLogic.pickPlayTarget(activeSeasonNumber, episodes, localProgress, activeExplicitFocusId)
+            val res = initialResolution
+            if (!userInteracted && hasSeasons && res != null && res.seasonId == activeKey) {
+                if (res.target != null || res.focusMissing) {
+                    res.target
+                } else {
+                    DetailStateLogic.pickPlayTarget(
+                        seasonNumber = activeSeasonNumber,
+                        episodes = episodes,
+                        localProgress = localProgress,
+                        explicitFocusEpisodeId = activeExplicitFocusId,
+                        allowFallbackWhenFocusMissing = !strictEntryActive,
+                        concreteFallbackItem = concreteFallbackItem,
+                    )
+                }
+            } else {
+                DetailStateLogic.pickPlayTarget(
+                    seasonNumber = activeSeasonNumber,
+                    episodes = episodes,
+                    localProgress = localProgress,
+                    explicitFocusEpisodeId = activeExplicitFocusId,
+                    allowFallbackWhenFocusMissing = !strictEntryActive,
+                    concreteFallbackItem = concreteFallbackItem,
+                )
+            }
         }
     }
+    val missingFocusedEpisode = strictEntryActive && !loadingDetail && !activeState.loading && playTarget == null
     val episodeRowState = rememberLazyListState()
 
     // One-shot auto-scroll per season (or explicit Search episode focus): never re-scrolls
@@ -761,7 +877,7 @@ private fun SeriesDetailContent(
             total > 0 && last >= total - 3
         }
     }
-    LaunchedEffect(activeKey, source?.source?.id) {
+    LaunchedEffect(activeKey, source, sourceVersion, coordinator) {
         snapshotFlow {
             val st = pageStates[activeKey]
             if (nearEnd && st != null && st.nextPage != null && !st.loading && st.error == null && st.items.isNotEmpty()) {
@@ -784,305 +900,418 @@ private fun SeriesDetailContent(
         DetailStateLogic.formatSeriesMeta(item, DetailStateLogic.regularSeasonCount(seasons), source?.source?.name, strings)
     }
 
-    Box(Modifier.fillMaxSize()) {
-        // 480dp backdrop matching series.html
-        ArtBox(
-            art = item.backdrop ?: item.poster ?: item.thumb,
-            seed = item.title,
-            size = Artworks.Size.BACKDROP,
-            modifier = Modifier.fillMaxWidth().height(480.dp),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0f to Wall.Bg.copy(alpha = 0.88f),
-                            0.34f to Wall.Bg.copy(alpha = 0.62f),
-                            0.66f to Color.Transparent,
-                        ),
-                    ),
-            )
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.6f)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
-            )
-        }
-
-        Box(Modifier.offset(64.dp, 32.dp)) {
-            RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
-        }
-
-        // series.html places the header at top:112, tabs at 404 and the strip at 488, but those
-        // absolute positions only hold for a one-line overview. The three blocks flow in a column
-        // so a taller header pushes the tabs and episodes down instead of sitting on top of them.
-        val headerHasNotice = (detailError != null && source != null) || actionNotice != null
-        Column(Modifier.offset(y = 112.dp).fillMaxWidth()) {
-        Column(Modifier.padding(start = 64.dp).width(840.dp).heightIn(min = 268.dp)) {
-            Text(
-                item.title,
-                style = WallType.Display,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (metaText.isNotEmpty()) {
-                Text(
-                    metaText,
-                    style = WallType.Caption,
-                    color = Wall.Text2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
-            }
-            item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
-                Text(
-                    overview,
-                    style = WallType.Body,
-                    color = Color(0xFFC4C6CB),
-                    // A notice row below the buttons needs the height of the second line.
-                    maxLines = if (headerHasNotice) 1 else 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
-            }
-
-            if (source == null) {
-                Box(Modifier.padding(top = 26.dp)) {
-                    Notice(stringResource(R.string.library_source_missing))
-                }
-            } else {
-                Row(
-                    Modifier.padding(top = 26.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val primaryText = playTarget?.let {
-                        DetailStateLogic.formatPrimarySeriesButton(it, hasSeasons, strings)
-                    } ?: stringResource(if (loadingDetail) R.string.detail_preparing else R.string.home_action_play)
-
-                    WallButton(
-                        text = primaryText,
-                        onClick = {
-                            val target = playTarget ?: return@WallButton
-                            val epWithParent = if (hasSeasons && target.episode.parentId.isNullOrBlank()) {
-                                target.episode.copy(parentId = selectedSeasonId)
-                            } else {
-                                target.episode
-                            }
-                            onPlay(epWithParent, target.resumePositionMs)
-                        },
-                        icon = WallIcons.Play,
-                        kind = ButtonKind.Primary,
-                        enabled = playTarget != null,
-                    )
-
-                    if (canFavorite) {
-                        FavoriteButton(
-                            favorited = item.favorite == true,
-                            enabled = !favoriteBusy,
-                            onClick = onToggleFavorite,
-                        )
-                    }
-                    if (canPlayed) {
-                        val isPlayed = item.played == true
-                        WallButton(
-                            text = stringResource(if (isPlayed) R.string.detail_marked_played else R.string.detail_mark_played),
-                            onClick = onTogglePlayed,
-                            icon = WallIcons.Check,
-                            kind = if (isPlayed) ButtonKind.Plain else ButtonKind.Ghost,
-                            small = true,
-                            enabled = !playedBusy,
-                        )
-                    }
-                }
-            }
-
-            if (detailError != null && source != null) {
-                val presentation = rememberErrorPresentation(
-                    error = detailError,
-                    source = source,
-                    needsPermissionReconfirm = model.needsPermissionReconfirm(source),
-                )
-                Row(
-                    Modifier.padding(top = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Notice(presentation.message, danger = presentation.danger)
-                    SourceErrorActionButtons(
-                        presentation = presentation,
-                        source = source,
-                        nav = nav,
-                        onRetry = onRetryDetail,
-                        onDismiss = onDismissError,
-                        small = true,
-                        primaryAsWhite = false,
-                    )
-                }
-            } else if (actionNotice != null) {
-                Box(Modifier.padding(top = 14.dp)) {
-                    Notice(actionNotice, icon = WallIcons.Check, danger = false)
-                }
-            }
-        }
-
-        Spacer(Modifier.height(24.dp))
-        // Season tabs matching series.html (left:38px, top:404px for a one-line overview)
-        LazyRow(
-            Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 38.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (hasSeasons) {
-                itemsIndexed(seasons.distinctBy { it.id }, key = { _, s -> s.id }) { idx, season ->
-                    val label = DetailStateLogic.formatSeasonTabLabel(seasons, idx, strings)
-                    SeasonTabChip(
-                        label = label,
-                        selected = season.id == selectedSeasonId,
-                        onClick = {
-                            if (selectedSeasonId != season.id) {
-                                userSelectedSeason = true
-                                selectedSeasonId = season.id
-                            }
-                        },
-                    )
-                }
-            } else {
-                item("parts") {
-                    SeasonTabChip(
-                        label = stringResource(R.string.series_parts_tab),
-                        selected = true,
-                        onClick = {},
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(24.dp))
-        // Episode horizontal strip matching series.html (top:488px for a one-line overview)
-        Box(Modifier.fillMaxWidth().height(216.dp)) {
-            val epErr = activeState.error
-            when {
-                source == null -> Unit
-                epErr != null && episodes.isEmpty() -> {
-                    val presentation = rememberErrorPresentation(
-                        error = epErr,
-                        source = source,
-                        needsPermissionReconfirm = model.needsPermissionReconfirm(source),
-                    )
-                    Row(
-                        Modifier.padding(horizontal = Wall.Margin, vertical = 28.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    ) {
-                        Notice(presentation.message, danger = presentation.danger)
-                        SourceErrorActionButtons(
-                            presentation = presentation,
-                            source = source,
-                            nav = nav,
-                            onRetry = {
-                                coordinator?.reset(activeKey)
-                                pageStates.remove(activeKey)
-                                episodeRetryToken++
-                            },
-                            small = true,
-                            primaryAsWhite = false,
-                        )
-                    }
-                }
-                episodes.isEmpty() && (activeState.loading || loadingDetail) -> {
-                    Row(
-                        Modifier.padding(horizontal = Wall.Margin),
-                        horizontalArrangement = Arrangement.spacedBy(24.dp),
-                    ) {
-                        repeat(5) {
-                            Column(Modifier.width(264.dp)) {
-                                Skeleton(Modifier.fillMaxWidth().height(149.dp), Wall.RadiusPoster)
-                                Spacer(Modifier.height(16.dp))
-                                Skeleton(Modifier.size(160.dp, 26.dp), 12.dp)
-                            }
-                        }
-                    }
-                }
-                episodes.isEmpty() -> {
-                    Text(
-                        stringResource(R.string.series_episodes_empty),
-                        style = WallType.Body,
-                        color = Wall.Text2,
-                        modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 28.dp),
-                    )
-                }
-                else -> {
-                    LazyRow(
-                        state = episodeRowState,
-                        flingBehavior = rememberSnapFlingBehavior(episodeRowState),
-                        contentPadding = PaddingValues(horizontal = Wall.Margin),
-                        horizontalArrangement = Arrangement.spacedBy(24.dp),
-                    ) {
-                        itemsIndexed(episodes.distinctBy { it.id }, key = { _, ep -> ep.id }) { idx, ep ->
-                            val state = DetailStateLogic.computeWatchState(ep, localProgress[ep.id])
-                            val epNum = ep.index?.takeIf { it > 0 } ?: (idx + 1)
-                            val metaLabel = when (state) {
-                                WatchState.Watched -> stringResource(R.string.series_episode_watched)
-                                is WatchState.InProgress -> stringResource(
-                                    R.string.home_continue_left_min,
-                                    minutesLeft(state.remainingMs),
-                                )
-                                WatchState.Unwatched -> ep.durationMs?.takeIf { it > 0L }?.let { formatDuration(it) }.orEmpty()
-                            }
-                            EpisodeCard(
-                                indexNumber = epNum,
-                                title = ep.title,
-                                meta = metaLabel,
-                                art = ep.thumb ?: ep.backdrop ?: ep.poster ?: item.backdrop,
-                                progressFraction = (state as? WatchState.InProgress)?.fraction,
-                                onClick = {
-                                    val startAt = (state as? WatchState.InProgress)?.positionMs ?: 0L
-                                    val epWithParent = if (hasSeasons && ep.parentId.isNullOrBlank()) {
-                                        ep.copy(parentId = selectedSeasonId)
-                                    } else {
-                                        ep
-                                    }
-                                    onPlay(epWithParent, startAt)
-                                },
-                            )
-                        }
-                        if (activeState.loading && activeState.nextPage != null) {
-                            item("loading-more") {
-                                Column(Modifier.width(264.dp)) {
-                                    Skeleton(Modifier.fillMaxWidth().height(149.dp), Wall.RadiusPoster)
-                                    Spacer(Modifier.height(16.dp))
-                                    Skeleton(Modifier.size(140.dp, 26.dp), 12.dp)
-                                }
-                            }
-                        } else if (epErr != null && episodes.isNotEmpty()) {
-                            item("load-more-error") {
-                                EpisodePageRetryCard(
-                                    label = stringResource(R.string.series_episodes_page_error_retry),
-                                    onClick = {
-                                        val loader = coordinator?.existingLoader(activeKey) ?: return@EpisodePageRetryCard
-                                        scope.launch {
-                                            pageStates[activeKey] = loader.state.copy(loading = true, error = null)
-                                            try {
-                                                loader.loadNextPage()
-                                            } finally {
-                                                pageStates[activeKey] = loader.state
-                                            }
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    var reverseOrder by remember(item.id, activeKey) { mutableStateOf(false) }
+    var showAllEpisodesSheet by remember { mutableStateOf(false) }
+    val uniqueEpisodes = remember(episodes) { episodes.distinctBy { it.id } }
+    val displayedEpisodes = remember(uniqueEpisodes, reverseOrder) {
+        if (reverseOrder) uniqueEpisodes.reversed() else uniqueEpisodes
+    }
+    val activeRangeIdx by remember(episodeRowState, displayedEpisodes.size) {
+        derivedStateOf {
+            (episodeRowState.firstVisibleItemIndex / EPISODE_RANGE_CHUNK_SIZE).coerceAtLeast(0)
         }
     }
+    val siblingQueue = remember(uniqueEpisodes) {
+        uniqueEpisodes.map { it.id to it.title }
+    }
+    val context = LocalContext.current
+
+    LibraryModalFocusHost(
+        hasOpenSheet = showAllEpisodesSheet,
+        modifier = Modifier.fillMaxSize().background(Wall.Bg),
+        content = {
+            Box(Modifier.fillMaxSize()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 72.dp),
+                ) {
+                    item("plugin-series-hero") {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 396.dp)) {
+                            ArtBox(
+                                art = item.backdrop ?: item.poster ?: item.thumb,
+                                seed = item.title,
+                                size = Artworks.Size.BACKDROP,
+                                modifier = Modifier.fillMaxWidth().height(440.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                0f to Wall.Bg.copy(alpha = 0.88f),
+                                                0.34f to Wall.Bg.copy(alpha = 0.62f),
+                                                0.66f to Color.Transparent,
+                                            ),
+                                        ),
+                                )
+                                Box(
+                                    Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .fillMaxHeight(0.6f)
+                                        .background(Brush.verticalGradient(listOf(Color.Transparent, Wall.Bg))),
+                                )
+                            }
+
+                            val headerHasNotice = (detailError != null && source != null) || actionNotice != null
+                            Column(
+                                Modifier
+                                    .padding(start = Wall.Margin, end = Wall.Margin, top = 112.dp, bottom = 12.dp)
+                                    .width(860.dp),
+                            ) {
+                                Text(
+                                    item.title,
+                                    style = WallType.Display,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (metaText.isNotEmpty()) {
+                                    Text(
+                                        metaText,
+                                        style = WallType.Caption,
+                                        color = Wall.Text2,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 12.dp),
+                                    )
+                                }
+                                item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                                    Text(
+                                        overview,
+                                        style = WallType.Body,
+                                        color = Color(0xFFC4C6CB),
+                                        maxLines = if (headerHasNotice) 1 else 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 12.dp),
+                                    )
+                                }
+
+                                if (source == null) {
+                                    Box(Modifier.padding(top = 26.dp)) {
+                                        Notice(stringResource(R.string.library_source_missing))
+                                    }
+                                } else {
+                                    Row(
+                                        Modifier.padding(top = 26.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        val primaryText = playTarget?.let {
+                                            DetailStateLogic.formatPrimarySeriesButton(it, hasSeasons, strings)
+                                        } ?: stringResource(if (loadingDetail) R.string.detail_preparing else R.string.home_action_play)
+
+                                        WallButton(
+                                            text = primaryText,
+                                            onClick = {
+                                                val target = playTarget ?: return@WallButton
+                                                val epWithParent = if (hasSeasons && target.episode.parentId.isNullOrBlank()) {
+                                                    target.episode.copy(parentId = selectedSeasonId)
+                                                } else {
+                                                    target.episode
+                                                }
+                                                onPlay(epWithParent, target.resumePositionMs, siblingQueue)
+                                            },
+                                            icon = WallIcons.Play,
+                                            kind = ButtonKind.Primary,
+                                            enabled = playTarget != null,
+                                        )
+
+                                        if (canFavorite) {
+                                            FavoriteButton(
+                                                favorited = item.favorite == true,
+                                                enabled = !favoriteBusy,
+                                                onClick = onToggleFavorite,
+                                            )
+                                        }
+                                        if (canPlayed) {
+                                            val isPlayed = item.played == true
+                                            WallButton(
+                                                text = stringResource(if (isPlayed) R.string.detail_marked_played else R.string.detail_mark_played),
+                                                onClick = onTogglePlayed,
+                                                icon = WallIcons.Check,
+                                                kind = if (isPlayed) ButtonKind.Plain else ButtonKind.Ghost,
+                                                small = true,
+                                                enabled = !playedBusy,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (detailError != null && source != null) {
+                                    val presentation = rememberErrorPresentation(
+                                        error = detailError,
+                                        source = source,
+                                        needsPermissionReconfirm = model.needsPermissionReconfirm(source),
+                                    )
+                                    Row(
+                                        Modifier.padding(top = 16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    ) {
+                                        Notice(presentation.message, danger = presentation.danger)
+                                        SourceErrorActionButtons(
+                                            presentation = presentation,
+                                            source = source,
+                                            nav = nav,
+                                            onRetry = onRetryDetail,
+                                            onDismiss = onDismissError,
+                                            small = true,
+                                            primaryAsWhite = false,
+                                        )
+                                    }
+                                } else if (missingFocusedEpisode) {
+                                    Box(Modifier.padding(top = 14.dp)) {
+                                        Notice(stringResource(R.string.detail_episode_not_found_reselect), danger = false)
+                                    }
+                                } else if (actionNotice != null) {
+                                    Box(Modifier.padding(top = 14.dp)) {
+                                        Notice(actionNotice, icon = WallIcons.Check, danger = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item("plugin-series-seasons") {
+                        LazyRow(
+                            Modifier.fillMaxWidth().padding(top = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 38.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (hasSeasons) {
+                                itemsIndexed(seasons.distinctBy { it.id }, key = { _, s -> s.id }) { idx, season ->
+                                    val label = DetailStateLogic.formatSeasonTabLabel(seasons, idx, strings)
+                                    SeasonTabChip(
+                                        label = label,
+                                        selected = season.id == selectedSeasonId,
+                                        onClick = {
+                                            if (selectedSeasonId != season.id) {
+                                                userSelectedSeason = true
+                                                userInteracted = true
+                                                userSelectedEpisodeId = null
+                                                selectedSeasonId = season.id
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                item("parts") {
+                                    SeasonTabChip(
+                                        label = stringResource(R.string.series_parts_tab),
+                                        selected = true,
+                                        onClick = {},
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (displayedEpisodes.size > 6) {
+                        item("plugin-series-ep-range") {
+                            EpisodeRangeAndOrderBar(
+                                totalEpisodes = displayedEpisodes.size,
+                                activeRangeIndex = activeRangeIdx,
+                                reversed = reverseOrder,
+                                onJumpToRange = { chunkIdx ->
+                                    scope.launch {
+                                        episodeRowState.animateScrollToItem(
+                                            (chunkIdx * EPISODE_RANGE_CHUNK_SIZE).coerceIn(0, (displayedEpisodes.size - 1).coerceAtLeast(0)),
+                                        )
+                                    }
+                                },
+                                onToggleOrder = {
+                                    reverseOrder = !reverseOrder
+                                    scope.launch { episodeRowState.scrollToItem(0) }
+                                },
+                                onOpenAllEpisodes = { showAllEpisodesSheet = true },
+                                modifier = Modifier.padding(start = Wall.Margin, end = Wall.Margin, top = 10.dp),
+                            )
+                        }
+                    }
+
+                    item("plugin-series-episodes") {
+                        Box(Modifier.fillMaxWidth().padding(top = 14.dp).heightIn(min = 240.dp)) {
+                            val epErr = activeState.error
+                            when {
+                                source == null -> Unit
+                                epErr != null && episodes.isEmpty() -> {
+                                    val presentation = rememberErrorPresentation(
+                                        error = epErr,
+                                        source = source,
+                                        needsPermissionReconfirm = model.needsPermissionReconfirm(source),
+                                    )
+                                    Row(
+                                        Modifier.padding(horizontal = Wall.Margin, vertical = 28.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                                    ) {
+                                        Notice(presentation.message, danger = presentation.danger)
+                                        SourceErrorActionButtons(
+                                            presentation = presentation,
+                                            source = source,
+                                            nav = nav,
+                                            onRetry = {
+                                                coordinator?.reset(activeKey)
+                                                pageStates.remove(activeKey)
+                                                episodeRetryToken++
+                                            },
+                                            small = true,
+                                            primaryAsWhite = false,
+                                        )
+                                    }
+                                }
+                                episodes.isEmpty() && (activeState.loading || loadingDetail) -> {
+                                    Row(
+                                        Modifier.padding(horizontal = Wall.Margin),
+                                        horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                    ) {
+                                        repeat(5) {
+                                            Column(Modifier.width(264.dp)) {
+                                                Skeleton(Modifier.fillMaxWidth().height(149.dp), Wall.RadiusPoster)
+                                                Spacer(Modifier.height(16.dp))
+                                                Skeleton(Modifier.size(160.dp, 26.dp), 12.dp)
+                                            }
+                                        }
+                                    }
+                                }
+                                episodes.isEmpty() -> {
+                                    Text(
+                                        stringResource(R.string.series_episodes_empty),
+                                        style = WallType.Body,
+                                        color = Wall.Text2,
+                                        modifier = Modifier.padding(horizontal = Wall.Margin, vertical = 28.dp),
+                                    )
+                                }
+                                else -> {
+                                    LazyRow(
+                                        state = episodeRowState,
+                                        flingBehavior = rememberSnapFlingBehavior(episodeRowState),
+                                        contentPadding = PaddingValues(horizontal = Wall.Margin),
+                                        horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                    ) {
+                                        itemsIndexed(displayedEpisodes, key = { _, ep -> ep.id }) { idx, ep ->
+                                            val state = DetailStateLogic.computeWatchState(ep, localProgress[ep.id])
+                                            val epNum = ep.index?.takeIf { it > 0 } ?: (idx + 1)
+                                            val metaLabel = when (state) {
+                                                WatchState.Watched -> stringResource(R.string.series_episode_watched)
+                                                is WatchState.InProgress -> stringResource(
+                                                    R.string.home_continue_left_min,
+                                                    minutesLeft(state.remainingMs),
+                                                )
+                                                WatchState.Unwatched -> ep.durationMs?.takeIf { it > 0L }?.let { formatDuration(it) }.orEmpty()
+                                            }
+                                            EpisodeCard(
+                                                indexNumber = epNum,
+                                                title = ep.title,
+                                                meta = metaLabel,
+                                                art = ep.thumb ?: ep.backdrop ?: ep.poster ?: item.backdrop,
+                                                progressFraction = (state as? WatchState.InProgress)?.fraction,
+                                                watched = state == WatchState.Watched,
+                                                selected = playTarget?.episode?.id == ep.id,
+                                                onClick = {
+                                                    userInteracted = true
+                                                    userSelectedEpisodeId = ep.id
+                                                    val startAt = (state as? WatchState.InProgress)?.positionMs ?: 0L
+                                                    val epWithParent = if (hasSeasons && ep.parentId.isNullOrBlank()) {
+                                                        ep.copy(parentId = selectedSeasonId)
+                                                    } else {
+                                                        ep
+                                                    }
+                                                    onPlay(epWithParent, startAt, siblingQueue)
+                                                },
+                                            )
+                                        }
+                                        if (activeState.loading && activeState.nextPage != null) {
+                                            item("loading-more") {
+                                                Column(Modifier.width(264.dp)) {
+                                                    Skeleton(Modifier.fillMaxWidth().height(149.dp), Wall.RadiusPoster)
+                                                    Spacer(Modifier.height(16.dp))
+                                                    Skeleton(Modifier.size(140.dp, 26.dp), 12.dp)
+                                                }
+                                            }
+                                        } else if (epErr != null && episodes.isNotEmpty()) {
+                                            item("load-more-error") {
+                                                EpisodePageRetryCard(
+                                                    label = stringResource(R.string.series_episodes_page_error_retry),
+                                                    onClick = {
+                                                        val loader = coordinator?.existingLoader(activeKey) ?: return@EpisodePageRetryCard
+                                                        scope.launch {
+                                                            pageStates[activeKey] = loader.state.copy(loading = true, error = null)
+                                                            try {
+                                                                loader.loadNextPage()
+                                                            } finally {
+                                                                pageStates[activeKey] = loader.state
+                                                            }
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (source != null) {
+                        item("plugin-series-discovery") {
+                            DetailDiscoverySections(
+                                item = item,
+                                source = source,
+                                nav = nav,
+                                modifier = Modifier.padding(top = 24.dp),
+                            )
+                        }
+                    }
+                }
+
+                Box(Modifier.offset(64.dp, 32.dp)) {
+                    RoundButton(WallIcons.ChevL, { nav.back() }, filled = true)
+                }
+            }
+        },
+        modal = {
+            if (showAllEpisodesSheet) {
+                val entries = uniqueEpisodes.mapIndexed { idx, ep ->
+                    val st = DetailStateLogic.computeWatchState(ep, localProgress[ep.id])
+                    val epNum = ep.index?.takeIf { it > 0 } ?: (idx + 1)
+                    val durText = ep.durationMs?.takeIf { it > 0L }?.let { formatDuration(it) }.orEmpty()
+                    EpisodeGridEntry(
+                        id = ep.id,
+                        badge = formatEpisodeBadge(epNum, activeSeasonNumber),
+                        title = ep.title,
+                        subText = when (st) {
+                            WatchState.Watched -> context.getString(R.string.series_episode_watched)
+                            is WatchState.InProgress -> context.getString(
+                                R.string.home_continue_left_min,
+                                minutesLeft(st.remainingMs),
+                            )
+                            WatchState.Unwatched -> durText
+                        },
+                        watched = st == WatchState.Watched,
+                        progressFraction = (st as? WatchState.InProgress)?.fraction,
+                        onSelect = {
+                            showAllEpisodesSheet = false
+                            userInteracted = true
+                            userSelectedEpisodeId = ep.id
+                            val startAt = (st as? WatchState.InProgress)?.positionMs ?: 0L
+                            val epWithParent = if (hasSeasons && ep.parentId.isNullOrBlank()) {
+                                ep.copy(parentId = selectedSeasonId)
+                            } else {
+                                ep
+                            }
+                            onPlay(epWithParent, startAt, siblingQueue)
+                        },
+                    )
+                }
+                AllEpisodesGridSheet(
+                    title = item.title,
+                    entries = entries,
+                    onDismiss = { showAllEpisodesSheet = false },
+                )
+            }
+        },
+    )
 }
 
 @Composable
@@ -1180,6 +1409,8 @@ private fun EpisodeCard(
     meta: String,
     art: com.limelight.local.media.Artwork?,
     progressFraction: Float?,
+    watched: Boolean = false,
+    selected: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1189,6 +1420,7 @@ private fun EpisodeCard(
         tween(140, easing = Wall.Ease),
         label = "ep-card",
     )
+    val badge = remember(indexNumber) { formatEpisodeBadge(indexNumber) }
     Column(Modifier.width(264.dp).ray(interaction, onClick)) {
         ArtBox(
             art = art,
@@ -1204,8 +1436,30 @@ private fun EpisodeCard(
                     shadowElevation = (scale - 1f) / 0.06f * 24.dp.toPx()
                     shape = EpisodeCardShape
                     clip = true
-                },
+                }
+                .then(
+                    if (selected) {
+                        Modifier.border(3.dp, Wall.Accent, EpisodeCardShape)
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) Wall.Accent else Color(0xC20E0F12))
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = badge,
+                    style = WallType.Caption.copy(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, lineHeight = 20.sp),
+                    color = if (selected) Color(0xFF0E0F12) else Wall.Text,
+                    maxLines = 1,
+                )
+            }
             if (progressFraction != null) {
                 Box(
                     Modifier
@@ -1223,6 +1477,18 @@ private fun EpisodeCard(
                             .clip(RoundedCornerShape(3.dp))
                             .background(Wall.Accent),
                     )
+                }
+            } else if (watched) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xB80E0F12)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(WallIcons.Check, null, Modifier.size(16.dp), tint = Wall.Accent)
                 }
             }
             androidx.compose.animation.AnimatedVisibility(
@@ -1242,27 +1508,201 @@ private fun EpisodeCard(
                 }
             }
         }
-        Row(
-            Modifier.padding(top = 14.dp).fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // Two-line stacked title + separate meta line (Fix prevents 4-char truncation)
+        Text(
+            text = title,
+            style = WallType.Caption.copy(fontSize = 21.sp, fontWeight = FontWeight.SemiBold, lineHeight = 26.sp),
+            color = Wall.Text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 12.dp),
+        )
+        if (meta.isNotEmpty()) {
             Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = Wall.Text2, fontWeight = FontWeight.Medium)) {
-                        append("$indexNumber  ")
-                    }
-                    withStyle(SpanStyle(color = Wall.Text, fontWeight = FontWeight.SemiBold)) {
-                        append(title)
-                    }
-                },
-                style = WallType.Caption,
+                text = meta,
+                style = WallType.Caption.copy(fontSize = 19.sp, lineHeight = 24.sp),
+                color = Wall.Text2,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.padding(top = 3.dp),
             )
-            if (meta.isNotEmpty()) {
-                Text(meta, style = WallType.Caption, color = Wall.Text2, maxLines = 1)
+        }
+    }
+}
+
+private fun executeDetailScopedAction(
+    action: ScopedBrowseOrSearchAction?,
+    fallbackQuery: String,
+    source: MediaSource,
+    nav: WallNav,
+) {
+    if (action != null) {
+        when (action.kind) {
+            ScopedActionKind.BROWSE -> {
+                nav.open(
+                    Page.Grid(
+                        sourceId = source.source.id,
+                        categoryId = action.categoryId ?: MediaSource.ROOT,
+                        title = action.title?.takeIf { it.isNotBlank() } ?: fallbackQuery,
+                        count = null,
+                        initialQuery = action.query.orEmpty(),
+                        initialSort = action.sort,
+                        initialSelections = action.filters,
+                    ),
+                )
+            }
+            ScopedActionKind.SEARCH -> {
+                nav.openSearchWith(
+                    query = action.query?.takeIf { it.isNotBlank() } ?: fallbackQuery,
+                    targetSourceId = source.source.id,
+                    sort = action.sort,
+                    filters = action.filters,
+                )
+            }
+        }
+    } else if (fallbackQuery.isNotBlank()) {
+        nav.openSearchWith(
+            query = fallbackQuery,
+            targetSourceId = source.source.id,
+        )
+    }
+}
+
+/**
+ * AnimeCatalogViewer-inspired discovery rows below the fold on plugin Detail screens (``):
+ * - Clickable tags / genres (`Item.tags` or fallback `Item.genres`)
+ * - Clickable cast / creators (`Item.people`)
+ * - Clickable `Item.extra` fields (brand / series / studio)
+ * - Related items horizontal poster strip (`Item.related`)
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailDiscoverySections(
+    item: Item,
+    source: MediaSource,
+    nav: WallNav,
+    modifier: Modifier = Modifier,
+) {
+    val chips = remember(item.tags, item.genres) {
+        if (item.tags.isNotEmpty()) {
+            item.tags
+        } else {
+            item.genres.filter { it.isNotBlank() }.map { ActionChip(label = it) }
+        }
+    }
+    if (chips.isEmpty() && item.people.isEmpty() && item.extra.isEmpty() && item.related.isEmpty()) {
+        return
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(28.dp),
+    ) {
+        if (chips.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(horizontal = Wall.Margin),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SectionTitle(stringResource(R.string.detail_tags_title))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    for (chip in chips) {
+                        CompactFilterPill(
+                            text = chip.label,
+                            onClick = {
+                                executeDetailScopedAction(
+                                    action = chip.action,
+                                    fallbackQuery = chip.value ?: chip.label,
+                                    source = source,
+                                    nav = nav,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (item.extra.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(horizontal = Wall.Margin),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    for (field in item.extra) {
+                        val labelText = "${field.label}: ${field.value}"
+                        CompactFilterPill(
+                            text = labelText,
+                            selected = field.action != null,
+                            onClick = {
+                                executeDetailScopedAction(
+                                    action = field.action,
+                                    fallbackQuery = field.value,
+                                    source = source,
+                                    nav = nav,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (item.people.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                SectionTitle(
+                    text = stringResource(R.string.lib_detail_cast_title),
+                    modifier = Modifier.padding(horizontal = Wall.Margin),
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = Wall.Margin),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(item.people, key = { "${it.id ?: it.name}:${it.role.orEmpty()}" }) { person ->
+                        val label = listOfNotNull(person.name, person.role?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                        CompactFilterPill(
+                            text = label,
+                            onClick = {
+                                executeDetailScopedAction(
+                                    action = person.action,
+                                    fallbackQuery = person.name,
+                                    source = source,
+                                    nav = nav,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (item.related.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                SectionTitle(
+                    text = stringResource(R.string.detail_related_title),
+                    modifier = Modifier.padding(horizontal = Wall.Margin),
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = Wall.Margin),
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                ) {
+                    items(item.related.distinctBy { it.id }, key = { "rel:${it.id}" }) { rel ->
+                        Poster(
+                            title = rel.title,
+                            art = rel.poster ?: rel.thumb ?: rel.backdrop,
+                            onClick = { nav.item(source, rel) },
+                            width = 164.dp,
+                            height = 246.dp,
+                            badgeText = rel.badges.firstOrNull(),
+                            metaLine = rel.year?.toString(),
+                        )
+                    }
+                }
             }
         }
     }

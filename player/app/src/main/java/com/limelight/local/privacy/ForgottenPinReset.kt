@@ -14,6 +14,7 @@ import com.limelight.local.search.SearchHistoryStore
 import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbStore
 import com.limelight.local.wall.PluginHost
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -111,8 +112,12 @@ internal class AppForgottenPinOps(
         val saved = app.getSharedPreferences(SearchHistoryStore.PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(SearchHistoryStore.KEY_HISTORY_JSON)
+            .remove(SearchHistoryStore.KEY_FILTER_PRESETS_JSON)
             .commit()
-        if (!saved) LimeLog.warning("depth3d: privacy: could not clear the search history")
+        if (!saved) {
+            LimeLog.warning("depth3d: privacy: could not clear search history and structured presets")
+            throw IOException("Failed to commit search history and preset wipe")
+        }
         each { it.onSearchHistoryCleared() }
     }
 

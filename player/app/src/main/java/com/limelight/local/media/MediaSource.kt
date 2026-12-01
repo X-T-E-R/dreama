@@ -34,6 +34,43 @@ interface MediaSource {
 }
 
 /**
+ * Optional capability for a [MediaSource] that supports structured browse queries
+ * (sorting, typed filtering, in-category query, and/or opaque cursor pagination).
+ *
+ * Callers MUST inspect [supportsFilters] / [supportsSearch] (or resolve via
+ * [SourceCapabilityResolver]) rather than assuming every implementer supports
+ * filters — e.g. `PluginMediaSource` implements this interface for all plugins
+ * while gating `filters` on `PluginCapability.FILTERS` in its manifest.
+ */
+interface QueryableMediaSource : MediaSource {
+    /** True ONLY when this source instance genuinely supports [filtersForCategory]. */
+    val supportsFilters: Boolean
+
+    /** True when this source supports `search(...)`. */
+    val supportsSearch: Boolean
+
+    /** True when pagination uses opaque cursor strings rather than 0-based page indices. */
+    val usesOpaqueCursor: Boolean
+
+    /**
+     * Fetches the [FiltersSpec] for [categoryId]. Callers should check [supportsFilters]
+     * first; implementations may throw [SourceUnsupportedException] when unsupported.
+     */
+    suspend fun filtersForCategory(categoryId: String): FiltersSpec
+
+    /**
+     * Fetches one page of [spec]. When [usesOpaqueCursor] is true, [cursor] is the opaque
+     * token from the previous page (or `null` for page 1); otherwise [cursor] is `null`
+     * for page 0 or the stringified 0-based page index.
+     */
+    suspend fun browseScoped(
+        spec: SourceBrowseSpec,
+        cursor: String? = null,
+        filtersSpec: FiltersSpec? = null,
+    ): Page<Item>
+}
+
+/**
  * A network source that can say quickly whether it is reachable, so the wall fails fast on an
  * offline share instead of letting the player wait out a long network timeout.
  * Throws [SourceUnavailableException] (or a setup/auth exception) when it is not.

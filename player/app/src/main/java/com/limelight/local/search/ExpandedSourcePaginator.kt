@@ -1,5 +1,7 @@
 package com.limelight.local.search
 
+import com.limelight.local.media.FilterSelection
+import com.limelight.local.media.FiltersSpec
 import com.limelight.local.media.Item
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -25,6 +27,8 @@ data class ExpandedSourceState(
     val typeLabel: String,
     val query: String,
     val kindFilter: SearchKindFilter,
+    val sort: String? = null,
+    val filters: Map<String, FilterSelection> = emptyMap(),
     val items: List<Item>,
     val nextCursor: String?,
     val loadedPages: Int,
@@ -36,6 +40,7 @@ data class ExpandedSourceState(
 ) {
     val hasMore: Boolean get() = !nextCursor.isNullOrEmpty()
     val reachedEnd: Boolean get() = !hasMore && !loadingNextPage && pageError == null
+    val isEmptyWithMoreAvailable: Boolean get() = items.isEmpty() && hasMore && !loadingNextPage && pageError == null
 }
 
 /**
@@ -65,6 +70,9 @@ class ExpandedSourcePaginator(
     private val minFilteredItems: Int = SearchConfig.MIN_FILTERED_ITEMS_BEFORE_STOP,
     private val maxAutoFilterPages: Int = SearchConfig.MAX_FILTER_AUTO_PAGES,
     private val maxDuplicateSkipPages: Int = SearchConfig.MAX_DUPLICATE_SKIP_PAGES,
+    initialSort: String? = null,
+    initialFilters: Map<String, FilterSelection> = emptyMap(),
+    private var activeFiltersSpec: FiltersSpec? = null,
 ) {
     private val mutex = Mutex()
     private val jobLock = Any()
@@ -92,6 +100,8 @@ class ExpandedSourcePaginator(
                 typeLabel = source.typeLabel,
                 query = query,
                 kindFilter = initialKindFilter,
+                sort = initialSort?.trim()?.takeIf { it.isNotEmpty() },
+                filters = initialFilters,
                 items = deduped,
                 nextCursor = cleanCursor,
                 loadedPages = 1,
@@ -111,18 +121,27 @@ class ExpandedSourcePaginator(
                 initialCursor = cur.nextCursor,
                 initialPageNum = cur.loadedPages + 1,
                 filter = cur.kindFilter,
+                sort = cur.sort,
+                filters = cur.filters,
+                filtersSpec = activeFiltersSpec,
             )
         }
     }
 
-    /** Retries the failed page (or initial page after a filter switch). */
+    /** Retries the failed page (or initial page after a filter/criteria switch). */
     fun retryPage() {
         val cur = _state.value
         if (cur.loadingNextPage) return
         val failedPage = cur.failedPageNumber ?: (cur.loadedPages + 1)
         val gen = generationSeq.get()
         if (cur.loadedPages == 0) {
-            switchKindFilter(cur.kindFilter, forceReload = true)
+            updateCriteria(
+                newKindFilter = cur.kindFilter,
+                newSort = cur.sort,
+                newFilters = cur.filters,
+                newFiltersSpec = activeFiltersSpec,
+                forceReload = true,
+            )
         } else {
             val cursor = cur.nextCursor ?: return
             synchronized(jobLock) {
@@ -132,21 +151,62 @@ class ExpandedSourcePaginator(
                     initialCursor = cursor,
                     initialPageNum = failedPage,
                     filter = cur.kindFilter,
+                    sort = cur.sort,
+                    filters = cur.filters,
+                    filtersSpec = activeFiltersSpec,
                 )
             }
         }
     }
 
     /**
-     * Switches [SearchKindFilter]: passes `kind` to the plugin for page 1, applies local
-     * fallback filtering, and if underfilled auto-fetches up to [maxAutoFilterPages] pages.
+     * Switches [SearchKindFilter]: passes `kind` (plus active `sort`/`filters`) to the plugin
+     * for page 1, applies local fallback filtering, and if underfilled auto-fetches up to
+     * [maxAutoFilterPages] pages.
      */
     fun switchKindFilter(newFilter: SearchKindFilter, forceReload: Boolean = false) {
-        if (!forceReload && _state.value.kindFilter == newFilter && _state.value.pageError == null) return
+        val cur = _state.value
+        updateCriteria(
+            newKindFilter = newFilter,
+            newSort = cur.sort,
+            newFilters = cur.filters,
+            newFiltersSpec = activeFiltersSpec,
+            forceReload = forceReload,
+        )
+    }
+
+    /**
+     * Updates kind filter, sort, and/or typed plugin filters atomically: increments generation,
+     * cancels any in-flight page load, clears deduplication/cursor state, and reloads from page 1.
+     */
+    fun updateCriteria(
+        newKindFilter: SearchKindFilter = _state.value.kindFilter,
+        newSort: String? = _state.value.sort,
+        newFilters: Map<String, FilterSelection> = _state.value.filters,
+        newFiltersSpec: FiltersSpec? = activeFiltersSpec,
+        forceReload: Boolean = false,
+    ) {
+        val cleanSort = newSort?.trim()?.takeIf { it.isNotEmpty() }
+        val cur = _state.value
+        if (!forceReload &&
+            cur.kindFilter == newKindFilter &&
+            cur.sort == cleanSort &&
+            cur.filters == newFilters &&
+            cur.pageError == null
+        ) {
+            return
+        }
+        activeFiltersSpec = newFiltersSpec
         val gen = generationSeq.incrementAndGet()
         synchronized(jobLock) {
             activeJob?.cancel()
-            activeJob = launchFilterSwitch(gen = gen, newFilter = newFilter)
+            activeJob = launchFilterSwitch(
+                gen = gen,
+                newFilter = newKindFilter,
+                newSort = cleanSort,
+                newFilters = newFilters,
+                filtersSpec = newFiltersSpec,
+            )
         }
     }
 
@@ -165,13 +225,21 @@ class ExpandedSourcePaginator(
         }
     }
 
-    private fun launchFilterSwitch(gen: Long, newFilter: SearchKindFilter): Job = scope.launch {
+    private fun launchFilterSwitch(
+        gen: Long,
+        newFilter: SearchKindFilter,
+        newSort: String?,
+        newFilters: Map<String, FilterSelection>,
+        filtersSpec: FiltersSpec?,
+    ): Job = scope.launch {
         mutex.withLock {
             if (generationSeq.get() != gen) return@launch
             seenIds.clear()
             seenCursors.clear()
             _state.value = _state.value.copy(
                 kindFilter = newFilter,
+                sort = newSort,
+                filters = newFilters,
                 items = emptyList(),
                 nextCursor = null,
                 loadedPages = 0,
@@ -201,7 +269,14 @@ class ExpandedSourcePaginator(
             while (true) {
                 val page = withTimeoutOrNull(sourceTimeoutMs) {
                     withContext(ioDispatcher) {
-                        source.search(query = query, cursor = cursor, kind = newFilter.toPluginKind())
+                        source.search(
+                            query = query,
+                            cursor = cursor,
+                            kind = newFilter.toPluginKind(),
+                            sort = newSort,
+                            filters = newFilters,
+                            filtersSpec = filtersSpec,
+                        )
                     }
                 } ?: throw SearchPageTimeoutException(pageNum)
 
@@ -293,6 +368,9 @@ class ExpandedSourcePaginator(
         initialCursor: String,
         initialPageNum: Int,
         filter: SearchKindFilter,
+        sort: String?,
+        filters: Map<String, FilterSelection>,
+        filtersSpec: FiltersSpec?,
     ): Job = scope.launch {
         mutex.withLock {
             val cur = _state.value
@@ -323,7 +401,14 @@ class ExpandedSourcePaginator(
             while (true) {
                 val page = withTimeoutOrNull(sourceTimeoutMs) {
                     withContext(ioDispatcher) {
-                        source.search(query = query, cursor = currentCursor, kind = filter.toPluginKind())
+                        source.search(
+                            query = query,
+                            cursor = currentCursor,
+                            kind = filter.toPluginKind(),
+                            sort = sort,
+                            filters = filters,
+                            filtersSpec = filtersSpec,
+                        )
                     }
                 } ?: throw SearchPageTimeoutException(currentPageNum)
 
