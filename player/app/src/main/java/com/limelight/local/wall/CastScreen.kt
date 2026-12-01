@@ -135,6 +135,9 @@ fun CastScreen(model: WallModel, nav: WallNav) {
             }, solid = true, onSearch = {
                 streaming.cancelActiveOperation()
                 nav.openSearch()
+            }, onRemoteConsole = {
+                streaming.cancelActiveOperation()
+                nav.openRemoteConsole()
             })
         }
         return
@@ -144,7 +147,7 @@ fun CastScreen(model: WallModel, nav: WallNav) {
     if (!hasWifi && (air.phase == AirPlayState.Phase.NO_WIFI || dlna.phase == ReceiverStatus.Phase.NO_NETWORK)) {
         Box(Modifier.fillMaxSize()) {
             NoWifiTakeover()
-            NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch)
+            NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch, onRemoteConsole = nav::openRemoteConsole)
         }
         return
     }
@@ -152,7 +155,7 @@ fun CastScreen(model: WallModel, nav: WallNav) {
     if (air.takesPage) {
         Box(Modifier.fillMaxSize()) {
             AirPlayTakeover(air)
-            NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch)
+            NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch, onRemoteConsole = nav::openRemoteConsole)
         }
         return
     }
@@ -334,7 +337,7 @@ fun CastScreen(model: WallModel, nav: WallNav) {
             )
         }
 
-        NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch)
+        NavBar(Tab.Cast, nav::tab, nav::openSettings, solid = true, onSearch = nav::openSearch, onRemoteConsole = nav::openRemoteConsole)
 
         if (showAddSheet) {
             PhoneInputSheet(

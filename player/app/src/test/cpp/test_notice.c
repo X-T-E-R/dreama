@@ -10,7 +10,7 @@
 
 static void testFadeRisesAndLands(void) {
     Fade fade = { 0 };
-    long now = 1000 * MS;
+    int64_t now = 1000 * MS;
     // The first frame has nothing to measure against, so it does not move
     CHECK(fadeStep(&fade, 1, now, FADE_NS, 1) == FADE_NONE);
     CHECK_NEAR(fade.level, 0.0, 1e-6);
@@ -41,7 +41,7 @@ static void testFadeRisesAndLands(void) {
 
 static void testFadeFallsAndTurnsRound(void) {
     Fade fade = { 0 };
-    long now = 5000 * MS;
+    int64_t now = 5000 * MS;
     fadeStep(&fade, 1, now, FADE_NS, 0);
     CHECK_NEAR(fade.level, 1.0, 1e-6);
 
@@ -82,7 +82,7 @@ static void testFadeWithoutTheExtensionCuts(void) {
     // A runtime that cannot fade a layer shows it or does not, the way the
     // panels always behaved
     Fade fade = { 0 };
-    long now = 100 * MS;
+    int64_t now = 100 * MS;
     CHECK(fadeStep(&fade, 1, now, FADE_NS, 0) == FADE_NONE);
     CHECK_NEAR(fade.level, 1.0, 1e-6);
     now += FRAME;
@@ -97,8 +97,8 @@ static void testFadeWithoutTheExtensionCuts(void) {
 static void testSplashHoldsItsFloor(void) {
     // Everything ready on the first frame still shows the splash for the floor
     Splash splash = { 0 };
-    long start = 2000 * MS;
-    long now = start;
+    int64_t start = 2000 * MS;
+    int64_t now = start;
     CHECK(splashStep(&splash, now, 0, SPLASH_FADE_NS) == 0);
     CHECK(splash.firstNs == start);
     CHECK_NEAR(splashLevel(&splash, now, SPLASH_FADE_NS), 1.0, 1e-6);
@@ -129,7 +129,7 @@ static void testSplashWaitsThenGivesUp(void) {
     // Still waiting past the floor keeps it up, and the last thing to land
     // lets it go
     Splash splash = { 0 };
-    long start = 100 * MS;
+    int64_t start = 100 * MS;
     splashStep(&splash, start, SPLASH_WAIT_PANELS | SPLASH_WAIT_DEPTH, SPLASH_FADE_NS);
     CHECK(splashStep(&splash, start + 3000 * MS, SPLASH_WAIT_DEPTH, SPLASH_FADE_NS) == 0);
     CHECK(splash.phase == SPLASH_UP);
@@ -325,6 +325,34 @@ static void testTheQueueDropsItsOldest(void) {
     CHECK(board.count == 0);
 }
 
+static void testToastTextBurstAndDismissal(void) {
+    CHECK(NOTICE_SHOW_NS == 1250000000LL);
+    CHECK(NOTICE_MIN_NS == 150000000LL);
+
+    NoticeBoard board;
+    noticeInit(&board);
+    Notice up = { -1, 0 };
+    int64_t now = 1000 * MS;
+
+    noticePush(&board, TOAST_TEXT, 0);
+    noticePush(&board, TOAST_TEXT, 1);
+    noticePush(&board, TOAST_TEXT, 2);
+    noticePush(&board, TOAST_TEXT, 3);
+    CHECK(board.count == 1);
+    CHECK(noticeAdvance(&board, now, 0, &up) == 1);
+    CHECK(up.kind == TOAST_TEXT && up.arg == 3);
+    CHECK(board.count == 0);
+
+    noticePush(&board, TOAST_RATE, 72);
+    noticePush(&board, TOAST_TEXT, 1);
+    CHECK(noticeAdvance(&board, now + 20 * MS, 0, &up) == 1);
+    CHECK(up.kind == TOAST_TEXT && up.arg == 1);
+    CHECK(board.sinceNs == now + 20 * MS);
+
+    noticePush(&board, -1, 0);
+    CHECK(board.current.kind == -1 && board.count == 0);
+}
+
 int main(void) {
     testFadeRisesAndLands();
     testFadeFallsAndTurnsRound();
@@ -338,5 +366,6 @@ int main(void) {
     testAnotherKindWaitsItsTurn();
     testTheSplashHoldsThemBack();
     testTheQueueDropsItsOldest();
+    testToastTextBurstAndDismissal();
     return checksDone("xr_notice");
 }

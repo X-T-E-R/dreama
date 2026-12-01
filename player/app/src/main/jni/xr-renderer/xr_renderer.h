@@ -46,6 +46,10 @@
 #include "xr_rate.h"
 #include "xr_gate.h"
 #include "xr_pinch.h"
+#include "xr_one_euro.h"
+#include "xr_imu_still.h"
+#include "xr_cinema.h"
+#include "xr_hdr.h"
 #include "xr_notice.h"
 #include "xr_glow.h"
 #include "xr_grade.h"
@@ -232,7 +236,8 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 #define FADE_SLOT_STICK_BADGE (FADE_PANELS + 3)
 #define FADE_SLOT_GROUND_GRID (FADE_PANELS + 4)
 #define FADE_SLOT_GROUND_GLOW (FADE_PANELS + 5)
-#define FADE_SLOTS (FADE_PANELS + 6)
+#define FADE_SLOT_DIMMER      (FADE_PANELS + 6)
+#define FADE_SLOTS (FADE_PANELS + 7)
 
 // R3: Dedicated lightweight ground-reference texture atlas (local playback only, 1 swapchain,
 // 0 depth buffer): top 1024x1024 floor grid + bottom 512x256 under-screen line & contact glow.
@@ -299,8 +304,9 @@ static inline float loadAtomicFloat(const atomic_uint* src, memory_order order) 
 #define ROOM_STYLE_THEATER 1
 #define ROOM_STYLE_GRAND_CINEMA 2
 #define ROOM_STYLE_SYNTHWAVE 3
+#define ROOM_STYLE_MOONLIT_LAKE 4
 #define ROOM_STYLE_FIRST ROOM_STYLE_THEATER
-#define ROOM_STYLE_LAST ROOM_STYLE_SYNTHWAVE
+#define ROOM_STYLE_LAST ROOM_STYLE_MOONLIT_LAKE
 #define ROOM_EYES 2
 // How big the room renders per eye, picked by the Environment Res setting.
 // Half of what the runtime recommends was soft enough against the video layer
@@ -782,6 +788,7 @@ typedef struct XrCtx {
     GLuint downscaleProgram;
     GLint downscaleTexMatrixUniform;
     GLint downscaleCropUniform;
+    GLint downscaleHdrTransferUniform;
     GLuint downscaleTexture;
     GLuint downscaleFbo;
     // Fine-resolution (model-input sized) bar detector dedicated to depth crop
@@ -964,6 +971,7 @@ typedef struct XrCtx {
     GLuint alignBlendFbo;
     GLuint copyOesProgram;
     GLint copyOesTexMatrixUniform;
+    GLint copyOesHdrTransferUniform;
     GLuint depthBlendProgram;
     GLint depthBlendMixUniform;
     // 2D-sampler mirrors of warp/upsample/ambilight programs for delayed ring textures
@@ -978,6 +986,8 @@ typedef struct XrCtx {
     GLint dispTexels2dUniform;
     GLint lowResWidth2dUniform;
     GLint frameWidth2dUniform;
+    GLint frameHeight2dUniform;
+    GLint sgsrOn2dUniform;
     GLint srcInset2dUniform;
     GLint edgeFade2dUniform;
     GLint depthCubic2dUniform;
@@ -987,6 +997,8 @@ typedef struct XrCtx {
     GLint sourceFormat2dUniform;
     GLint crop2dUniform;
     GLint depthCropped2dUniform;
+    GLint hdrTransfer2dUniform;
+    GLint edgeFeather2dUniform;
     GLuint upsampleProgram2d;
     GLint upsample2dTexMatrixUniform;
     GLint upsample2dSigmaUniform;
@@ -1001,6 +1013,7 @@ typedef struct XrCtx {
     GLint ambi2dCropUniform;
     GLint ambi2dGradeOnUniform;
     GLint ambi2dGradeUniform;
+    GLint ambi2dHdrTransferUniform;
     // Per-stage CPU profiling accumulators (stage thread only, logged every 5 s)
     int64_t profWindowStartNs;
     int profInputCount;
@@ -1104,6 +1117,7 @@ typedef struct XrCtx {
     GLint ambiCropUniform;
     GLint ambiGradeOnUniform;
     GLint ambiGradeUniform;
+    GLint ambiHdrTransferUniform;
     GLuint ambiTexture;
     GLuint ambiFbo;
     // Whether there is anything in that texture yet, since the first frame has
@@ -1203,6 +1217,9 @@ typedef struct XrCtx {
     GLint roomSpillGainUniform;
     GLint roomTexMixUniform;
     GLint roomDimUniform;
+    GLint roomScreenBoundsUniform;
+    GLint roomHouseWarmthUniform;
+    GLint roomTimeUniform;
     GLuint roomVertexBuffer;
     GLuint roomIndexBuffer;
     int roomVertexCount;
@@ -1361,6 +1378,8 @@ typedef struct XrCtx {
     GLint dispTexelsUniform;
     GLint lowResWidthUniform;
     GLint frameWidthUniform;
+    GLint frameHeightUniform;
+    GLint sgsrOnUniform;
     GLint srcInsetUniform;
     GLint edgeFadeUniform;
     GLint depthCubicUniform;
@@ -1370,6 +1389,8 @@ typedef struct XrCtx {
     GLint sourceFormatUniform;
     GLint cropUniform;
     GLint depthCroppedUniform;
+    GLint hdrTransferUniform;
+    GLint edgeFeatherUniform;
     GLuint fbo;
     int barTestFramesLogged;
     // depth3d G2: 0 = auto/depth-warp, 1 = SBS, 2 = OU
@@ -2153,6 +2174,9 @@ typedef struct XrCtx {
     int chainFailW;
     int chainFailH;
     int chainFailStereo;
+    atomic_int proxy4kFusionEnabled;
+    atomic_int aspectRatioOverrideMilli;
+    atomic_int apiRecenterRequested;
 
     // depth3d G2: mutex-guarded pending commands from non-render threads, applied
     // exclusively on the render thread at the start of nativeUpdateInput / nativeEndFrame.
@@ -2569,6 +2593,71 @@ typedef struct XrCtx {
     int gpuTimerActive;
     GpuStageTimerRing gpuStageRings[GPU_STAGE_RING_COUNT];
     FrameStageProf frameProf;
+
+    // XR_FB_passthrough full lifecycle (fallback to ALPHA_BLEND where unsupported)
+    int fbPassthroughSupported;
+    XrPassthroughFB fbPassthrough;
+    XrPassthroughLayerFB fbPassthroughLayer;
+    int fbPassthroughActive;
+    PFN_xrCreatePassthroughFB pfnCreatePassthroughFB;
+    PFN_xrDestroyPassthroughFB pfnDestroyPassthroughFB;
+    PFN_xrPassthroughStartFB pfnPassthroughStartFB;
+    PFN_xrPassthroughPauseFB pfnPassthroughPauseFB;
+    PFN_xrCreatePassthroughLayerFB pfnCreatePassthroughLayerFB;
+    PFN_xrDestroyPassthroughLayerFB pfnDestroyPassthroughLayerFB;
+    PFN_xrPassthroughLayerPauseFB pfnPassthroughLayerPauseFB;
+    PFN_xrPassthroughLayerResumeFB pfnPassthroughLayerResumeFB;
+
+    // XR_FB_foveation on room projection swapchain
+    int fbFoveationSupported;
+    int fbSwapchainUpdateStateSupported;
+    XrFoveationProfileFB fbFoveationProfile;
+    PFN_xrCreateFoveationProfileFB pfnCreateFoveationProfileFB;
+    PFN_xrDestroyFoveationProfileFB pfnDestroyFoveationProfileFB;
+    PFN_xrUpdateSwapchainFB pfnUpdateSwapchainFB;
+
+    // Cinema rituals, optics, HDR ingestion, decoupled room redraw & ergonomic controls
+    atomic_int videoHdrTransfer;
+    atomic_uint stereoIpdOffsetMmBits;
+    atomic_int cinemaSeatPreset;
+    int roomBuiltSeatPreset;
+    int roomPlacedSeat;
+    int roomScreenUserOverride;
+    atomic_int roomDirty;
+    int64_t roomLastRenderNs;
+    XrVector3f roomLastHeadPos;
+    int roomLastHeadPosValid;
+    HouseLightsState houseLights;
+    atomic_int houseLightsPlaying;
+    float roomHouseWarmth;
+    float roomScreenCenterX;
+    float roomScreenCenterY;
+    float roomScreenHalfW;
+    float roomScreenHalfH;
+    int64_t roomStartNs;
+    atomic_uint passthroughDimAlphaBits;
+    float passthroughDimAlpha;
+    atomic_int ceilingLyingLock;
+    float ceilingLockedYawRad;
+    int ceilingYawLatched;
+    ImuStillDetector imuStill;
+    atomic_int imuStillAutoPausePending;
+    LayerSettingsGovernor layerGov;
+    int64_t lastFrameGpuTotalNs;
+    FistTapGesture fistTap[HAND_COUNT];
+    int fistTapPausePending;
+    OneEuro2D oneEuroHit;
+    OneEuro3D oneEuroPinchPos[HAND_COUNT];
+    ScreenGripArb gripArb;
+    int dualGripScaleActive;
+    float dualGripStartSep;
+    float dualGripStartDist;
+    float dualGripStartFov;
+    int gripPullActive;
+    int gripPullHand;
+    float gripPullStartHandDist;
+    float gripPullStartScreenDist;
+    float gripPullStartFov;
 } XrCtx;
 
 typedef void (*PFNGENQUERIESEXT)(GLsizei, GLuint*);
@@ -2592,6 +2681,8 @@ typedef void (*PFNDELETEQUERIESEXT)(GLsizei, const GLuint*);
 int checkXr(XrResult res, const char* what);
 const char* xrResultName(XrResult res);
 int ensureVideoSwapchainStereo(XrCtx* ctx);
+void syncFbPassthroughState(XrCtx* ctx, int wantActive);
+void applyRoomSwapchainFoveation(XrCtx* ctx, XrSwapchain chain);
 // Render thread, outside acquire and release: the video chain made eyeW x eyeH
 // per eye, double wide with stereo, the new one made before the old goes so a
 // failure keeps the picture. 1 when the chain has that shape.
@@ -2690,6 +2781,8 @@ ScreenSetDist* screenSetDistInForce(XrCtx* ctx);
 // Frees the model of a room still going up, for the context's destroy
 void freeComingRoom(XrCtx* ctx);
 int roomResizable(int style);
+int roomIsOpenStyle(int style);
+int roomIsProceduralStyle(int style);
 void roomLevelsFromTable(XrCtx* ctx);
 int roomScreenPercent(XrCtx* ctx, int style);
 int roomGlowOn(XrCtx* ctx, int style);

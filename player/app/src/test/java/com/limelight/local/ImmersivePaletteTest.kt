@@ -30,12 +30,16 @@ class ImmersivePaletteTest {
     @Test
     fun sourceRowHasFiveChipsAndAFlatVideoKeepsItsRows() {
         val c = PaletteController()
-        assertEquals(5, c.chipCount(tab3d, 0, 1))
+        // Flat Tab 0 Page 0 preserves 3D深度 / 出屏焦点 / 头显超分 / 渲染端;
+        // Flat Tab 0 Page 1 holds 远程超分(6项) / 远程插帧(2项) / 空洞修复(2项);
+        // Flat Tab 0 Page 2 holds 片源(5项) / 漂浮感 / 层次.
+        assertEquals(6, c.chipCount(tab3d, PaletteController.TAB3D_PAGE_ENHANCE, 0))
+        assertEquals(5, c.chipCount(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 0))
         assertFalse(c.immersiveActive)
         assertEquals(ImmersiveMode.FLAT, c.immersiveMode())
-        assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tab3d, 0, 2))
-        assertEquals(0, c.chipCount(tab3d, 0, 2))
-        assertTrue(c.isRowAdjustable(tab3d, 0, 3))
+        assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 1))
+        assertEquals(0, c.chipCount(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 1))
+        assertTrue(c.isRowAdjustable(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 2))
         assertTrue(c.isRowAdjustable(tabScreen, 0, 3))
         assertNull(c.environmentDisabledMessage)
     }
@@ -115,14 +119,17 @@ class ImmersivePaletteTest {
     @Test
     fun sourceRowReachesTheRoundChoicesAndBack() {
         val c = PaletteController()
-        val r = c.selectChip(1, StereoSourceFormat.VR360.ordinal)
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) } // Flat Tab 0 Page 2: Row 0 = 片源
+        val r = c.selectChip(0, StereoSourceFormat.VR360.ordinal)
         assertTrue(r.sourceFormatChanged)
         assertEquals(StereoSourceFormat.VR360, c.video.sourceFormat)
         assertEquals(ImmersiveMode(XrShared.IMMERSIVE_PROJ_360, ImmersiveLayout.MONO), c.immersiveMode())
-        // The stick goes past 上下 to 180° and 360°, and stops there
+        // In immersive mode Tab 0 is single-page with Row 1 = 片源; switching to OU returns to flat Page 2 (Row 0 = 片源)
         c.selectChip(1, StereoSourceFormat.OU.ordinal)
-        assertTrue(c.stepRow(1, 1).changed)
+        assertFalse(c.immersiveActive)
+        assertTrue(c.stepRow(0, 1).changed)
         assertEquals(StereoSourceFormat.VR180, c.effectiveSourceFormat)
+        assertTrue(c.immersiveActive)
         assertTrue(c.stepRow(1, 1).changed)
         assertEquals(StereoSourceFormat.VR360, c.effectiveSourceFormat)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(1, 1).hapticKind)
@@ -130,7 +137,7 @@ class ImmersivePaletteTest {
         c.selectChip(1, StereoSourceFormat.SBS.ordinal)
         assertFalse(c.immersiveActive)
         assertEquals(ImmersiveMode.FLAT, c.immersiveMode())
-        assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tab3d, 0, 2))
+        assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 1))
         assertTrue(c.isRowAdjustable(tabScreen, 0, 3))
     }
 
@@ -143,8 +150,9 @@ class ImmersivePaletteTest {
         // Seeded again (the tracks are read): the viewer's choice stays
         c.seedSourceShape(SourceShapeDefaults(StereoSourceFormat.VR360))
         assertEquals(StereoSourceFormat.AUTO, c.effectiveSourceFormat)
-        // Row reset goes back to what 自动 picks
-        c.resetRow(1)
+        // Row reset on Flat Tab 0 Page 2 Row 0 (片源) goes back to what 自动 picks
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) }
+        c.resetRow(0)
         assertEquals(StereoSourceFormat.VR360, c.effectiveSourceFormat)
     }
 
@@ -178,7 +186,8 @@ class ImmersivePaletteTest {
         val store = MapPrefsStore()
         val key = PaletteStore.videoKey("local", "vr-trip", null)
         val c = PaletteController(initialVideo = PaletteStore.readVideoOverrides(store, key))
-        c.selectChip(1, StereoSourceFormat.VR180.ordinal)
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) } // Flat Tab 0 Page 2: Row 0 = 片源
+        c.selectChip(0, StereoSourceFormat.VR180.ordinal)
         c.selectChip(2, ImmersiveLayout.OU.ordinal)
         PaletteStore.saveVideoOverrides(store, key, c.video)
 

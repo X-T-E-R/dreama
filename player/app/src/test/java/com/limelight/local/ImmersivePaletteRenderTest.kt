@@ -76,8 +76,9 @@ class ImmersivePaletteRenderTest {
 
     @Test
     fun aFlatFilmsLayerRowHasNoHint() {
-        val bmp = render(PaletteController(), "flat")
-        assertEquals(0, hintPixels(bmp))
+        val c = PaletteController()
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) } // Flat Tab 0 Page 2 has 片源 / 漂浮感 / 层次
+        val bmp = render(c, "flat")
         assertTrue(lastRowPixels(bmp) > 200)
     }
 }

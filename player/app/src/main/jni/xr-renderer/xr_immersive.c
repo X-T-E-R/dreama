@@ -92,6 +92,10 @@ float screenHOverW(const XrCtx* ctx) {
     if (immersiveActive(ctx)) {
         return 9.0f / 16.0f;
     }
+    int overrideMilli = atomic_load_explicit(&ctx->aspectRatioOverrideMilli, memory_order_relaxed);
+    if (overrideMilli >= 500 && overrideMilli <= 4000) {
+        return 1000.0f / (float)overrideMilli;
+    }
     return paletteVideoHeightOverWidth(ctx->videoWidth, ctx->videoHeight,
                                        ctx->stereoSourceFormat);
 }
@@ -724,6 +728,7 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     // (immersiveDimEncodedScale), 1 for none
     "uniform float u_dim;\n"
     GRADE_GLSL
+    HDR_TONEMAP_GLSL
     "out vec4 fragColor;\n"
     "const float PI = 3.14159265358979;\n"
     "vec3 tap(vec2 uv) {\n"
@@ -762,6 +767,7 @@ static const char* const IMMERSIVE_FRAGMENT_SRC =
     "    else {\n"
     "        c = tap(uv);\n"
     "    }\n"
+    "    c = hdrTonemap(c);\n"
     "    if (u_gradeOn > 0.5) {\n"
     "        c = grade(c);\n"
     "    }\n"
@@ -830,9 +836,13 @@ static int initMesh(XrCtx* ctx) {
         im->meshWrap = glGetUniformLocation(p, "u_wrap");
         im->meshGradeOn = glGetUniformLocation(p, "u_gradeOn");
         im->meshGrade = glGetUniformLocation(p, "u_grade");
+        im->meshHdrTransfer = glGetUniformLocation(p, "u_hdrTransfer");
         im->meshDim = glGetUniformLocation(p, "u_dim");
         glUseProgram(p);
         glUniform1i(glGetUniformLocation(p, "u_texture"), 0);
+        if (im->meshHdrTransfer >= 0) {
+            glUniform1i(im->meshHdrTransfer, VIDEO_HDR_TRANSFER_SDR);
+        }
         glUniform1f(im->meshDim, 1.0f);
         glUseProgram(0);
     }
@@ -963,6 +973,10 @@ int immersiveRender(XrCtx* ctx, const float* texMatrix, int eyeSwap) {
     glUniform1f(im->meshHalfSpan, immersiveHalfSpan(im->projection));
     glUniform1f(im->meshWrap, im->projection == IMMERSIVE_PROJ_360 ? 1.0f : 0.0f);
     setGradeUniforms(ctx, im->meshGradeOn, im->meshGrade, ctx->gradeOn);
+    if (im->meshHdrTransfer >= 0) {
+        glUniform1i(im->meshHdrTransfer,
+                    atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed));
+    }
     // Dimmed here rather than by a quad over it: the same light as the quad
     // gives the compositor's sphere, faded smoothly whatever the runtime
     // offers, at no layer's cost

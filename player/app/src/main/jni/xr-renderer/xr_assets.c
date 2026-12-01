@@ -326,8 +326,19 @@ static void buildHandleArt(XrCtx* ctx) {
     // Static premultiplied dark translucent backdrop for "调暗" passthrough dimming
     unsigned char* dimmer = calloc((size_t)DIMMER_TEX * DIMMER_TEX * 4, 1);
     if (dimmer != NULL) {
-        for (int i = 0; i < DIMMER_TEX * DIMMER_TEX; i++) {
-            dimmer[i * 4 + 3] = DIMMER_ALPHA_BYTE;
+        // Soft radial passthrough vignette: alpha scales cleanly from 0.80 at center
+        // to 1.0 at periphery, then modulated continuously [0..1] via colorScale.
+        const float half = (float)(DIMMER_TEX - 1) * 0.5f;
+        for (int y = 0; y < DIMMER_TEX; y++) {
+            for (int x = 0; x < DIMMER_TEX; x++) {
+                float dx = ((float)x - half) / half;
+                float dy = ((float)y - half) / half;
+                float r = sqrtf(dx * dx + dy * dy);
+                if (r > 1.0f) r = 1.0f;
+                float vig = 0.80f + 0.20f * (r * r);
+                int idx = (y * DIMMER_TEX + x) * 4;
+                dimmer[idx + 3] = (unsigned char)roundf(vig * 255.0f);
+            }
         }
         ctx->dimmerArtReady = uploadArt(ctx, ctx->dimmerSwapchain, ctx->dimmerImages,
                                         dimmer, DIMMER_TEX, DIMMER_TEX);
@@ -964,7 +975,13 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadToast(JNIEnv* env, jobje
                                                               jlong handle, jobject sheet,
                                                               jint kind, jint arg) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
-    if (ctx == NULL || sheet == NULL) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (sheet == NULL) {
+        if (kind < 0 || (kind == TOAST_TEXT && arg < 0)) {
+            noticePush(&ctx->notices, -1, 0);
+        }
         return;
     }
     int prevKind = ctx->toastDrawnKind;
@@ -1110,6 +1127,9 @@ int roomStyleForCell(int cell) {
     if (cell == ENV_CELL_SYNTHWAVE) {
         return ROOM_STYLE_SYNTHWAVE;
     }
+    if (cell == ENV_CELL_MOONLIT_LAKE) {
+        return ROOM_STYLE_MOONLIT_LAKE;
+    }
     return 0;
 }
 
@@ -1143,6 +1163,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetEnvironment(JNIEnv* env, jo
         ctx->roomWantedSinceNs = now;
     }
     ctx->roomStyle = style;
+    atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
     if (choice != ctx->loggedChoice) {
         ctx->loggedChoice = choice;
         LOGEV("environment %d, room %d", choice, roomEffective(ctx));

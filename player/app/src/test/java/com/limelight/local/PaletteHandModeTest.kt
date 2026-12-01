@@ -47,7 +47,7 @@ class PaletteHandModeTest {
         val c = PaletteController()
         c.syncControllerLook(modelOn, hands)
         c.selectTab(screen)
-        c.stepPage(-1)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { c.stepPage(-1) }
         assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
         return c
     }
@@ -112,19 +112,23 @@ class PaletteHandModeTest {
         val top = frame(c, pageStep = 1)
         assertFalse(top.changed)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, top.hapticKind)
-        // Down: the hand-mode page, then the limit
-        assertTrue(frame(c, pageStep = -1).changed)
+        // Down through Screen pages (0 -> 1 -> 2 -> 3=HAND_MODE), then the limit
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) {
+            assertTrue(frame(c, pageStep = -1).changed)
+        }
         assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
         val bottom = frame(c, pageStep = -1)
         assertFalse(bottom.changed)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, bottom.hapticKind)
-        assertTrue(frame(c, pageStep = 1).changed)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) {
+            assertTrue(frame(c, pageStep = 1).changed)
+        }
         assertEquals(0, c.screenPage)
 
-        // "‹ 返回" on row 3 goes back to the first page
-        c.stepPage(-1)
+        // "‹ 返回" on row 3 goes back directly to the first page
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { c.stepPage(-1) }
         assertEquals(PaletteHover.Row(index = 3), c.hitTest(512f, row3Y))
-        assertFalse(c.isRowAdjustable(screen, 1, 3))
+        assertFalse(c.isRowAdjustable(screen, PaletteController.SCREEN_PAGE_HAND_MODE, 3))
         val back = frame(c, 512f, row3Y, click = 1)
         assertTrue(back.changed)
         assertEquals(0, c.screenPage)
@@ -137,33 +141,36 @@ class PaletteHandModeTest {
         assertEquals(0, c.screenPage)
         c.stepPage(-1)
         c.showQualityRow()
-        // Not a plugin palette: nothing happens; the page stays
-        assertEquals(screen, c.activeTab)
+        // Unified 画质音字 tab opens Page 0 for every source (including local/SMB/WebDAV)
+        assertEquals(XrShared.PALETTE_TAB_SUBTITLE, c.activeTab)
+        assertEquals(0, c.subtitlePage)
+        assertEquals(0, c.screenPage)
     }
 
     @Test
     fun thePageHasOneAdjustableChipRowAndTheFirstPageIsUnchanged() {
         val c = onHandModePage()
-        assertTrue(c.isRowAdjustable(screen, 1, 0))
-        assertFalse(c.isRowAdjustable(screen, 1, 1))
-        assertFalse(c.isRowAdjustable(screen, 1, 2))
-        assertEquals(PaletteController.RowControlKind.CHIPS, c.rowKind(screen, 1, 0))
-        assertEquals(2, c.chipCount(screen, 1, 0))
+        val handPage = PaletteController.SCREEN_PAGE_HAND_MODE
+        assertTrue(c.isRowAdjustable(screen, handPage, 0))
+        assertFalse(c.isRowAdjustable(screen, handPage, 1))
+        assertFalse(c.isRowAdjustable(screen, handPage, 2))
+        assertEquals(PaletteController.RowControlKind.CHIPS, c.rowKind(screen, handPage, 0))
+        assertEquals(2, c.chipCount(screen, handPage, 0))
         // Native: only row 0 is adjustable and nothing is a slider on this page
         assertEquals(0x001, c.nativeRowMask())
         // Hands drawn: no reset; the controller: reset back to hands
-        assertFalse(c.isRowResetVisible(screen, 1, 0))
+        assertFalse(c.isRowResetVisible(screen, handPage, 0))
         c.syncControllerLook(modelOn = true, hands = false)
-        assertTrue(c.isRowResetVisible(screen, 1, 0))
+        assertTrue(c.isRowResetVisible(screen, handPage, 0))
         c.syncControllerLook(modelOn = false, hands = true)
-        assertTrue(c.isRowResetVisible(screen, 1, 0))
+        assertTrue(c.isRowResetVisible(screen, handPage, 0))
 
         // The first page keeps its four rows and their kinds
         assertEquals(PaletteController.RowControlKind.SLIDER, c.rowKind(screen, 0, 0))
         assertEquals(PaletteController.RowControlKind.FLOAT_SLIDER, c.rowKind(screen, 0, 1))
         assertEquals(PaletteController.RowControlKind.SLIDER, c.rowKind(screen, 0, 2))
         assertEquals(PaletteController.RowControlKind.CHIPS, c.rowKind(screen, 0, 3))
-        assertEquals(4, c.chipCount(screen, 0, 3))
+        assertEquals(6, c.chipCount(screen, 0, 3))
 
         // The chips under the ray: 开 on the left, 关 on the right
         assertEquals(PaletteHover.Row(index = 0, chipIndex = 0), c.hitTest(onChipX, row0Y))
@@ -266,7 +273,7 @@ class PaletteHandModeTest {
         assertFalse(c.stepRow(3, 1).changed)
         assertEquals(env, c.global.environment)
         // And on the first page the environment's chips still choose the environment
-        c.stepPage(1)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { c.stepPage(1) }
         assertTrue(c.selectChip(3, 2).environmentChanged)
         assertFalse(c.selectChip(0, 0).handModeChanged)
     }

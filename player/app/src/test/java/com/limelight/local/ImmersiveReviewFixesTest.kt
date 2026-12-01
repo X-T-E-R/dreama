@@ -78,12 +78,14 @@ class ImmersiveReviewFixesTest {
         assertTrue(c.isRowResetVisible(tab3d, 0, 3))
         c.selectChip(1, StereoSourceFormat.SBS.ordinal)
         assertFalse(c.immersiveActive)
-        assertEquals(4, c.chipCount(tab3d, 0, 3))
-        assertFalse(c.isRowResetVisible(tab3d, 0, 3))
-        c.selectChip(3, DepthLayerLevel.MEDIUM.ordinal)
+        // Flat Tab 0 Page 2 Row 2 is 层次 (4 chips), completely decoupled from immersiveOwnPass
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) }
+        assertEquals(4, c.chipCount(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 2))
+        assertFalse(c.isRowResetVisible(tab3d, PaletteController.TAB3D_PAGE_SOURCE, 2))
+        c.selectChip(2, DepthLayerLevel.MEDIUM.ordinal)
         assertEquals(DepthLayerLevel.MEDIUM, c.global.depthLayer)
         assertTrue(c.global.immersiveOwnPass)
-        c.resetRow(3)
+        c.resetRow(2)
         assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
         assertTrue(c.global.immersiveOwnPass)
     }

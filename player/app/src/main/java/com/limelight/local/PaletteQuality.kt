@@ -5,57 +5,52 @@ import java.text.BreakIterator
 import java.util.Locale
 
 /**
- * Row layout of the palette's 字幕音轨 tab.
- *
- * Local and other non-plugin playback keeps the original two pages. Plugin playback
- * adds a 清晰度 row, so the tab grows to three pages, the same shape as the danmaku
- * tab (main page → 更多 → split nav → last page):
+ * Row layout of the palette's 画质音字 tab (unified across plugin, local, SMB, and WebDAV).
  *
  * ```
- *            row 0        row 1        row 2        row 3
- * legacy P0  字幕         音轨         字号/缩放    字幕位置 (+ 更多 footer)
- * legacy P1  背景         偏移         画面内高度   ‹ 返回
- *
- * plugin P0  字幕         音轨         清晰度       更多：字号 · 位置 · 背景 ›
- * plugin P1  字号/缩放    字幕位置     背景         ‹ 返回 │ 偏移 · 高度 ›
- * plugin P2  偏移         画面内高度   (empty)      ‹ 返回
+ *        row 0        row 1        row 2           row 3
+ * P0     清晰度       播放音量     倍速 · 循环     音轨与字幕 ›
+ * P1     字幕         音轨         字号/缩放       ‹ 返回画质 │ 位置 · 背景 · 偏移 ›
+ * P2     字幕位置     背景         偏移            ‹ 返回音字 │ 画面内高度 ›
+ * P3     画面内高度   (empty)      (empty)         ‹ 返回样式
  * ```
  *
- * Every subtitle-tab branch in [PaletteController] works on a *slot*: the legacy
- * `page * 4 + row` index (0..7) for rows that exist in the legacy layout, or one of
- * the extra slots below. Legacy behaviour is untouched because the legacy layout maps
- * every visible (page, row) to itself.
+ * Slots 0..6 map directly to the subtitle/audio controls so existing per-slot handlers
+ * stay unified; slots >= [EXTRA_BASE] handle quality, volume, speed/loop, and page nav.
  */
 internal object SubtitleTabLayout {
     const val LEGACY_BACK = 7
     const val EXTRA_BASE = 8
     const val QUALITY = 8
-    const val NAV_MORE = 9
-    const val NAV_SPLIT = 10
-    const val NAV_BACK = 11
-    const val EMPTY = 12
+    const val VOLUME = 9
+    const val SPEED_LOOP = 10
+    const val NAV_TO_TRACKS = 11
+    const val NAV_SPLIT_P1 = 12
+    const val NAV_SPLIT_P2 = 13
+    const val NAV_BACK_P3 = 14
+    const val EMPTY = 15
 
-    private val PLUGIN = intArrayOf(
-        0, 1, QUALITY, NAV_MORE,
-        2, 3, 4, NAV_SPLIT,
-        5, 6, EMPTY, NAV_BACK,
+    // Compatibility aliases
+    const val NAV_MORE = NAV_TO_TRACKS
+    const val NAV_SPLIT = NAV_SPLIT_P1
+    const val NAV_BACK = NAV_BACK_P3
+
+    private val UNIFIED = intArrayOf(
+        QUALITY, VOLUME, SPEED_LOOP, NAV_TO_TRACKS,
+        0, 1, 2, NAV_SPLIT_P1,
+        3, 4, 5, NAV_SPLIT_P2,
+        6, EMPTY, EMPTY, NAV_BACK_P3,
     )
 
-    fun pageCount(qualityLayout: Boolean): Int = if (qualityLayout) 3 else 2
+    fun pageCount(qualityLayout: Boolean): Int = 4
 
     fun slot(qualityLayout: Boolean, page: Int, row: Int): Int {
-        if (row !in 0..3) return EMPTY
-        if (!qualityLayout) return when (page) {
-            0 -> row
-            1 -> 4 + row
-            else -> EMPTY
-        }
-        if (page !in 0..2) return EMPTY
-        return PLUGIN[page * 4 + row]
+        if (row !in 0..3 || page !in 0..3) return EMPTY
+        return UNIFIED[page * 4 + row]
     }
 
-    /** Row that shows the 字幕没加载出来 / 重试 state on page 0. */
-    fun failedRow(qualityLayout: Boolean): Int = if (qualityLayout) 3 else 2
+    /** Row that shows the 字幕没加载出来 / 重试 state on page 1. */
+    fun failedRow(qualityLayout: Boolean): Int = 2
 }
 
 /** One entry of the 清晰度 row, already cleaned up for display. */

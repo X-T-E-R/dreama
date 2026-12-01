@@ -37,6 +37,10 @@ const char* const FRAGMENT_SRC =
     "uniform float u_dispTexels;\n"
     "uniform float u_lowResWidth;\n"
     "uniform float u_frameWidth;\n"
+    "uniform float u_frameHeight;\n"
+    // Qualcomm Snapdragon Game Super Resolution v1 (BSD-3-Clause) toggle:
+    // 1.0 enables 12-tap edge-directed single-pass upscaling with VR anti-flicker clamp.
+    "uniform float u_sgsrOn;\n"
     // How far inside the frame the shifted sample is held, in frame uv. Half a
     // texel as shipped; -1 is a whole frame outside, which no shift reaches.
     "uniform float u_srcInset;\n"
@@ -51,8 +55,15 @@ const char* const FRAGMENT_SRC =
     // upsampled texture (0). Pixels outside u_crop stay at zero disparity.
     "uniform vec4 u_crop;\n"
     "uniform float u_depthCropped;\n"
+    "uniform float u_edgeFeather;\n"
     GRADE_GLSL
+    HDR_TONEMAP_GLSL
     "out vec4 fragColor;\n"
+    "float passthroughFeather(vec2 uv) {\n"
+    "    if (u_edgeFeather <= 0.0001) return 1.0;\n"
+    "    vec2 d = min(uv, 1.0 - uv);\n"
+    "    return smoothstep(0.0, u_edgeFeather, d.x) * smoothstep(0.0, u_edgeFeather, d.y);\n"
+    "}\n"
     // The depth here is a quarter of the frame wide, so a texel of it spans
     // four pixels, and a bilinear read joins texels with straight segments.
     // Across a depth step the shift then changes inside a single texel, and a
@@ -111,11 +122,104 @@ const char* const FRAGMENT_SRC =
     "    }\n"
     "    return depthAtCubic(x);\n"
     "}\n"
+    // Qualcomm Snapdragon Game Super Resolution v1 (BSD-3-Clause, UseEdgeDirection).
+    // Adapted from SnapdragonGameStudios/snapdragon-gsr for GL_OES_EGL_image_external_essl3
+    // + sampler2D dual compilation: explicit clamped texel-center fetches replace
+    // textureGather (unsupported on samplerExternalOES) while preserving exact 12-tap
+    // diamond coordinates, flat-region early exit (edgeVote <= 8/255), directional
+    // fastLanczos2 weights, and +-23/255 VR anti-flicker luma clamp.
+    "float sgsrFastLanczos2(float x) {\n"
+    "    float wA = x - 4.0;\n"
+    "    float wB = x * wA - wA;\n"
+    "    wA *= wA;\n"
+    "    return wB * wA;\n"
+    "}\n"
+    "vec2 sgsrWeightY(float dx, float dy, float c, vec3 data) {\n"
+    "    float std = data.x;\n"
+    "    vec2 dir = data.yz;\n"
+    "    float edgeDis = (dx * dir.y) + (dy * dir.x);\n"
+    "    float x = ((dx * dx) + (dy * dy)) + ((edgeDis * edgeDis) * ((clamp((c * c) * std, 0.0, 1.0) * 0.7) - 1.0));\n"
+    "    float w = sgsrFastLanczos2(x);\n"
+    "    return vec2(w, w * c);\n"
+    "}\n"
+    "vec2 sgsrEdgeDirection(vec4 left, vec4 right) {\n"
+    "    float RxLz = right.x - left.z;\n"
+    "    float RwLy = right.w - left.y;\n"
+    "    vec2 delta = vec2(RxLz + RwLy, RxLz - RwLy);\n"
+    "    float lengthInv = inversesqrt((delta.x * delta.x + 3.075740e-05) + (delta.y * delta.y));\n"
+    "    return delta * lengthInv;\n"
+    "}\n"
+    "float sgsrLuma(vec2 uv) {\n"
+    "    return texture(u_texture, (u_texmatrix * vec4(uv, 0.0, 1.0)).xy).g;\n"
+    "}\n"
+    "vec4 sampleSgsrColor(vec2 uv, vec2 uvMin, vec2 uvMax) {\n"
+    "    vec4 color = texture(u_texture, (u_texmatrix * vec4(uv, 0.0, 1.0)).xy);\n"
+    "    if (u_sgsrOn < 0.5) {\n"
+    "        return vec4(color.rgb, 1.0);\n"
+    "    }\n"
+    "    vec2 vpSize = vec2(max(u_frameWidth, 1.0), max(u_frameHeight, 1.0));\n"
+    "    vec2 invVp = 1.0 / vpSize;\n"
+    "    vec2 imgCoord = uv * vpSize + vec2(-0.5, 0.5);\n"
+    "    vec2 imgCoordPixel = floor(imgCoord);\n"
+    "    vec2 pl = imgCoord - imgCoordPixel;\n"
+    "    float ly = sgsrLuma(clamp((imgCoordPixel + vec2(0.5,  0.5)) * invVp, uvMin, uvMax));\n"
+    "    float lz = sgsrLuma(clamp((imgCoordPixel + vec2(0.5, -0.5)) * invVp, uvMin, uvMax));\n"
+    "    float edgeVote = abs(lz - ly) + abs(color.g - ly) + abs(color.g - lz);\n"
+    "    if (edgeVote <= 8.0 / 255.0) {\n"
+    "        return vec4(color.rgb, 1.0);\n"
+    "    }\n"
+    "    float lx  = sgsrLuma(clamp((imgCoordPixel + vec2(-0.5,  0.5)) * invVp, uvMin, uvMax));\n"
+    "    float lw  = sgsrLuma(clamp((imgCoordPixel + vec2(-0.5, -0.5)) * invVp, uvMin, uvMax));\n"
+    "    float rx  = sgsrLuma(clamp((imgCoordPixel + vec2( 1.5,  0.5)) * invVp, uvMin, uvMax));\n"
+    "    float ry  = sgsrLuma(clamp((imgCoordPixel + vec2( 2.5,  0.5)) * invVp, uvMin, uvMax));\n"
+    "    float rz  = sgsrLuma(clamp((imgCoordPixel + vec2( 2.5, -0.5)) * invVp, uvMin, uvMax));\n"
+    "    float rw  = sgsrLuma(clamp((imgCoordPixel + vec2( 1.5, -0.5)) * invVp, uvMin, uvMax));\n"
+    "    float udx = sgsrLuma(clamp((imgCoordPixel + vec2( 0.5, -1.5)) * invVp, uvMin, uvMax));\n"
+    "    float udy = sgsrLuma(clamp((imgCoordPixel + vec2( 1.5, -1.5)) * invVp, uvMin, uvMax));\n"
+    "    float udz = sgsrLuma(clamp((imgCoordPixel + vec2( 1.5,  1.5)) * invVp, uvMin, uvMax));\n"
+    "    float udw = sgsrLuma(clamp((imgCoordPixel + vec2( 0.5,  1.5)) * invVp, uvMin, uvMax));\n"
+    "    vec4 left = vec4(lx, ly, lz, lw);\n"
+    "    vec4 right = vec4(rx, ry, rz, rw);\n"
+    "    vec4 upDown = vec4(udx, udy, udz, udw);\n"
+    "    float mean = (left.y + left.z + right.x + right.w) * 0.25;\n"
+    "    left -= vec4(mean);\n"
+    "    right -= vec4(mean);\n"
+    "    upDown -= vec4(mean);\n"
+    "    float centerY = color.g - mean;\n"
+    "    float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w)\n"
+    "              + abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w)\n"
+    "              + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);\n"
+    "    float sumMean = 1.014185e+01 / max(sum, 1e-5);\n"
+    "    float std = sumMean * sumMean;\n"
+    "    vec3 data = vec3(std, sgsrEdgeDirection(left, right));\n"
+    "    vec2 aWY = sgsrWeightY(pl.x, pl.y + 1.0, upDown.x, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 1.0, pl.y + 1.0, upDown.y, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 1.0, pl.y - 2.0, upDown.z, data);\n"
+    "    aWY += sgsrWeightY(pl.x, pl.y - 2.0, upDown.w, data);\n"
+    "    aWY += sgsrWeightY(pl.x + 1.0, pl.y - 1.0, left.x, data);\n"
+    "    aWY += sgsrWeightY(pl.x, pl.y - 1.0, left.y, data);\n"
+    "    aWY += sgsrWeightY(pl.x, pl.y, left.z, data);\n"
+    "    aWY += sgsrWeightY(pl.x + 1.0, pl.y, left.w, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 1.0, pl.y - 1.0, right.x, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 2.0, pl.y - 1.0, right.y, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 2.0, pl.y, right.z, data);\n"
+    "    aWY += sgsrWeightY(pl.x - 1.0, pl.y, right.w, data);\n"
+    "    float finalY = abs(aWY.x) > 1e-6 ? (aWY.y / aWY.x) : centerY;\n"
+    "    float maxY = max(max(left.y, left.z), max(right.x, right.w));\n"
+    "    float minY = min(min(left.y, left.z), min(right.x, right.w));\n"
+    "    float deltaY = clamp(2.0 * finalY, minY, maxY) - centerY;\n"
+    "    deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);\n"
+    "    return vec4(clamp(color.rgb + vec3(deltaY), 0.0, 1.0), 1.0);\n"
+    "}\n"
     // Horizontal 4-tap Catmull-Rom read along the warped scanline with per-channel
     // anti-ringing clamp to the two nearest texels [min(c1, c2), max(c1, c2)].
     // At integer shifts f == 0, w = (0, 1, 0, 0) so the texel is reproduced exactly.
     // All four tap X coordinates are clamped to [cLo, cHi] so bars are never read.
-    "vec4 sampleWarpColor(vec2 uv, float cLo, float cHi) {\n"
+    // When SGSR v1 is active, routes through 2D 12-tap edge-directed SGSR instead.
+    "vec4 sampleWarpColor(vec2 uv, float cLo, float cHi, float yLo, float yHi) {\n"
+    "    if (u_sgsrOn > 0.5) {\n"
+    "        return sampleSgsrColor(uv, vec2(cLo, yLo), vec2(cHi, yHi));\n"
+    "    }\n"
     "    if (u_warpCubic < 0.5) {\n"
     "        return texture(u_texture, (u_texmatrix * vec4(uv, 0.0, 1.0)).xy);\n"
     "    }\n"
@@ -170,22 +274,36 @@ const char* const FRAGMENT_SRC =
     "        return;\n"
     "    }\n"
     "    vec2 tc = v_plain;\n"
+    "    float insetX = 0.5 / max(u_frameWidth, 1.0);\n"
+    "    float insetY = 0.5 / max(u_frameHeight, 1.0);\n"
     "    if (u_sourceFormat > 0.5 && u_sourceFormat < 1.5) {\n"
-    "        tc.x = tc.x * 0.5 + (u_eyeIndex > 0.5 ? 0.5 : 0.0);\n"
-    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        float halfLo = u_eyeIndex > 0.5 ? 0.5 : 0.0;\n"
+    "        tc.x = tc.x * 0.5 + halfLo;\n"
+    "        vec2 sbsMin = vec2(halfLo + insetX, insetY);\n"
+    "        vec2 sbsMax = vec2(halfLo + 0.5 - insetX, 1.0 - insetY);\n"
+    "        fragColor = sampleSgsrColor(tc, sbsMin, sbsMax);\n"
+    "        fragColor.rgb = hdrTonemap(fragColor.rgb);\n"
     "        if (u_gradeOn > 0.5) {\n"
     "            fragColor.rgb = grade(fragColor.rgb);\n"
     "        }\n"
-    "        fragColor.rgb *= u_tint;\n"
+    "        float pf = passthroughFeather(v_plain);\n"
+    "        fragColor.rgb *= u_tint * pf;\n"
+    "        fragColor.a = pf;\n"
     "        return;\n"
     "    }\n"
     "    if (u_sourceFormat >= 1.5) {\n"
-    "        tc.y = tc.y * 0.5 + (u_eyeIndex < 0.5 ? 0.5 : 0.0);\n"
-    "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        float halfLo = u_eyeIndex < 0.5 ? 0.5 : 0.0;\n"
+    "        tc.y = tc.y * 0.5 + halfLo;\n"
+    "        vec2 ouMin = vec2(insetX, halfLo + insetY);\n"
+    "        vec2 ouMax = vec2(1.0 - insetX, halfLo + 0.5 - insetY);\n"
+    "        fragColor = sampleSgsrColor(tc, ouMin, ouMax);\n"
+    "        fragColor.rgb = hdrTonemap(fragColor.rgb);\n"
     "        if (u_gradeOn > 0.5) {\n"
     "            fragColor.rgb = grade(fragColor.rgb);\n"
     "        }\n"
-    "        fragColor.rgb *= u_tint;\n"
+    "        float pf = passthroughFeather(v_plain);\n"
+    "        fragColor.rgb *= u_tint * pf;\n"
+    "        fragColor.a = pf;\n"
     "        return;\n"
     "    }\n"
     "    if (inBar) {\n"
@@ -195,10 +313,13 @@ const char* const FRAGMENT_SRC =
     "            return;\n"
     "        }\n"
     "        fragColor = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy);\n"
+    "        fragColor.rgb = hdrTonemap(fragColor.rgb);\n"
     "        if (u_gradeOn > 0.5) {\n"
     "            fragColor.rgb = grade(fragColor.rgb);\n"
     "        }\n"
-    "        fragColor.rgb *= u_tint;\n"
+    "        float pf = passthroughFeather(v_plain);\n"
+    "        fragColor.rgb *= u_tint * pf;\n"
+    "        fragColor.a = pf;\n"
     "        return;\n"
     "    }\n"
     // A pixel near a side edge whose shift points outward has nothing in the
@@ -255,14 +376,19 @@ const char* const FRAGMENT_SRC =
     // picture, the sample stays on the picture and never pulls in black bars.
     "    float clampLo = u_srcInset >= 0.0 ? cMin.x + u_srcInset : u_srcInset;\n"
     "    float clampHi = u_srcInset >= 0.0 ? cMax.x - u_srcInset : 1.0 - u_srcInset;\n"
+    "    float clampYLo = clamp(cMin.y + insetY, 0.0, 1.0);\n"
+    "    float clampYHi = clamp(cMax.y - insetY, clampYLo, 1.0);\n"
     "    tc.x = clamp(tc.x, clampLo, clampHi);\n"
-    "    fragColor = sampleWarpColor(tc, clampLo, clampHi);\n"
+    "    fragColor = sampleWarpColor(tc, clampLo, clampHi, clampYLo, clampYHi);\n"
+    "    fragColor.rgb = hdrTonemap(fragColor.rgb);\n"
     // On the colour alone, after the shift, so where things sit in each eye
     // is the same graded or not
     "    if (u_gradeOn > 0.5) {\n"
     "        fragColor.rgb = grade(fragColor.rgb);\n"
     "    }\n"
-    "    fragColor.rgb *= u_tint;\n"
+    "    float pf = passthroughFeather(v_plain);\n"
+    "    fragColor.rgb *= u_tint * pf;\n"
+    "    fragColor.a = pf;\n"
     "}\n";
 
 // Joint bilateral upsample of the depth map. The model output is a few
@@ -444,6 +570,7 @@ const char* const DOWNSCALE_FRAGMENT_SRC =
     "uniform mat4 u_texmatrix;\n"
     "uniform vec2 u_texel;\n"
     "uniform vec4 u_crop;\n"
+    HDR_TONEMAP_GLSL
     "out vec4 fragColor;\n"
     "void main() {\n"
     "    vec2 cMin = u_crop.xy;\n"
@@ -454,14 +581,16 @@ const char* const DOWNSCALE_FRAGMENT_SRC =
     "        for (int x = 0; x < 4; x++) {\n"
     "            vec2 off = (vec2(float(x), float(y)) - 1.5) * (0.25 * u_texel) * u_crop.zw;\n"
     "            vec2 tc = clamp(base + off, cMin, cMax);\n"
-    "            sum += texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb;\n"
+    "            vec3 c = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb;\n"
+    "            sum += hdrTonemap(c);\n"
     "        }\n"
     "    }\n"
     "    fragColor = vec4(sum * (1.0 / 16.0), 1.0);\n"
     "}\n";
 
 // Copies the decoded OES frame (with SurfaceTexture transform baked in) into a
-// GL_TEXTURE_2D slot in the delayed-presentation ring.
+// GL_TEXTURE_2D slot in the delayed-presentation ring, applying ingestion-stage
+// PQ/HLG -> sRGB tone mapping before 8-bit GL_RGBA8 quantization.
 const char* const COPY_OES_FRAGMENT_SRC =
     "#version 300 es\n"
     "#extension GL_OES_EGL_image_external_essl3 : require\n"
@@ -469,9 +598,11 @@ const char* const COPY_OES_FRAGMENT_SRC =
     "in vec2 v_plain;\n"
     "uniform samplerExternalOES u_texture;\n"
     "uniform mat4 u_texmatrix;\n"
+    HDR_TONEMAP_GLSL
     "out vec4 fragColor;\n"
     "void main() {\n"
-    "    fragColor = texture(u_texture, (u_texmatrix * vec4(v_plain, 0.0, 1.0)).xy);\n"
+    "    vec4 src = texture(u_texture, (u_texmatrix * vec4(v_plain, 0.0, 1.0)).xy);\n"
+    "    fragColor = vec4(hdrTonemap(src.rgb), 1.0);\n"
     "}\n";
 
 // Linearly blends two neighbouring depth maps (guide + depth) for 50/60 fps
@@ -706,6 +837,7 @@ const char* const AMBI_FRAGMENT_SRC =
     "uniform mat4 u_texmatrix;\n"
     "uniform vec4 u_crop;\n"
     GRADE_GLSL
+    HDR_TONEMAP_GLSL
     "out vec4 fragColor;\n"
     "void main() {\n"
     "    vec2 base = u_crop.xy + v_plain * u_crop.zw;\n"
@@ -716,7 +848,7 @@ const char* const AMBI_FRAGMENT_SRC =
     // instead of reaching back over the bar
     "            vec2 off = (vec2(float(x), float(y)) - 1.5) * (0.25 / 32.0) * u_crop.zw;\n"
     "            vec2 tc = base + off;\n"
-    "            vec3 c = texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb;\n"
+    "            vec3 c = hdrTonemap(texture(u_texture, (u_texmatrix * vec4(tc, 0.0, 1.0)).xy).rgb);\n"
     "            if (u_gradeOn > 0.5) {\n"
     "                c = grade(c);\n"
     "            }\n"
@@ -921,11 +1053,11 @@ const char* const GLOW_FRAGMENT_SRC =
     "    fragColor = vec4(color * a, a);\n"
     "}\n";
 
-// The 3d room. The light the picture throws is worked out per vertex: the only
-// thing that changes frame to frame is how much of the screen's light lands on
-// each of them. All the fragment side does is pick between the part's vertex
-// colour and the atlas it is textured with, which is what keeps a full screen
-// projection layer affordable.
+// The 3d room & procedural Moonlit Lake environment. Passes world position,
+// spill weight, and surface kind (0 = baked room, 1 = water reflection, 2 = sky)
+// to the fragment shader so left/right walls, ceiling, and raked floor receive
+// spatially-resolved 4-zone directional screen bounce GI and Moonlit Lake
+// renders live water reflections + starry midnight sky.
 const char* const ROOM_VERTEX_SRC =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -933,44 +1065,91 @@ const char* const ROOM_VERTEX_SRC =
     "in vec3 a_color;\n"
     "in float a_spill;\n"
     "in vec2 a_uv;\n"
+    "in float a_surfaceKind;\n"
     "uniform mat4 u_viewproj;\n"
-    "uniform sampler2D u_ambi;\n"
-    "uniform float u_spillGain;\n"
+    "out vec3 v_worldPos;\n"
     "out vec3 v_color;\n"
-    "out vec3 v_wash;\n"
+    "out float v_spill;\n"
     "out vec2 v_uv;\n"
+    "out float v_surfaceKind;\n"
     "void main() {\n"
-    // Five taps over the frame's colour texture, centre and the middle of each
-    // edge. A wash of light on a wall carries no more detail than that.
-    "    vec3 lit = texture(u_ambi, vec2(0.5, 0.5)).rgb;\n"
-    "    lit += texture(u_ambi, vec2(0.15, 0.5)).rgb;\n"
-    "    lit += texture(u_ambi, vec2(0.85, 0.5)).rgb;\n"
-    "    lit += texture(u_ambi, vec2(0.5, 0.15)).rgb;\n"
-    "    lit += texture(u_ambi, vec2(0.5, 0.85)).rgb;\n"
-    "    vec3 wash = lit * 0.2;\n"
+    "    v_worldPos = a_position;\n"
     "    v_color = a_color;\n"
-    "    v_wash = wash * (a_spill * u_spillGain);\n"
+    "    v_spill = a_spill;\n"
     "    v_uv = a_uv;\n"
+    "    v_surfaceKind = a_surfaceKind;\n"
     "    gl_Position = u_viewproj * vec4(a_position, 1.0);\n"
     "}\n";
 
 const char* const ROOM_FRAGMENT_SRC =
     "#version 300 es\n"
-    "precision mediump float;\n"
+    "precision highp float;\n"
+    "in vec3 v_worldPos;\n"
     "in vec3 v_color;\n"
-    "in vec3 v_wash;\n"
+    "in float v_spill;\n"
     "in vec2 v_uv;\n"
+    "in float v_surfaceKind;\n"
+    "uniform sampler2D u_ambi;\n"
     "uniform sampler2D u_room;\n"
+    "uniform float u_spillGain;\n"
     "uniform float u_texMix;\n"
     "uniform float u_dim;\n"
+    "uniform vec4 u_screenBounds;\n"
+    "uniform float u_houseWarmth;\n"
+    "uniform float u_time;\n"
     "out vec4 fragColor;\n"
+    "float starHash(vec2 p) {\n"
+    "    vec3 p3 = fract(vec3(p.xyx) * 0.1031);\n"
+    "    p3 += dot(p3, p3.yzx + 33.33);\n"
+    "    return fract((p3.x + p3.y) * p3.z);\n"
+    "}\n"
     "void main() {\n"
-    // A part painted from its vertex colours is at mix 0 and a textured one at
-    // 1. The sample happens either way, so a white 1x1 stands in for a part
-    // with no atlas. The brightness goes on either side of the mix, so it
-    // turns the whole room down and not only its atlases.
-    "    vec3 base = mix(v_color, texture(u_room, v_uv).rgb, u_texMix) * u_dim;\n"
-    "    fragColor = vec4(base + v_wash, 1.0);\n"
+    "    vec2 screenCenter = u_screenBounds.xy;\n"
+    "    vec2 screenHalf = max(u_screenBounds.zw, vec2(0.25));\n"
+    "    if (v_surfaceKind > 1.5) {\n"
+    "        vec3 dir = normalize(v_worldPos);\n"
+    "        vec3 sky = v_color * u_dim;\n"
+    "        vec2 gridUv = vec2(atan(dir.x, -dir.z) * 28.0, asin(clamp(dir.y, -1.0, 1.0)) * 28.0);\n"
+    "        vec2 cell = floor(gridUv);\n"
+    "        vec2 frac = fract(gridUv) - 0.5;\n"
+    "        float h = starHash(cell);\n"
+    "        if (h > 0.965 && dir.y > 0.04) {\n"
+    "            float d = length(frac);\n"
+    "            float twinkle = 0.72 + 0.28 * sin(u_time * (1.2 + fract(h * 73.1) * 1.8) + h * 62.8);\n"
+    "            float star = (1.0 - smoothstep(0.02, 0.16, d)) * twinkle * 0.42;\n"
+    "            sky += vec3(0.78, 0.85, 1.0) * star;\n"
+    "        }\n"
+    "        vec3 moonDir = normalize(vec3(0.42, 0.48, -0.77));\n"
+    "        float moonDot = max(dot(dir, moonDir), 1e-5);\n"
+    "        sky += vec3(0.10, 0.14, 0.22) * pow(moonDot, 48.0);\n"
+    "        sky += vec3(0.32, 0.36, 0.42) * smoothstep(0.9985, 0.9993, moonDot);\n"
+    "        fragColor = vec4(sky, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    if (v_surfaceKind > 0.5) {\n"
+    "        float ripX = sin(v_worldPos.x * 2.3 + u_time * 1.05) * cos(v_worldPos.z * 1.7 - u_time * 0.75);\n"
+    "        float ripY = cos(v_worldPos.x * 1.8 - u_time * 0.90) * sin(v_worldPos.z * 2.5 + u_time * 0.85);\n"
+    "        float reflU = clamp(0.5 + (v_worldPos.x - screenCenter.x) / (2.4 * screenHalf.x) + ripX * 0.025, 0.04, 0.96);\n"
+    "        float reflV = clamp(1.0 - clamp((-v_worldPos.z - 2.0) / 22.0, 0.0, 1.0) + ripY * 0.030, 0.04, 0.96);\n"
+    "        vec3 refl = texture(u_ambi, vec2(reflU, reflV)).rgb * 0.65\n"
+    "                  + texture(u_ambi, vec2(reflU, clamp(reflV + 0.08, 0.04, 0.96))).rgb * 0.35;\n"
+    "        float lateralFade = exp(-abs(v_worldPos.x - screenCenter.x) / max(screenHalf.x * 1.4, 2.0));\n"
+    "        float forwardMask = 1.0 - smoothstep(-3.5, 0.5, v_worldPos.z);\n"
+    "        float fresnel = 0.22 + 0.50 * clamp((-v_worldPos.z) / 24.0, 0.0, 1.0);\n"
+    "        vec3 waterBase = v_color * u_dim;\n"
+    "        vec3 waterRefl = refl * (v_spill * max(u_spillGain, 0.35) * lateralFade * forwardMask * fresnel);\n"
+    "        fragColor = vec4(waterBase + waterRefl, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 dirUv = clamp(vec2(0.5) + (v_worldPos.xy - screenCenter) / (2.0 * screenHalf), vec2(0.08), vec2(0.92));\n"
+    "    vec3 zoneColor = texture(u_ambi, dirUv).rgb * 0.56\n"
+    "                   + texture(u_ambi, vec2(dirUv.x, 0.5)).rgb * 0.16\n"
+    "                   + texture(u_ambi, vec2(0.5, dirUv.y)).rgb * 0.16\n"
+    "                   + texture(u_ambi, vec2(0.5, 0.5)).rgb * 0.12;\n"
+    "    vec3 wash = zoneColor * (v_spill * u_spillGain);\n"
+    "    vec3 warmTint = mix(vec3(1.0), vec3(1.08, 0.96, 0.84), clamp(u_houseWarmth, 0.0, 1.0));\n"
+    "    vec3 base = mix(v_color, texture(u_room, v_uv).rgb, u_texMix) * (u_dim * warmTint);\n"
+    "    fragColor = vec4(base + wash, 1.0);\n"
     "}\n";
 
 // The controller model, painted from its vertex colours and lit by one light

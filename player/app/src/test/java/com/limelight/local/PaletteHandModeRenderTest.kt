@@ -66,7 +66,7 @@ class PaletteHandModeRenderTest {
     fun theSecondPageShowsTheToggleAndFollowsTheRenderer() {
         val c = PaletteController()
         c.selectTab(XrShared.PALETTE_TAB_SCREEN)
-        c.stepPage(-1)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { c.stepPage(-1) }
         val on = render(c, "hand-mode-on")
         val rowTop = XrShared.PALETTE_ROW_Y0
         assertTrue("the row is drawn", brightPixels(on, XrShared.PALETTE_ROW_X, rowTop + 10,

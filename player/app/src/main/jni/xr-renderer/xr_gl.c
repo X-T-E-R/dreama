@@ -300,6 +300,8 @@ int initGl(XrCtx* ctx) {
     ctx->dispTexelsUniform = glGetUniformLocation(ctx->program, "u_dispTexels");
     ctx->lowResWidthUniform = glGetUniformLocation(ctx->program, "u_lowResWidth");
     ctx->frameWidthUniform = glGetUniformLocation(ctx->program, "u_frameWidth");
+    ctx->frameHeightUniform = glGetUniformLocation(ctx->program, "u_frameHeight");
+    ctx->sgsrOnUniform = glGetUniformLocation(ctx->program, "u_sgsrOn");
     ctx->srcInsetUniform = glGetUniformLocation(ctx->program, "u_srcInset");
     ctx->edgeFadeUniform = glGetUniformLocation(ctx->program, "u_edgeFade");
     ctx->depthCubicUniform = glGetUniformLocation(ctx->program, "u_depthCubic");
@@ -309,6 +311,8 @@ int initGl(XrCtx* ctx) {
     ctx->sourceFormatUniform = glGetUniformLocation(ctx->program, "u_sourceFormat");
     ctx->cropUniform = glGetUniformLocation(ctx->program, "u_crop");
     ctx->depthCroppedUniform = glGetUniformLocation(ctx->program, "u_depthCropped");
+    ctx->hdrTransferUniform = glGetUniformLocation(ctx->program, "u_hdrTransfer");
+    ctx->edgeFeatherUniform = glGetUniformLocation(ctx->program, "u_edgeFeather");
 
     // Sampler units are fixed: color on 0, depth on 1
     glUseProgram(ctx->program);
@@ -319,6 +323,10 @@ int initGl(XrCtx* ctx) {
                 ctx->depthDebug ? 1.0f : 0.0f);
     glUniform4f(ctx->cropUniform, 0.0f, 0.0f, 1.0f, 1.0f);
     glUniform1f(ctx->depthCroppedUniform, 0.0f);
+    glUniform1i(ctx->hdrTransferUniform, XR_VIDEO_TRANSFER_SDR);
+    glUniform1f(ctx->edgeFeatherUniform, 0.0f);
+    glUniform1f(ctx->frameHeightUniform, 1080.0f);
+    glUniform1f(ctx->sgsrOnUniform, 0.0f);
 
     glGenTextures(DEPTH_TEX_COUNT, ctx->depthTextures);
     if (!fillSyntheticDepth(ctx)) {
@@ -872,6 +880,8 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     GLint uDispTexels = use2D ? ctx->dispTexels2dUniform : ctx->dispTexelsUniform;
     GLint uLowResWidth = use2D ? ctx->lowResWidth2dUniform : ctx->lowResWidthUniform;
     GLint uFrameWidth = use2D ? ctx->frameWidth2dUniform : ctx->frameWidthUniform;
+    GLint uFrameHeight = use2D ? ctx->frameHeight2dUniform : ctx->frameHeightUniform;
+    GLint uSgsrOn = use2D ? ctx->sgsrOn2dUniform : ctx->sgsrOnUniform;
     GLint uSrcInset = use2D ? ctx->srcInset2dUniform : ctx->srcInsetUniform;
     GLint uEdgeFade = use2D ? ctx->edgeFade2dUniform : ctx->edgeFadeUniform;
     GLint uDepthCubic = use2D ? ctx->depthCubic2dUniform : ctx->depthCubicUniform;
@@ -881,6 +891,8 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     GLint uSourceFormat = use2D ? ctx->sourceFormat2dUniform : ctx->sourceFormatUniform;
     GLint uCrop = use2D ? ctx->crop2dUniform : ctx->cropUniform;
     GLint uDepthCropped = use2D ? ctx->depthCropped2dUniform : ctx->depthCroppedUniform;
+    GLint uHdrTransfer = use2D ? ctx->hdrTransfer2dUniform : ctx->hdrTransferUniform;
+    GLint uEdgeFeather = use2D ? ctx->edgeFeather2dUniform : ctx->edgeFeatherUniform;
 
     glUseProgram(prog);
 
@@ -900,13 +912,17 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     glUniform1f(uConvergence, frameConv);
     glUniform1f(uDispTexels, separation * ctx->upsampleWidth);
     glUniform1f(uLowResWidth, (float)ctx->upsampleWidth);
-    int srcTexW = depthWarpSourceWidth(
-            use2D, ctx->alignRingW,
+    int srcTexW = 0;
+    int srcTexH = 0;
+    depthWarpSourceSize(
+            use2D, ctx->alignRingW, ctx->alignRingH,
             atomic_load_explicit(&ctx->sourceVideoWidth, memory_order_relaxed),
-            ctx->videoWidth);
+            atomic_load_explicit(&ctx->sourceVideoHeight, memory_order_relaxed),
+            ctx->videoWidth, ctx->videoHeight,
+            &srcTexW, &srcTexH);
     int edgeFadePx = depthEffectiveEdgeFadePx(autoConvActive, ctx->edgeFadeOverride);
     glUniform1f(uFrameWidth, (float)srcTexW);
-
+    glUniform1f(uFrameHeight, (float)srcTexH);
     // Mono is a single full width draw with zero disparity, which with the 3D
     // switched off lands in the left half of the double wide chain. Stereo
     // draws the left eye into the left half and the right eye into the right
@@ -915,6 +931,14 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
 
     // Half a texel of the sampled source texture, which the shifted sample is
     // held inside, or with the clamp off a whole frame outside either edge.
+    int sgsrEyeW = ctx->chainEyeW > 0 ? ctx->chainEyeW : ctx->videoWidth;
+    // Skip SGSR when downscaling a source already well above per-eye swapchain width
+    // (e.g. native 4K mono onto a 1080p/eye proxy swapchain) to avoid unnecessary 12-tap work.
+    int srcPerEyeW = (ctx->stereoSourceFormat == 1 && !immersiveActive(ctx)) ? (srcTexW / 2) : srcTexW;
+    int sgsrOn = atomic_load_explicit(&ctx->proxy4kFusionEnabled, memory_order_relaxed)
+            && !ctx->depthDebug && ctx->stereoMode != DEPTH_MODE_EYETEST
+            && (srcPerEyeW <= sgsrEyeW || sgsrEyeW <= 0);
+    glUniform1f(uSgsrOn, sgsrOn ? 1.0f : 0.0f);
     glUniform1f(uSrcInset, ctx->srcInsetOn ? 0.5f / (float)srcTexW : -1.0f);
     glUniform1f(uEdgeFade, (float)edgeFadePx / (float)ctx->videoWidth);
     // Mono never uses the depth it reads, so it keeps the single fetch
@@ -935,6 +959,13 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
     glUniform1f(uDepthCropped,
                 (!upsampling && !nativeStereoSrc && ctx->localMedia
                  && ctx->stereoMode == DEPTH_MODE_MODEL) ? 1.0f : 0.0f);
+    int hdrTransfer = use2D
+            ? XR_VIDEO_TRANSFER_SDR
+            : atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed);
+    glUniform1i(uHdrTransfer, hdrTransfer);
+    float ptFeather = (ctx->passthrough && ctx->passthroughDimAlpha > 0.01f)
+            ? (0.012f * ctx->passthroughDimAlpha) : 0.0f;
+    glUniform1f(uEdgeFeather, ptFeather);
     setGradeUniforms(ctx, uGradeOn, uGrade, ctx->gradeOn);
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1105,19 +1136,9 @@ static void renderVideoFrameCommon(XrCtx* ctx, int use2D, GLuint colorTex2D,
         stepDepthBarDetect(ctx, texMatrix, depthCropActive);
     }
 
-    // Last of all, after the video has been queued and the main query closed.
-    // GL runs one queue in order, and under head motion the compositor preempts
-    // this full resolution pass often enough to stretch it past 20 ms: anything
-    // queued behind it waits, which is what the video was doing while this ran
-    // first. Behind the warp a preempted room only holds up its own layer, and
-    // the compositor covers that by reprojecting the image it already has.
-    // The two timer pairs stay disjoint: the main one is ended just above, and
-    // renderRoom opens its own once it has its swapchain image.
-    if (roomOn) {
-        int64_t roomStartNs = nowNs();
-        renderRoom(ctx);
-        ctx->frameProf.curRoomWallNs += (nowNs() - roomStartNs);
-    }
+    // Room rendering is decoupled into nativeEndFrame (xr_layers.c) so switching
+    // rooms while paused or buffering renders immediately without waiting for a video frame.
+    (void)roomOn;
 
     ctx->everRendered = 1;
 }
@@ -1199,8 +1220,10 @@ int ensureAlignRingGl(XrCtx* ctx) {
             return 0;
         }
         ctx->copyOesTexMatrixUniform = glGetUniformLocation(ctx->copyOesProgram, "u_texmatrix");
+        ctx->copyOesHdrTransferUniform = glGetUniformLocation(ctx->copyOesProgram, "u_hdrTransfer");
         glUseProgram(ctx->copyOesProgram);
         glUniform1i(glGetUniformLocation(ctx->copyOesProgram, "u_texture"), 0);
+        glUniform1i(ctx->copyOesHdrTransferUniform, XR_VIDEO_TRANSFER_SDR);
 
         ctx->depthBlendMixUniform = glGetUniformLocation(ctx->depthBlendProgram, "u_mix");
         glUseProgram(ctx->depthBlendProgram);
@@ -1247,6 +1270,8 @@ int ensureAlignRingGl(XrCtx* ctx) {
         ctx->dispTexels2dUniform = glGetUniformLocation(ctx->program2d, "u_dispTexels");
         ctx->lowResWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_lowResWidth");
         ctx->frameWidth2dUniform = glGetUniformLocation(ctx->program2d, "u_frameWidth");
+        ctx->frameHeight2dUniform = glGetUniformLocation(ctx->program2d, "u_frameHeight");
+        ctx->sgsrOn2dUniform = glGetUniformLocation(ctx->program2d, "u_sgsrOn");
         ctx->srcInset2dUniform = glGetUniformLocation(ctx->program2d, "u_srcInset");
         ctx->edgeFade2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFade");
         ctx->depthCubic2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCubic");
@@ -1256,10 +1281,16 @@ int ensureAlignRingGl(XrCtx* ctx) {
         ctx->sourceFormat2dUniform = glGetUniformLocation(ctx->program2d, "u_sourceFormat");
         ctx->crop2dUniform = glGetUniformLocation(ctx->program2d, "u_crop");
         ctx->depthCropped2dUniform = glGetUniformLocation(ctx->program2d, "u_depthCropped");
+        ctx->hdrTransfer2dUniform = glGetUniformLocation(ctx->program2d, "u_hdrTransfer");
+        ctx->edgeFeather2dUniform = glGetUniformLocation(ctx->program2d, "u_edgeFeather");
         glUseProgram(ctx->program2d);
         glUniform1i(glGetUniformLocation(ctx->program2d, "u_texture"), 0);
         glUniform1i(glGetUniformLocation(ctx->program2d, "u_depth"), 1);
         glUniform1i(glGetUniformLocation(ctx->program2d, "u_offsets"), 2);
+        glUniform1i(ctx->hdrTransfer2dUniform, XR_VIDEO_TRANSFER_SDR);
+        glUniform1f(ctx->edgeFeather2dUniform, 0.0f);
+        glUniform1f(ctx->frameHeight2dUniform, 1080.0f);
+        glUniform1f(ctx->sgsrOn2dUniform, 0.0f);
         glUniform1f(glGetUniformLocation(ctx->program2d, "u_showDepth"),
                     ctx->depthDebug ? 1.0f : 0.0f);
         glUniform4f(ctx->crop2dUniform, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -1307,8 +1338,10 @@ int ensureAlignRingGl(XrCtx* ctx) {
         ctx->ambi2dCropUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_crop");
         ctx->ambi2dGradeOnUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_gradeOn");
         ctx->ambi2dGradeUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_grade");
+        ctx->ambi2dHdrTransferUniform = glGetUniformLocation(ctx->ambiProgram2d, "u_hdrTransfer");
         glUseProgram(ctx->ambiProgram2d);
         glUniform1i(glGetUniformLocation(ctx->ambiProgram2d, "u_texture"), 0);
+        glUniform1i(ctx->ambi2dHdrTransferUniform, XR_VIDEO_TRANSFER_SDR);
         ctx->alignRingInitStage = 3;
         return 0;
     }
@@ -1751,6 +1784,7 @@ void gpuTimerDrainAll(XrCtx* ctx) {
                 ctx->overlayGpuTotalNs += (int64_t)elapsed;
                 ctx->overlayGpuSamples++;
                 uint64_t warpSeq = ctx->timerFrameSeq[s];
+                ctx->lastFrameGpuTotalNs = (int64_t)elapsed;
                 rateBudgetGpuStage(&ctx->rateBudget, warpSeq, (int64_t)elapsed, 1);
                 frameProfRecordGpu(ctx, GPU_STAGE_WARP, (int64_t)elapsed, warpSeq);
                 if ((int64_t)elapsed > ctx->gpuMaxNs) {

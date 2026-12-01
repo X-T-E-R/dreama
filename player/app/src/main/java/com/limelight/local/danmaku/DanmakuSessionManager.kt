@@ -72,7 +72,7 @@ object DanmakuContextSync {
         val w = if (videoWidth > 0) videoWidth else 1920
         val h = if (videoHeight > 0) videoHeight else 1080
         val fmt = palette.effectiveSourceFormat
-        val aspect = PaletteController.effectiveVideoAspect(w, h, fmt)
+        val aspect = PaletteController.effectiveVideoAspect(w, h, fmt, palette.aspectRatioMode)
         val effReserve = if (belowSubtitleReserveDeg > 0.0f) belowSubtitleReserveDeg else 0.0f
         palette.videoAspect = aspect
         palette.contentPhiDeg = contentPhiDeg

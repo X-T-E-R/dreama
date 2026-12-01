@@ -103,6 +103,21 @@ public class PreferenceConfiguration {
     // Cached runtime support for XR_KHR_composition_layer_cylinder so 2D settings
     // can grey out curvature with the spec reason when the headset lacks support.
     public static final String VR_CYLINDER_SUPPORTED_PREF_STRING = "vr_cylinder_supported";
+    public static final String VR_4K_PROXY_FUSION_PREF_STRING = "checkbox_vr_4k_proxy_fusion";
+    public static final String VR_RENDER_ENGINE_PREF_STRING = "list_vr_render_engine";
+    public static final String VR_RENDER_ENGINE_LOCAL = "local";
+    public static final String VR_RENDER_ENGINE_REMOTE_PREFIX = "remote:";
+    public static final String VR_RENDER_ENGINE_REMOTE_DAV2 = "remote:ultimate_dav2";
+    public static final String VR_RENDER_ENGINE_REMOTE_PRO2 = "remote:depth_pro_2_s";
+    public static final String VR_OFFLOAD_HOST_PREF_STRING = "edittext_vr_offload_host";
+    public static final String VR_OFFLOAD_TOKEN_PREF_STRING = "edittext_vr_offload_token";
+    public static final String VR_REMOTE_INPAINT_PREF_STRING = "checkbox_vr_remote_inpaint";
+    public static final String VR_REMOTE_VSR_MODE_PREF_STRING = "list_vr_remote_vsr_mode";
+    public static final String VR_REMOTE_VFI_MODE_PREF_STRING = "list_vr_remote_vfi_mode";
+    public static final String VR_DEPTH_MULT_TENTHS_PREF_STRING = "seekbar_vr_depth_mult_tenths";
+    public static final String VR_POPOUT_OFFSET_HUNDREDTHS_PREF_STRING = "seekbar_vr_popout_offset_hundredths";
+    public static final String VR_STEREO_IPD_OFFSET_TENTHS_PREF_STRING = "seekbar_vr_ipd_offset_tenths";
+    public static final String VR_CINEMA_SEAT_PRESET_PREF_STRING = "list_vr_cinema_seat_preset";
     public static final String VR_DEPTH_SOURCE_PREF_STRING = "list_vr_depth_source";
     // The two values of that list that name a depth model rather than a test
     // pattern. MiDaS keeps the plain "model" it has always been stored as.
@@ -165,6 +180,7 @@ public class PreferenceConfiguration {
     public static final int VR_ENV_HOME_THEATER = 4;
     public static final int VR_ENV_GRAND_CINEMA = 5;
     public static final int VR_ENV_SYNTHWAVE = 6;
+    public static final int VR_ENV_MOONLIT_LAKE = 8;
     // Nor is this: a marker that the headset profile's seed decision has been
     // made. Named for the one profile that seeds, the XR2 Gen 1 one.
     public static final String GEN1_PROFILE_PREF_STRING = "perf_profile_gen1";
@@ -261,8 +277,42 @@ public class PreferenceConfiguration {
     public static final boolean DEFAULT_VR_SCREEN_FACE_VIEWER = true;
     public static final boolean DEFAULT_VR_TRIGGER_SCREEN_ADJUST = true;
     public static final boolean DEFAULT_VR_PALETTE_HAND_RIGHT = false;
-    public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = true;
-    public static final boolean DEFAULT_VR_PALETTE_HIDDEN = false;
+    public static final boolean DEFAULT_VR_PALETTE_RAISE_TO_SHOW = false;
+    public static final boolean DEFAULT_VR_PALETTE_HIDDEN = true;
+    public static final boolean DEFAULT_VR_4K_PROXY_FUSION = true;
+    public static final String DEFAULT_VR_RENDER_ENGINE = VR_RENDER_ENGINE_LOCAL;
+    public static final String DEFAULT_VR_OFFLOAD_HOST = "";
+    public static final String DEFAULT_VR_OFFLOAD_TOKEN = "";
+    public static final boolean DEFAULT_VR_REMOTE_INPAINT = false;
+    public static final String DEFAULT_VR_REMOTE_VSR_MODE = "off";
+    public static final String DEFAULT_VR_REMOTE_VFI_MODE = "off";
+
+    public static String normalizeVsrMode(String raw) {
+        if (raw == null) return DEFAULT_VR_REMOTE_VSR_MODE;
+        String s = raw.trim().toLowerCase().replace('-', '_');
+        switch (s) {
+            case "auto":
+            case "fast":
+            case "live_action":
+            case "anime":
+            case "cg":
+                return s;
+            default:
+                return DEFAULT_VR_REMOTE_VSR_MODE;
+        }
+    }
+
+    public static String normalizeVfiMode(String raw) {
+        if (raw == null) return DEFAULT_VR_REMOTE_VFI_MODE;
+        String s = raw.trim().toLowerCase().replace('-', '_');
+        if ("rife_2x".equals(s) || "rife".equals(s) || "2x".equals(s) || "on".equals(s) || "true".equals(s)) {
+            return "rife_2x";
+        }
+        return DEFAULT_VR_REMOTE_VFI_MODE;
+    }
+    public static final int DEFAULT_VR_DEPTH_MULT_TENTHS = 10;
+    public static final int DEFAULT_VR_POPOUT_OFFSET_HUNDREDTHS = 0;
+    public static final int DEFAULT_VR_STEREO_IPD_OFFSET_TENTHS = 0;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_POKE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_RAISE = false;
     public static final boolean DEFAULT_VR_PALETTE_DEBUG_HAND_POKE = false;
@@ -468,6 +518,16 @@ public class PreferenceConfiguration {
     public int vrDepthRate;
     // Frame-exact depth alignment for local/DLNA/plugin VOD playback (default ON).
     public boolean vrDepthAligned;
+    public boolean vr4kProxyFusion;
+    public String vrRenderEngine;
+    public String vrOffloadHost;
+    public boolean vrRemoteInpaint;
+    public String vrRemoteVsrMode;
+    public String vrRemoteVfiMode;
+    public int vrDepthMultTenths;
+    public int vrPopoutOffsetHundredths;
+    public int vrStereoIpdOffsetTenths;
+    public int vrCinemaSeatPreset;
     // Depth compute backend preference for local playback: auto, cpu, or gpu.
     public String vrDepthBackend;
     public int vrConvergence;
@@ -792,6 +852,78 @@ public class PreferenceConfiguration {
                 DEFAULT_VR_PALETTE_DEBUG_HAND_POKE);
     }
 
+    public static String normalizeRenderEngine(String value) {
+        if (value == null) {
+            return VR_RENDER_ENGINE_LOCAL;
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty() || VR_RENDER_ENGINE_LOCAL.equalsIgnoreCase(trimmed)) {
+            return VR_RENDER_ENGINE_LOCAL;
+        }
+        if (VR_RENDER_ENGINE_REMOTE_DAV2.equalsIgnoreCase(trimmed)
+                || "ultimate_dav2".equalsIgnoreCase(trimmed)) {
+            return VR_RENDER_ENGINE_REMOTE_DAV2;
+        }
+        if (VR_RENDER_ENGINE_REMOTE_PRO2.equalsIgnoreCase(trimmed)
+                || "remote:depth_pro2".equalsIgnoreCase(trimmed)
+                || "depth_pro_2_s".equalsIgnoreCase(trimmed)) {
+            return VR_RENDER_ENGINE_REMOTE_PRO2;
+        }
+        if (trimmed.regionMatches(true, 0, VR_RENDER_ENGINE_REMOTE_PREFIX, 0,
+                VR_RENDER_ENGINE_REMOTE_PREFIX.length())) {
+            String wireId = trimmed.substring(VR_RENDER_ENGINE_REMOTE_PREFIX.length()).trim();
+            if (isValidRemoteWireEngineId(wireId)) {
+                return VR_RENDER_ENGINE_REMOTE_PREFIX + wireId;
+            }
+        }
+        return VR_RENDER_ENGINE_LOCAL;
+    }
+
+    public static boolean isRemoteRenderEngine(String value) {
+        String norm = normalizeRenderEngine(value);
+        return norm.startsWith(VR_RENDER_ENGINE_REMOTE_PREFIX);
+    }
+
+    public static String extractRemoteEngineWireId(String value) {
+        String norm = normalizeRenderEngine(value);
+        if (norm.startsWith(VR_RENDER_ENGINE_REMOTE_PREFIX)) {
+            return norm.substring(VR_RENDER_ENGINE_REMOTE_PREFIX.length());
+        }
+        return "";
+    }
+
+    private static boolean isValidRemoteWireEngineId(String wireId) {
+        if (wireId == null || wireId.isEmpty() || wireId.length() > 64) {
+            return false;
+        }
+        for (int i = 0; i < wireId.length(); i++) {
+            char c = wireId.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    public static String normalizeOffloadHost(String value) {
+        if (value == null) {
+            return DEFAULT_VR_OFFLOAD_HOST;
+        }
+        String trimmed = value.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        if (trimmed.isEmpty()) {
+            return DEFAULT_VR_OFFLOAD_HOST;
+        }
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return DEFAULT_VR_OFFLOAD_HOST;
+        }
+        return trimmed;
+    }
+
     public static boolean passthroughDimOn(SharedPreferences prefs) {
         return prefs.getBoolean(VR_PASSTHROUGH_DIM_PREF_STRING,
                 DEFAULT_VR_PASSTHROUGH_DIM);
@@ -924,6 +1056,11 @@ public class PreferenceConfiguration {
      * line, joined the way that line joins its keys to their values
      */
     public static String inputLabel(boolean pointerSleep, boolean showRay, boolean controllerModel,
+                                    String join) {
+        return inputLabel(pointerSleep, showRay, controllerModel, true, join);
+    }
+
+    public static String inputLabel(boolean pointerSleep, boolean showRay, boolean controllerModel,
                                     boolean controllerHands, String join) {
         return "pointerSleep" + join + pointerSleep + " showRay" + join + showRay
                 + " controllerModel" + join + controllerModel
@@ -973,7 +1110,7 @@ public class PreferenceConfiguration {
     /** Whether an environment id is one of the baked rooms, which keep values of their own. */
     public static boolean isRoomEnvironment(int envId) {
         return envId == VR_ENV_HOME_THEATER || envId == VR_ENV_GRAND_CINEMA
-                || envId == VR_ENV_SYNTHWAVE;
+                || envId == VR_ENV_SYNTHWAVE || envId == VR_ENV_MOONLIT_LAKE;
     }
 
     public static String roomBrightnessKey(int envId) {
@@ -999,6 +1136,7 @@ public class PreferenceConfiguration {
             case VR_ENV_HOME_THEATER: return XrShared.ROOM_THEATER_BRIGHTNESS;
             case VR_ENV_GRAND_CINEMA: return XrShared.ROOM_GRAND_CINEMA_BRIGHTNESS;
             case VR_ENV_SYNTHWAVE: return XrShared.ROOM_SYNTHWAVE_BRIGHTNESS;
+            case VR_ENV_MOONLIT_LAKE: return XrShared.ROOM_MOONLIT_LAKE_BRIGHTNESS;
             default: return 100;
         }
     }
@@ -1008,6 +1146,7 @@ public class PreferenceConfiguration {
             case VR_ENV_HOME_THEATER: return XrShared.ROOM_THEATER_GLOW != 0;
             case VR_ENV_GRAND_CINEMA: return XrShared.ROOM_GRAND_CINEMA_GLOW != 0;
             case VR_ENV_SYNTHWAVE: return XrShared.ROOM_SYNTHWAVE_GLOW != 0;
+            case VR_ENV_MOONLIT_LAKE: return XrShared.ROOM_MOONLIT_LAKE_GLOW != 0;
             default: return DEFAULT_VR_AMBILIGHT;
         }
     }
@@ -1022,6 +1161,7 @@ public class PreferenceConfiguration {
             case VR_ENV_HOME_THEATER: return XrShared.ROOM_THEATER_SCREEN;
             case VR_ENV_GRAND_CINEMA: return XrShared.ROOM_GRAND_CINEMA_SCREEN;
             case VR_ENV_SYNTHWAVE: return XrShared.ROOM_SYNTHWAVE_SCREEN;
+            case VR_ENV_MOONLIT_LAKE: return XrShared.ROOM_MOONLIT_LAKE_SCREEN;
             default: return XrShared.ROOM_SCREEN_MAX;
         }
     }
@@ -1031,6 +1171,7 @@ public class PreferenceConfiguration {
             case VR_ENV_HOME_THEATER: return XrShared.ROOM_THEATER_RESIZABLE != 0;
             case VR_ENV_GRAND_CINEMA: return XrShared.ROOM_GRAND_CINEMA_RESIZABLE != 0;
             case VR_ENV_SYNTHWAVE: return XrShared.ROOM_SYNTHWAVE_RESIZABLE != 0;
+            case VR_ENV_MOONLIT_LAKE: return XrShared.ROOM_MOONLIT_LAKE_RESIZABLE != 0;
             default: return false;
         }
     }
@@ -1202,10 +1343,51 @@ public class PreferenceConfiguration {
     // rather than an existing install being left alone.
     public static void seedHeadsetProfile(Context context) {
         HeadsetModel headset = Headsets.current();
-        for (String line : seedHeadsetProfile(PreferenceManager.getDefaultSharedPreferences(context),
-                headset.profile, DeviceIdentity.ofBuild().toString())) {
+        DeviceIdentity id = DeviceIdentity.ofBuild();
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        for (String line : seedHeadsetProfile(prefs, headset.profile, id.toString())) {
             FileLog.event(line);
         }
+        for (String line : seedQuest3SOpticalDefaults(prefs, id)) {
+            FileLog.event(line);
+        }
+    }
+
+    public static List<String> seedQuest3SOpticalDefaults(SharedPreferences prefs, DeviceIdentity id) {
+        List<String> log = new ArrayList<>();
+        if (prefs == null || !com.limelight.headset.QuestPlatform.isQuest3S(id)) {
+            return log;
+        }
+        SharedPreferences.Editor editor = prefs.edit();
+        boolean changed = false;
+        if (!prefs.contains(VR_AMBILIGHT_LEVEL_PREF_STRING)) {
+            editor.putInt(VR_AMBILIGHT_LEVEL_PREF_STRING,
+                    com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_AMBILIGHT_LEVEL);
+            changed = true;
+        }
+        if (!prefs.contains(VR_SHARPENING_PREF_STRING)) {
+            editor.putString(VR_SHARPENING_PREF_STRING,
+                    com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SHARPENING);
+            changed = true;
+        }
+        if (!prefs.contains(VR_SUPERSAMPLING_PREF_STRING)) {
+            editor.putString(VR_SUPERSAMPLING_PREF_STRING,
+                    com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SUPERSAMPLING);
+            changed = true;
+        }
+        if (!prefs.contains(VR_ENVIRONMENT_ID_PREF_STRING)
+                && !prefs.getBoolean(VR_PASSTHROUGH_PREF_STRING, DEFAULT_VR_PASSTHROUGH)) {
+            editor.putInt(VR_ENVIRONMENT_ID_PREF_STRING, VR_ENV_GRAND_CINEMA);
+            changed = true;
+        }
+        if (changed) {
+            editor.apply();
+            log.add("quest3s optical profile: ambilight="
+                    + com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_AMBILIGHT_LEVEL
+                    + " sharpen=" + com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SHARPENING
+                    + " supersample=" + com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SUPERSAMPLING);
+        }
+        return log;
     }
 
     // The seed itself, saying what it did as the lines to log
@@ -1685,7 +1867,14 @@ public class PreferenceConfiguration {
         else {
             config.vrEnvResTier = VR_ENV_RES_STANDARD;
         }
-        String sharpening = prefs.getString(VR_SHARPENING_PREF_STRING, DEFAULT_VR_SHARPENING);
+        boolean isQuest3S = com.limelight.headset.QuestPlatform.isQuest3S();
+        String defaultSharpening = isQuest3S
+                ? com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SHARPENING
+                : DEFAULT_VR_SHARPENING;
+        String defaultSupersampling = isQuest3S
+                ? com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_SUPERSAMPLING
+                : DEFAULT_VR_SUPERSAMPLING;
+        String sharpening = prefs.getString(VR_SHARPENING_PREF_STRING, defaultSharpening);
         if (sharpening.equals("off")) {
             config.vrSharpening = 0;
         }
@@ -1696,7 +1885,7 @@ public class PreferenceConfiguration {
             config.vrSharpening = 2;
         }
         config.vrSupersampling = supersamplingMode(
-                prefs.getString(VR_SUPERSAMPLING_PREF_STRING, DEFAULT_VR_SUPERSAMPLING));
+                prefs.getString(VR_SUPERSAMPLING_PREF_STRING, defaultSupersampling));
         config.vrEyeSwap = prefs.getBoolean(VR_EYE_SWAP_PREF_STRING, DEFAULT_VR_EYE_SWAP);
         config.vrPassthrough = prefs.getBoolean(VR_PASSTHROUGH_PREF_STRING, DEFAULT_VR_PASSTHROUGH);
         config.vrPointer = prefs.getBoolean(VR_POINTER_PREF_STRING, DEFAULT_VR_POINTER);
@@ -1717,13 +1906,34 @@ public class PreferenceConfiguration {
         config.vrDepthDebug = prefs.getBoolean(VR_DEPTH_DEBUG_PREF_STRING, DEFAULT_VR_DEPTH_DEBUG);
         config.vrDepthRate = storedDepthRate(prefs, headset);
         config.vrDepthAligned = prefs.getBoolean(VR_DEPTH_ALIGNED_PREF_STRING, DEFAULT_VR_DEPTH_ALIGNED);
+        config.vr4kProxyFusion = prefs.getBoolean(VR_4K_PROXY_FUSION_PREF_STRING, DEFAULT_VR_4K_PROXY_FUSION);
+        config.vrRenderEngine = normalizeRenderEngine(
+                prefs.getString(VR_RENDER_ENGINE_PREF_STRING, DEFAULT_VR_RENDER_ENGINE));
+        config.vrOffloadHost = normalizeOffloadHost(
+                prefs.getString(VR_OFFLOAD_HOST_PREF_STRING, DEFAULT_VR_OFFLOAD_HOST));
+        config.vrRemoteInpaint = prefs.getBoolean(VR_REMOTE_INPAINT_PREF_STRING, DEFAULT_VR_REMOTE_INPAINT);
+        config.vrRemoteVsrMode = normalizeVsrMode(
+                prefs.getString(VR_REMOTE_VSR_MODE_PREF_STRING, DEFAULT_VR_REMOTE_VSR_MODE));
+        config.vrRemoteVfiMode = normalizeVfiMode(
+                prefs.getString(VR_REMOTE_VFI_MODE_PREF_STRING, DEFAULT_VR_REMOTE_VFI_MODE));
+        config.vrDepthMultTenths = Math.max(0, Math.min(50,
+                prefs.getInt(VR_DEPTH_MULT_TENTHS_PREF_STRING, DEFAULT_VR_DEPTH_MULT_TENTHS)));
+        config.vrPopoutOffsetHundredths = Math.max(-100, Math.min(100,
+                prefs.getInt(VR_POPOUT_OFFSET_HUNDREDTHS_PREF_STRING, DEFAULT_VR_POPOUT_OFFSET_HUNDREDTHS)));
+        config.vrStereoIpdOffsetTenths = Math.max(-30, Math.min(30,
+                prefs.getInt(VR_STEREO_IPD_OFFSET_TENTHS_PREF_STRING, DEFAULT_VR_STEREO_IPD_OFFSET_TENTHS)));
+        config.vrCinemaSeatPreset = Math.max(0, Math.min(3,
+                prefs.getInt(VR_CINEMA_SEAT_PRESET_PREF_STRING, XrShared.CINEMA_SEAT_PRESET_CENTER)));
         config.vrDepthBackend = depthBackendForPref(
                 prefs.getString(VR_DEPTH_BACKEND_PREF_STRING, DEFAULT_VR_DEPTH_BACKEND));
         config.vrConvergence = storedConvergence(prefs, config.vrDepthModel);
         config.vrDepthScale = prefs.getInt(VR_DEPTH_SCALE_PREF_STRING, DEFAULT_VR_DEPTH_SCALE);
         config.vrAmbilight = prefs.getBoolean(VR_AMBILIGHT_PREF_STRING, DEFAULT_VR_AMBILIGHT);
+        int defaultAmbilightLevel = isQuest3S
+                ? com.limelight.headset.QuestPlatform.QUEST3S_DEFAULT_AMBILIGHT_LEVEL
+                : DEFAULT_VR_AMBILIGHT_LEVEL;
         config.vrAmbilightLevel = prefs.getInt(VR_AMBILIGHT_LEVEL_PREF_STRING,
-                DEFAULT_VR_AMBILIGHT_LEVEL);
+                defaultAmbilightLevel);
         config.vrRoomLight = prefs.getBoolean(VR_ROOM_LIGHT_PREF_STRING, DEFAULT_VR_ROOM_LIGHT);
         config.vrPicture = readPicture(prefs);
         config.vrEnvironmentId = prefs.getInt(VR_ENVIRONMENT_ID_PREF_STRING, -1);

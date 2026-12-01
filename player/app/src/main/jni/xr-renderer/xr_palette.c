@@ -1400,6 +1400,60 @@ void paletteOpenFromMenu(PaletteState* st, XrPosef headPose, XrPosef gripPose,
     startFade(st, 1, nowNs);
 }
 
+XrPosef paletteComputeSteadyFrontPose(XrPosef headPose, float distM) {
+    float d = (isfinite(distM) && distM >= 0.30f) ? distM : PALETTE_STEADY_DIST_M;
+    Vec3 headPos = { headPose.position.x, headPose.position.y, headPose.position.z };
+    XrQuaternionf hq = quatNorm(headPose.orientation);
+    Vec3 fwd = quatRotate(hq, (Vec3){ 0.0f, 0.0f, -1.0f });
+    Vec3 horiz = { fwd.x, 0.0f, fwd.z };
+    float hLen = vecLen(horiz);
+    if (hLen < 1e-4f) {
+        horiz = (Vec3){ 0.0f, 0.0f, -1.0f };
+    }
+    else {
+        horiz.x /= hLen;
+        horiz.z /= hLen;
+    }
+    float dropRad = PALETTE_STEADY_DROP_DEG * ((float)M_PI / 180.0f);
+    Vec3 pos = {
+        headPos.x + horiz.x * (d * cosf(dropRad)),
+        headPos.y - (d * sinf(dropRad)),
+        headPos.z + horiz.z * (d * cosf(dropRad))
+    };
+    return paletteComputeUprightPose(pos, headPos);
+}
+
+void paletteToggleSteadyFront(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->open && st->pinned) {
+        paletteClose(st, nowNs);
+        return;
+    }
+    float distM = screenHeadUiDistM(PALETTE_STEADY_DIST_M, st->screenViewDistM);
+    XrPosef target = paletteComputeSteadyFrontPose(headPose, distM);
+    st->open = 1;
+    st->pinned = 1;
+    st->pinFar = 0;
+    st->shownByRaise = 0;
+    st->handTrackingMode = handTracking ? 1 : 0;
+    st->dragging = 0;
+    st->handRowDragging = 0;
+    st->hoverZone = PALETTE_HIT_NONE;
+    st->hoverIndex = -1;
+    st->bDismissPending = 0;
+    st->bDismissDropSinceNs = 0;
+    st->raiseExitTracking = 0;
+    st->pinnedPose = target;
+    st->pinScale = PALETTE_STEADY_SCALE * (distM / PALETTE_STEADY_DIST_M);
+    st->hasLastPinned = 1;
+    st->animMode = PALETTE_ANIM_NONE;
+    st->currentPose = target;
+    st->poseValid = 1;
+    startFade(st, 1, nowNs);
+}
+
 void paletteOpenFromBar(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs) {
     float shownScale = pinnedScale(st);
     float keepScale = st->pinScale;

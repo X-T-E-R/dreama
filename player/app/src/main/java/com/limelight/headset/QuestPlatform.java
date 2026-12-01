@@ -93,6 +93,32 @@ public final class QuestPlatform extends HeadsetPlatform {
         return INPUT_VENDOR_IDS;
     }
 
+    public static final int QUEST3S_DEFAULT_AMBILIGHT_LEVEL = 30;
+    public static final float QUEST3S_DEFAULT_SCREEN_FOV_DEG = 44.0f;
+    public static final String QUEST3S_DEFAULT_SHARPENING = "quality";
+    public static final String QUEST3S_DEFAULT_SUPERSAMPLING = "quality";
+    public static final int QUEST3S_DEFAULT_REFRESH_HZ = 72;
+
+    public static boolean isQuest3S(DeviceIdentity id) {
+        if (id == null) {
+            return false;
+        }
+        return id.deviceIs("panther") || id.productIs("panther")
+                || id.modelIs("Quest 3S") || id.modelIs("Meta Quest 3S");
+    }
+
+    public static boolean isQuest3S() {
+        return isQuest3S(DeviceIdentity.ofBuild());
+    }
+
+    public static boolean isQuest3(DeviceIdentity id) {
+        if (id == null) {
+            return false;
+        }
+        return id.deviceIs("eureka") || id.productIs("eureka")
+                || id.modelIs("Quest 3") || id.modelIs("Meta Quest 3");
+    }
+
     @Override
     String[] runtimeNameHints() {
         return RUNTIME_HINTS;

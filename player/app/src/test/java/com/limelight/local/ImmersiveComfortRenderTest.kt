@@ -104,7 +104,7 @@ class ImmersiveComfortRenderTest {
         val hand = renderPalette(c, "comfort-hand-mode")
         val flat = PaletteController()
         flat.selectTab(XrShared.PALETTE_TAB_SCREEN)
-        flat.stepPage(-1)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { flat.stepPage(-1) }
         val flatHand = renderPalette(flat, "screen-hand-mode")
         val top = XrShared.PALETTE_ROW_Y0
         assertTrue(rowPixels(hand, 0) > 150)

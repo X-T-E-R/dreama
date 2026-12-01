@@ -3,9 +3,9 @@
 #include "check.h"
 #include "xr_pinch.h"
 
-#define MS 1000000L
+#define MS INT64_C(1000000)
 // One frame at 90 Hz
-#define FRAME_NS 11111111L
+#define FRAME_NS INT64_C(11111111)
 
 static void testPinchSource(void) {
     // The runtime's value wherever a hand profile has it bound, then the aim
@@ -318,6 +318,37 @@ static void testDragRamp(void) {
     CHECK_NEAR(turnRateDegS(neg, was, 1.0f / 90.0f), 90.0, 0.5);
 }
 
+static void testFistTapDarkRoom(void) {
+    FistTapGesture g;
+    fistTapReset(&g);
+    const int64_t ms = 1000000LL;
+    int64_t t = 1000LL * ms;
+
+    CHECK(!fistTapStep(&g, 1, 0.11f, 0.11f, 0.11f, 0.015f, t));
+    t += 80LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.11f, 0.11f, 0.11f, 0.045f, t));
+
+    t += 500LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.015f, t));
+    t += 120LL * ms;
+    CHECK(fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.045f, t));
+
+    t += 80LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.015f, t));
+    t += 80LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.045f, t));
+
+    t += 700LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.015f, t));
+    t += 500LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.042f, 0.040f, 0.038f, 0.045f, t));
+
+    t += 700LL * ms;
+    CHECK(!fistTapStep(&g, 1, 0.045f, 0.044f, 0.041f, 0.014f, t));
+    t += 100LL * ms;
+    CHECK(fistTapStep(&g, 1, 0.045f, 0.044f, 0.041f, 0.042f, t));
+}
+
 int main(void) {
     testPinchSource();
     testPinchValue();
@@ -326,5 +357,6 @@ int main(void) {
     testPinchJoints();
     testTriplePinch();
     testDragRamp();
+    testFistTapDarkRoom();
     return checksDone("xr_pinch");
 }

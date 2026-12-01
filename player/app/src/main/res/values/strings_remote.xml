@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="player_error_stream_interrupted">视频流传输中断，点击重试从当前进度继续播放</string>
+    <string name="player_error_decode_interrupted">视频画面解码中断，点击重试继续播放</string>
+    <string name="remote_host_unconfigured">请先在手机网页或设置填写远程渲染地址</string>
+    <string name="recovery_reconnecting">网络波动，正在续播…</string>
+    <string name="recovery_fallback_local">远程渲染连接中断，已切回本地续播</string>
+    <string name="seek_forward_sec">快进 %1$d 秒</string>
+    <string name="seek_backward_sec">快退 %1$d 秒</string>
+    <string name="remote_stereo_non_direct">当前分流流暂不支持远程直拉，已保持本地推理</string>
+    <string name="remote_stereo_auth_required">远程渲染端需要认证令牌，已保持本地推理</string>
+    <string name="remote_stereo_peer_denied">远程渲染端拒绝当前网段连接（仅限本机或授权局域网），已保持本地推理</string>
+    <string name="remote_stereo_egress_blocked">远程渲染端拒绝拉取该片源地址（出站网络或端口限制），已保持本地推理</string>
+    <string name="remote_stereo_unavailable">远程渲染端未就绪，已回退本地推理</string>
+</resources>

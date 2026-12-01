@@ -42,7 +42,7 @@ public final class EnvironmentIds {
     // A cell that is a fully 3d room rather than a plain background
     static boolean isRoomCell(int cell) {
         return cell == ENV_CELL_HOME_THEATER || cell == ENV_CELL_GRAND_CINEMA
-                || cell == ENV_CELL_SYNTHWAVE;
+                || cell == ENV_CELL_SYNTHWAVE || cell == ENV_CELL_MOONLIT_LAKE;
     }
 
     static int idForCell(int cell) {
@@ -52,6 +52,7 @@ public final class EnvironmentIds {
             case ENV_CELL_HOME_THEATER: return PreferenceConfiguration.VR_ENV_HOME_THEATER;
             case ENV_CELL_GRAND_CINEMA: return PreferenceConfiguration.VR_ENV_GRAND_CINEMA;
             case ENV_CELL_SYNTHWAVE: return PreferenceConfiguration.VR_ENV_SYNTHWAVE;
+            case ENV_CELL_MOONLIT_LAKE: return PreferenceConfiguration.VR_ENV_MOONLIT_LAKE;
             default: return -1;
         }
     }
@@ -63,6 +64,7 @@ public final class EnvironmentIds {
             case PreferenceConfiguration.VR_ENV_HOME_THEATER: return ENV_CELL_HOME_THEATER;
             case PreferenceConfiguration.VR_ENV_GRAND_CINEMA: return ENV_CELL_GRAND_CINEMA;
             case PreferenceConfiguration.VR_ENV_SYNTHWAVE: return ENV_CELL_SYNTHWAVE;
+            case PreferenceConfiguration.VR_ENV_MOONLIT_LAKE: return ENV_CELL_MOONLIT_LAKE;
             default: return -1;
         }
     }

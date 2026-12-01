@@ -358,10 +358,12 @@ static void testRoomCornersLookTheSameEverywhere(void) {
 
 static void testLanes(void) {
     // Each room's starting brightness reads as the percent of the lane it sits at
-    CHECK(lanePercent(ROOM_THEATER_BRIGHTNESS, ROOM_BRIGHTNESS_MIN, ROOM_BRIGHTNESS_MAX) == 20);
+    CHECK(lanePercent(ROOM_THEATER_BRIGHTNESS, ROOM_BRIGHTNESS_MIN, ROOM_BRIGHTNESS_MAX) == 27);
     CHECK(lanePercent(ROOM_GRAND_CINEMA_BRIGHTNESS, ROOM_BRIGHTNESS_MIN,
-                      ROOM_BRIGHTNESS_MAX) == 10);
+                      ROOM_BRIGHTNESS_MAX) == 23);
     CHECK(lanePercent(ROOM_SYNTHWAVE_BRIGHTNESS, ROOM_BRIGHTNESS_MIN, ROOM_BRIGHTNESS_MAX) == 30);
+    CHECK(lanePercent(ROOM_MOONLIT_LAKE_BRIGHTNESS, ROOM_BRIGHTNESS_MIN,
+                      ROOM_BRIGHTNESS_MAX) == 21);
     CHECK(lanePercent(ROOM_LIGHT_DEFAULT, ROOM_LIGHT_MIN, ROOM_LIGHT_MAX) == 75);
 
     // Both ends, and a place off either end held at it

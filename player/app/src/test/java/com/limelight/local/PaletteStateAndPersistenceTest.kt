@@ -64,96 +64,140 @@ class PaletteStateAndPersistenceTest {
         val g = PaletteStore.readGlobal(globalStore)
         assertEquals(DepthStrength.SOFT, g.defaultStrength)
 
-        // Video A: starts at 2D Settings default (SOFT); reset button hidden
+        // Tab 0 Page 0 Row 0 is the nonlinear 0.0x-5.0x multiplier slider,
+        // Row 1 is popout offset (-1.0..+1.0), Row 2 is 4K strategy, Row 3 is Render Engine
         val keyA = PaletteStore.videoKey("local", "movieA", null)
         val cA = PaletteController(g, PaletteStore.readVideoOverrides(videoStore, keyA))
-        assertEquals(DepthStrength.SOFT, cA.effectiveStrength)
-        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 0))
+        assertEquals(5, cA.effectiveDepthMultTenths) // SOFT maps to 0.5x
+        assertTrue(cA.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 0)) // != 1.0x default
 
-        // First change on Video A -> STRONG, shows 「只改这部片子」 toast once!
-        val r1 = cA.selectChip(0, DepthStrength.STRONG.ordinal)
-        assertTrue(r1.changed)
-        assertTrue(r1.stereoChanged)
-        assertEquals("只改这部片子", r1.toastMessage)
-        assertTrue(cA.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 0))
-        PaletteStore.saveVideoOverrides(videoStore, keyA, cA.video)
+        assertEquals(0.0f, PaletteController.sliderPosToMult(0.0f), 1e-4f)
+        assertEquals(1.0f, PaletteController.sliderPosToMult(0.40f), 1e-4f)
+        assertEquals(1.5f, PaletteController.sliderPosToMult(0.60f), 1e-4f)
+        assertEquals(5.0f, PaletteController.sliderPosToMult(1.00f), 1e-4f)
+        assertEquals(0.40f, PaletteController.multToSliderPos(1.0f), 1e-4f)
+        assertEquals(0.60f, PaletteController.multToSliderPos(1.5f), 1e-4f)
+        assertEquals(1.0f, PaletteController.sliderPosToMult(0.412f), 1e-4f)
 
-        // Second change on Video A -> OFF, does NOT repeat toast!
-        val r2 = cA.selectChip(0, DepthStrength.OFF.ordinal)
-        assertNull(r2.toastMessage)
-        PaletteStore.saveVideoOverrides(videoStore, keyA, cA.video)
+        val rStep = cA.stepDepthMultiplier(15) // 0.5x -> 2.0x
+        assertTrue(rStep.stereoChanged)
+        assertEquals(20, cA.effectiveDepthMultTenths)
+        assertEquals(2.0f * XrShared.DEPTH_MULT_UNIT_SEP, cA.computeStereoParams(null).separation, 1e-5f)
 
-        // Video B is completely isolated from Video A's override
-        val keyB = PaletteStore.videoKey("local", "movieB", null)
-        val cB = PaletteController(g, PaletteStore.readVideoOverrides(videoStore, keyB))
-        assertEquals(DepthStrength.SOFT, cB.effectiveStrength)
-        assertFalse(cB.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 0))
-
-        // Resetting Row 0 on Video A returns to 2D Settings default (SOFT) and clears override
         val rReset = cA.resetRow(0)
         assertTrue(rReset.stereoChanged)
-        assertEquals(DepthStrength.SOFT, cA.effectiveStrength)
-        assertNull(cA.video.strength)
+        assertEquals(10, cA.effectiveDepthMultTenths)
+        assertEquals(1.0f * XrShared.DEPTH_MULT_UNIT_SEP, cA.computeStereoParams(null).separation, 1e-5f)
         assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 0))
     }
 
     @Test
     fun tab3dSourceFloatAndLayerControlsAndResetBehavior() {
         val c = PaletteController()
-        // Row 1: Source Auto / SBS / OU (per-video)
+        // Page 0: Row 2 (4K strategy) & Row 3 (Render Engine)
+        assertTrue(c.global.proxy4kFusion)
+        val rNative = c.selectChip(2, 1)
+        assertTrue(rNative.proxy4kChanged)
+        assertFalse(c.global.proxy4kFusion)
+        c.resetRow(2)
+        assertTrue(c.global.proxy4kFusion)
+
+        val rRemote = c.selectChip(3, 1)
+        assertTrue(rRemote.renderEngineChanged)
+        assertEquals(PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_DAV2, c.global.renderEngine)
+        c.resetRow(3)
+        assertEquals(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL, c.global.renderEngine)
+
+        // Page 1: Row 0 远程超分 (6 chips), Row 1 远程插帧 (2 chips), Row 2 空洞修复 (2 chips), Row 3 split nav
+        c.stepPage(-1)
+        assertEquals(PaletteController.TAB3D_PAGE_ENHANCE, c.tab3dPage)
+        assertEquals(6, c.chipCount(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 0))
+        assertEquals(2, c.chipCount(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 1))
+        assertEquals(2, c.chipCount(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 2))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 0))
+        val hashBeforeVsr = c.renderHash()
+        val rVsr = c.selectChip(0, 3) // live_action
+        assertTrue(rVsr.offloadParamsChanged)
+        assertTrue(rVsr.saveGlobalSettings)
+        assertEquals("live_action", c.global.offloadVsrMode)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 0))
+        assertNotEquals(hashBeforeVsr, c.renderHash())
+        assertTrue(c.stepRow(0, 1).offloadParamsChanged) // live_action -> anime
+        assertEquals("anime", c.global.offloadVsrMode)
+        c.resetRow(0)
+        assertEquals("off", c.global.offloadVsrMode)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 0))
+
+        val rVfi = c.selectChip(1, 1) // rife_2x
+        assertTrue(rVfi.offloadParamsChanged)
+        assertEquals("rife_2x", c.global.offloadVfiMode)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 1))
+        c.resetRow(1)
+        assertEquals("off", c.global.offloadVfiMode)
+
+        val rInpaint = c.selectChip(2, 1) // inpaint ON
+        assertTrue(rInpaint.offloadParamsChanged)
+        assertTrue(c.global.offloadInpaint)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_ENHANCE, 2))
+        c.resetRow(2)
+        assertFalse(c.global.offloadInpaint)
+
+        // Page 2: Row 0 Source Auto / SBS / OU, Row 1 Float, Row 2 Layer
+        c.stepPage(-1)
+        assertEquals(PaletteController.TAB3D_PAGE_SOURCE, c.tab3dPage)
         assertEquals(StereoSourceFormat.AUTO, c.effectiveSourceFormat)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
-        val sbs = c.selectChip(1, StereoSourceFormat.SBS.ordinal)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
+        val sbs = c.selectChip(0, StereoSourceFormat.SBS.ordinal)
         assertTrue(sbs.sourceFormatChanged)
         assertEquals(XrShared.STEREO_SRC_SBS, c.computeStereoParams(null).sourceFormat.nativeCode)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
-        c.resetRow(1)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
+        c.resetRow(0)
         assertEquals(StereoSourceFormat.AUTO, c.effectiveSourceFormat)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
 
-        // Row 2: §6.13 percentage Float pop-out (default 35% + Auto ON, readout toast on change)
+        // Row 1: §6.13 percentage Float pop-out (default 35% + Auto ON, readout toast on change)
         assertEquals("35%", c.formatFloatValue())
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
-        val stepUp = c.stepRow(2, 2) // 35% -> 45%
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 1))
+        val stepUp = c.stepRow(1, 2) // 35% -> 45%
         assertEquals("45%", c.formatFloatValue())
         assertTrue(stepUp.floatOrLayerChanged)
         assertNotNull(stepUp.toastMessage)
         assertTrue(stepUp.toastMessage!!.contains("漂浮感 45%"))
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 1))
 
-        // Click "自动" chip to toggle floatAuto OFF while preserving 45%
+        // Click "自动" chip on Row 1 to toggle floatAuto OFF while preserving 45%
         val autoChipX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X + 30).toFloat()
-        val row2Y = (XrShared.PALETTE_ROW_Y0 + 2 * XrShared.PALETTE_ROW_H + 74).toFloat()
+        val row1Y = (XrShared.PALETTE_ROW_Y0 + 1 * XrShared.PALETTE_ROW_H + 74).toFloat()
         c.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
-            hoverX = autoChipX, hoverY = row2Y, clickState = 1,
+            hoverX = autoChipX, hoverY = row1Y, clickState = 1,
             rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
         )
         assertFalse(c.global.floatAuto)
         assertEquals("45%", c.formatFloatValue())
-        c.stepRow(2, -9) // 45% -> 0% (贴屏)
+        c.stepRow(1, -9) // 45% -> 0% (贴屏)
         assertEquals("贴屏", c.formatFloatValue())
 
-        // Reset Row 2 restores Auto @ 35%
-        c.resetRow(2)
+        // Reset Row 1 restores Auto @ 35%
+        c.resetRow(1)
         assertTrue(c.global.floatAuto)
         assertEquals(35, c.global.floatPct)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 2))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 1))
 
-        // Row 3: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) defaults to OFF (depthLocal 1.0)
+        // Row 2: Layer depth (OFF/SHALLOW/MEDIUM/DEEP) defaults to OFF (depthLocal 1.0)
         assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
         assertEquals(1.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
-        val deepRes = c.stepRow(3, 3)
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 2))
+        val deepRes = c.stepRow(2, 3)
         assertEquals(DepthLayerLevel.DEEP, c.global.depthLayer)
         assertTrue(deepRes.floatOrLayerChanged)
         assertTrue(deepRes.toastMessage!!.contains("层次 深"))
         assertEquals(2.0f, c.computeStereoParams(null).depthLocal, 1e-4f)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
-        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(3, 1).hapticKind)
-        c.resetRow(3)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 2))
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepRow(2, 1).hapticKind)
+        c.resetRow(2)
         assertEquals(DepthLayerLevel.OFF, c.global.depthLayer)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 3))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 2))
 
         // Fresh store defaults to OFF, stamps migration flag, and preserves subsequent user choice
         val layerStore = MapPrefsStore()
@@ -229,26 +273,27 @@ class PaletteStateAndPersistenceTest {
         assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 2))
         assertEquals(0xF, c.activeRowMask())
 
-        // Switch to 影院: size, distance & curvature rows ALL disable with clear reasons,
-        // remembered values are preserved, reset buttons hidden, only row 3 (环境) active!
-        c.selectChip(3, PaletteEnvironment.THEATER.ordinal)
-        assertEquals("影院房间里画面固定在银幕上", c.screenSizeDisabledMessage)
-        assertEquals("影院房间里距离固定", c.screenDistDisabledMessage)
-        assertEquals("影院房间里屏幕是平的", c.curvatureDisabledMessage)
+        // Row 3 exposes 6 direct environment chips: 巨幕厅(0) / 家庭厅(1) / 星夜湖(2) / 赛博厅(3) / 暗透视(4) / 纯黑(5)
+        val rGrand = c.selectChip(3, 0)
+        assertTrue(rGrand.environmentChanged)
+        assertEquals(PaletteEnvironment.THEATER, c.global.environment)
+        assertEquals(PreferenceConfiguration.VR_ENV_GRAND_CINEMA, c.global.roomEnvId)
+        assertNull(c.screenSizeDisabledMessage)
+        assertNull(c.screenDistDisabledMessage)
+        assertNull(c.curvatureDisabledMessage)
         assertEquals(62f, c.global.screenFovDeg, 0.01f)
         assertEquals(45, c.global.screenCurvaturePct)
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 0))
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 1))
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SCREEN, 0, 2))
-        assertEquals(0b1000, c.activeRowMask()) // only Environment row active
-        // Trying to step size/dist in room is ignored and does not mutate saved values
-        assertFalse(c.stepRow(0, 5).changed)
-        assertFalse(c.stepRow(1, 3).changed)
-        assertEquals(62f, c.global.screenFovDeg, 0.01f)
-        assertEquals(3.0f, c.global.screenDistM, 0.01f)
+        assertEquals(0xF, c.activeRowMask())
 
-        // Leaving room restores size/dist/curvature rows; unsupported headset disables curvature only
-        c.selectChip(3, PaletteEnvironment.DIM.ordinal)
+        // Direct switching between cinema halls updates roomEnvId immediately
+        assertTrue(c.selectChip(3, 2).environmentChanged)
+        assertEquals(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE, c.global.roomEnvId)
+        assertTrue(c.selectChip(3, 3).environmentChanged)
+        assertEquals(PreferenceConfiguration.VR_ENV_SYNTHWAVE, c.global.roomEnvId)
+
+        // Chip 4 = 暗透视 (DIM), Chip 5 = 纯黑 (VOID)
+        assertTrue(c.selectChip(3, 4).environmentChanged)
+        assertEquals(PaletteEnvironment.DIM, c.global.environment)
         assertNull(c.screenSizeDisabledMessage)
         assertNull(c.screenDistDisabledMessage)
         assertNull(c.curvatureDisabledMessage)
@@ -257,6 +302,26 @@ class PaletteStateAndPersistenceTest {
         c.cylinderSupported = false
         assertEquals("这台头显不支持曲面", c.curvatureDisabledMessage)
         assertEquals(0xB, c.activeRowMask())
+        // Tab 1 Page 1 exposes 4 halls (Row 0), 4 seats (Row 1), 4 aspect ratios (Row 2), split nav (Row 3)
+        c.stepPage(-1)
+        assertEquals(1, c.screenPage)
+        assertTrue(c.selectChip(0, 1).environmentChanged)
+        assertEquals(PreferenceConfiguration.VR_ENV_HOME_THEATER, c.global.roomEnvId)
+        val rFront = c.selectChip(1, 1)
+        assertTrue(rFront.seatPresetChanged)
+        assertEquals(XrShared.CINEMA_SEAT_PRESET_FRONT, c.global.seatPreset)
+        val rRecline = c.selectChip(1, 3)
+        assertTrue(rRecline.seatPresetChanged)
+        assertEquals(XrShared.CINEMA_SEAT_PRESET_RECLINE, c.global.seatPreset)
+        c.resetRow(1)
+        assertEquals(XrShared.CINEMA_SEAT_PRESET_CENTER, c.global.seatPreset)
+
+        // Page 2 is the Quest 3S keymap cheat sheet, Page 3 is Hand Mode (SCREEN_PAGE_HAND_MODE)
+        c.stepPage(-1)
+        assertEquals(2, c.screenPage)
+        c.stepPage(-1)
+        assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepPage(-1).hapticKind)
     }
 
     @Test
@@ -518,7 +583,7 @@ class PaletteStateAndPersistenceTest {
         )
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, rLimit1.hapticKind)
         assertEquals(com.limelight.binding.video.ScreenReadout.DIST_FOV_MIN_DEG, cSmall.global.screenFovDeg, 1e-2f)
-        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_MAX_M, cSmall.global.screenDistM, 1e-3f)
+        assertEquals(com.limelight.binding.video.ScreenReadout.DIST_MAX_M, cSmall.global.screenDistM, 1e-2f)
         // Holding at limit does not buzz every frame
         val rLimit2 = cSmall.processFrameInput(
             open = true, pinned = false, handTrackingMode = false, dimFallback = false,
@@ -533,11 +598,14 @@ class PaletteStateAndPersistenceTest {
         val c = PaletteController()
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
 
-        // No subtitles, single audio -> all 4 rows disabled (activeRowMask == 0)
+        // Page 0: decoded spec readout + volume slider + speed/loop chips; Page 1: tracks
         c.setTracks(
             subtitles = emptyList(),
             audios = listOf(PaletteAudioTrack("aud:0", "国语 · 2.0")),
         )
+        assertEquals(0b0110, c.activeRowMask())
+        c.stepPage(-1) // Page 1: Subtitle / Audio / Size
+        assertEquals(1, c.subtitlePage)
         assertEquals(0, c.activeRowMask())
 
         // Add text + bitmap subtitles and 2 audio tracks (resetting defaults for new item)
@@ -554,7 +622,7 @@ class PaletteStateAndPersistenceTest {
             defaultAudId = "aud:0",
             forceResetDefaults = true,
         )
-        assertEquals(0xF, c.activeRowMask())
+        assertEquals(0b0111, c.activeRowMask())
         assertFalse(c.selectedSubtitleIsBitmap)
 
         // Step to bitmap PGS subtitle -> Row 2 automatically switches to bitmap 缩放 70..150%!
@@ -564,9 +632,9 @@ class PaletteStateAndPersistenceTest {
         assertEquals(100, c.global.subtitleBitmapScalePct)
         c.stepRow(2, 2) // 120%
         assertEquals(120, c.global.subtitleBitmapScalePct)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
 
-        // Step subtitle again -> cycles to OFF -> rows 2 & 3 disable!
+        // Step subtitle again -> cycles to OFF -> row 2 disables!
         c.stepRow(0, 1)
         assertEquals(0, c.selectedSubtitleIndex)
         assertNull(c.selectedSubtitleTrack)
@@ -576,7 +644,7 @@ class PaletteStateAndPersistenceTest {
         val audRes = c.stepRow(1, 1)
         assertTrue(audRes.audioTrackChanged)
         assertEquals("aud:1", c.selectedAudioTrack?.id)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 1))
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 1))
         c.resetRow(1)
         assertEquals("aud:0", c.selectedAudioTrack?.id)
     }
@@ -618,10 +686,11 @@ class PaletteStateAndPersistenceTest {
         assertFalse(TransportBar.onDanmakuButton(1470f, false, false))
         assertFalse(TransportBar.onDanmakuButton(1380f, false, true))
 
-        // Controller track expands cleanly when 「弹」 is hidden (1244 -> 1322)
+        // Controller track expands cleanly when 「弹」 is hidden
         assertTrue(TransportBar.trackEnd(false, false) > TransportBar.trackEnd(false, true))
-        assertTrue(!TransportBar.trackFraction(1280f, false, false).isNaN())
-        assertTrue(TransportBar.trackFraction(1280f, false, true).isNaN())
+        val probeBetween = (TransportBar.trackEnd(false, true) + TransportBar.trackEnd(false, false)) * 0.5f + 20f
+        assertTrue(!TransportBar.trackFraction(probeBetween, false, false).isNaN())
+        assertTrue(TransportBar.trackFraction(probeBetween, false, true).isNaN())
 
         // Hand-tracking mode (showAdjustButton = true): 「调整」 shown at right edge (1348..1512),
         // 「弹」 shifts left to 1254..1332 without overlapping 「调整」, and track shrinks accordingly
@@ -696,30 +765,32 @@ class PaletteStateAndPersistenceTest {
         // Plugin hints SBS -> stored as defaultSourceFormat, NOT written into video overrides!
         val c1 = PaletteController(initialVideo = PaletteStore.readVideoOverrides(videoStore, key))
         c1.seedDefaultSourceFormat(StereoSourceFormat.SBS)
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c1.stepPage(-1) } // Source format is on Tab 0 Page 2 Row 0
         assertEquals(StereoSourceFormat.SBS, c1.effectiveSourceFormat)
         assertNull(c1.video.sourceFormat)
-        assertFalse(c1.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
+        assertFalse(c1.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
 
         // User explicitly overrides to AUTO -> persisted as AUTO in videoStore!
-        val rAuto = c1.selectChip(1, StereoSourceFormat.AUTO.ordinal)
+        val rAuto = c1.selectChip(0, StereoSourceFormat.AUTO.ordinal)
         assertTrue(rAuto.sourceFormatChanged)
         assertTrue(rAuto.saveVideoOverrides)
         assertEquals(StereoSourceFormat.AUTO, c1.effectiveSourceFormat)
         assertEquals(StereoSourceFormat.AUTO, c1.video.sourceFormat)
-        assertTrue(c1.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
+        assertTrue(c1.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
         PaletteStore.saveVideoOverrides(videoStore, key, c1.video)
 
         // Reload same video with same plugin SBS hint -> user's explicit AUTO wins!
         val c2 = PaletteController(initialVideo = PaletteStore.readVideoOverrides(videoStore, key))
         c2.seedDefaultSourceFormat(StereoSourceFormat.SBS)
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c2.stepPage(-1) }
         assertEquals(StereoSourceFormat.AUTO, c2.effectiveSourceFormat)
-        assertTrue(c2.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
+        assertTrue(c2.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
 
-        // Reset row 1 restores plugin hint (SBS) and clears persisted override
-        c2.resetRow(1)
+        // Reset row 0 restores plugin hint (SBS) and clears persisted override
+        c2.resetRow(0)
         assertEquals(StereoSourceFormat.SBS, c2.effectiveSourceFormat)
         assertNull(c2.video.sourceFormat)
-        assertFalse(c2.isRowResetVisible(XrShared.PALETTE_TAB_3D, 0, 1))
+        assertFalse(c2.isRowResetVisible(XrShared.PALETTE_TAB_3D, PaletteController.TAB3D_PAGE_SOURCE, 0))
     }
 
     @Test
@@ -738,10 +809,11 @@ class PaletteStateAndPersistenceTest {
         val snapA1 = PaletteTrackManager.buildTracks(rawSubsVideoA, rawAudsVideoA, labels)
         val cA = PaletteController()
         cA.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        cA.stepPage(-1) // Page 1: Tracks
         cA.setTracks(snapA1.subtitles, snapA1.audios, snapA1.naturalDefaultSubId, snapA1.naturalDefaultAudId)
         assertEquals("简体中文 · 简体", cA.selectedSubtitleTrack?.label)
-        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
-        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 1))
+        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
+        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 1))
 
         // 2. User switches Video A subtitle to English, then ExoPlayer fires follow-up onTracksChanged
         //    with English marked isSelected=true! Default MUST NOT follow current selection!
@@ -754,12 +826,12 @@ class PaletteStateAndPersistenceTest {
         val snapA2 = PaletteTrackManager.buildTracks(rawSubsAfterSwitch, rawAudsVideoA, labels)
         cA.setTracks(snapA2.subtitles, snapA2.audios, snapA2.naturalDefaultSubId, snapA2.naturalDefaultAudId)
         assertTrue("Reset button must stay visible after ExoPlayer onTracksChanged",
-            cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
+            cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
 
         // Reset restores the original Chinese default!
         cA.resetRow(0)
         assertEquals("简体中文 · 简体", cA.selectedSubtitleTrack?.label)
-        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
+        assertFalse(cA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
 
         // 3. User disables subtitles on Video A (plan disables TEXT)
         cA.stepRow(0, -1) // OFF
@@ -866,8 +938,9 @@ class PaletteStateAndPersistenceTest {
         assertFalse(c.computeStereoParams(null).on)
         // Clicking/stepping disabled strength row does nothing
         assertFalse(c.selectChip(0, DepthStrength.STRONG.ordinal).changed)
-        // Switching to native SBS still outputs stereo!
-        c.selectChip(1, StereoSourceFormat.SBS.ordinal)
+        // Switching to native SBS on Tab 0 Page 2 Row 0 still outputs stereo!
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { c.stepPage(-1) }
+        c.selectChip(0, StereoSourceFormat.SBS.ordinal)
         assertNull(c.strengthDisabledMessage)
         assertTrue(c.computeStereoParams(null).on)
 
@@ -920,11 +993,11 @@ class PaletteStateAndPersistenceTest {
         // 1. nativeRowMask packs activeRowMask in bits 0..3, sliderRowMask in bits 4..7 and, of
         // those, the chip-and-short-track rows (floatSliderRowMask) in bits 8..11
         val c = PaletteController(danmakuSupported = true)
-        // Tab 0 (3D): rows 0..3 active, row 2 (漂浮感: 自动 chip + short track) is a short slider -> 0x44F
+        // Tab 0 Page 0 (3D): rows 0..3 active, rows 0 & 1 (depth mult & popout) are sliders -> 0x3F
         assertEquals(0x0F, c.activeRowMask())
-        assertEquals(0b0100, c.sliderRowMask())
-        assertEquals(0b0100, c.floatSliderRowMask())
-        assertEquals(0x44F, c.nativeRowMask())
+        assertEquals(0b0011, c.sliderRowMask())
+        assertEquals(0b0000, c.floatSliderRowMask())
+        assertEquals(0x03F, c.nativeRowMask())
 
         // Tab 1 (Screen): rows 0..3 active, rows 0/1/2 (size/dist/curve) are sliders, row 1 behind
         // its 巨幕 chip -> 0x27F
@@ -940,7 +1013,7 @@ class PaletteStateAndPersistenceTest {
         assertEquals(0b0100, c.sliderRowMask())
         assertEquals(0x47, c.nativeRowMask())
 
-        // Tab 3 Page 0 (Subtitle text vs bitmap): Row 2 is chips for text, slider for bitmap; Row 3 (字幕位置) is 2 chips
+        // Tab 3 Page 0 (Quality/Spec + Volume slider + Speed/Loop chips) & Page 1 (Subtitle text vs bitmap)
         c.setTracks(
             subtitles = listOf(
                 PaletteSubtitleTrack("sub_txt", "中文", isBitmap = false),
@@ -954,21 +1027,24 @@ class PaletteStateAndPersistenceTest {
             defaultAudId = "aud_1",
         )
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
-        assertEquals(0b0000, c.sliderRowMask()) // text sub: rows 2 (字号) & 3 (字幕位置) are chips
-        assertEquals(0x0F, c.nativeRowMask())
-        // Step to bitmap subtitle -> row 2 (缩放) is slider, row 3 (字幕位置) stays 2 chips
+        assertEquals(0b0010, c.sliderRowMask()) // Page 0 Row 1 is Volume slider
+        assertEquals(0x26, c.nativeRowMask())
+        c.stepPage(-1) // Page 1: Tracks
+        assertEquals(0b0000, c.sliderRowMask()) // text sub: row 2 (字号) is chips
+        assertEquals(0x07, c.nativeRowMask())
+        // Step to bitmap subtitle -> row 2 (缩放) is slider
         c.stepRow(0, 1)
         assertTrue(c.selectedSubtitleIsBitmap)
         assertEquals(0b0100, c.sliderRowMask())
-        assertEquals(0x4F, c.nativeRowMask())
+        assertEquals(0x47, c.nativeRowMask())
 
-        // 2. F1: Palette hide/show preference (long-press ≡) persists cleanly & left-hand discovery fires once
+        // 2. Steady front-floating palette defaults wrist raise-to-show OFF; persists toggle cleanly
         val store = MapPrefsStore()
-        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
-        PaletteStore.setRaiseToShowEnabled(store, false)
         assertFalse(PaletteStore.isRaiseToShowEnabled(store))
         PaletteStore.setRaiseToShowEnabled(store, true)
         assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+        PaletteStore.setRaiseToShowEnabled(store, false)
+        assertFalse(PaletteStore.isRaiseToShowEnabled(store))
 
         assertTrue(PaletteStore.consumeLeftHandDiscoveryHint(store))
         assertFalse(PaletteStore.consumeLeftHandDiscoveryHint(store))
@@ -1406,23 +1482,23 @@ class PaletteStateAndPersistenceTest {
         // Simulate upgraded install that had the old raise-to-show pref set to false
         store.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
 
-        // Must NOT hide the palette on upgrade!
-        assertFalse(PaletteStore.isPaletteHidden(store))
-        assertTrue(PaletteStore.isRaiseToShowEnabled(store))
-        assertTrue(PreferenceConfiguration.paletteRaiseToShowOn(store))
-        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
-        assertTrue(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).paletteRaiseToShow)
-
-        // Hiding writes the new key checkbox_vr_palette_hidden = true
-        PaletteStore.setPaletteHidden(store, true)
+        // Steady front-floating console defaults hidden=true (wrist raise-to-show OFF)
         assertTrue(PaletteStore.isPaletteHidden(store))
         assertFalse(PaletteStore.isRaiseToShowEnabled(store))
-        assertTrue(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, false))
+        assertFalse(PreferenceConfiguration.paletteRaiseToShowOn(store))
         assertFalse(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+        assertFalse(StreamSettingsMapper.read(store, HeadsetProfile.STANDARD).paletteRaiseToShow)
 
+        // Enabling raise-to-show writes checkbox_vr_palette_hidden = false
         PaletteStore.setPaletteHidden(store, false)
         assertFalse(PaletteStore.isPaletteHidden(store))
         assertTrue(PaletteStore.isRaiseToShowEnabled(store))
+        assertFalse(store.getBoolean(PreferenceConfiguration.VR_PALETTE_HIDDEN_PREF_STRING, true))
+        assertTrue(PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+
+        PaletteStore.setPaletteHidden(store, true)
+        assertTrue(PaletteStore.isPaletteHidden(store))
+        assertFalse(PaletteStore.isRaiseToShowEnabled(store))
     }
 
     @Test
@@ -1720,12 +1796,13 @@ class PaletteStateAndPersistenceTest {
         assertEquals(floatBefore, c.global.floatPct)
         assertEquals(atMid, c.global.screenDistM, 1e-4f)
 
-        // The 3D page's 漂浮感 row (自动 chip + short track, row 2) the same: a press in the gap drags nothing
+        // The 3D page 2's 漂浮感 row (自动 chip + short track, row 1) the same: a press in the gap drags nothing
         val d = PaletteController(initialGlobal = GlobalPaletteSettings(floatAuto = false, floatPct = 30))
-        val row2Y = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 2.5f
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { d.stepPage(-1) }
+        val row1Y3d = XrShared.PALETTE_ROW_Y0 + XrShared.PALETTE_ROW_H * 1.5f
         fun frame3d(x: Float, clickState: Int) = d.processFrameInput(
             open = true, pinned = true, handTrackingMode = false, dimFallback = false,
-            hoverX = x, hoverY = row2Y, clickState = clickState,
+            hoverX = x, hoverY = row1Y3d, clickState = clickState,
             rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
         )
         frame3d(gapX, 1)

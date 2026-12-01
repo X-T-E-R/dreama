@@ -458,8 +458,8 @@ class StreamSettingsMapperTest {
         val store = MapPrefsStore()
         val defSnap = StreamSettingsMapper.read(store, HeadsetProfile.STANDARD)
         val defCfg = PreferenceConfiguration.readPreferences(store, HeadsetProfile.STANDARD)
-        assertTrue("Raise-to-show defaults ON per §6.3", defSnap.paletteRaiseToShow)
-        assertTrue(defCfg.vrPaletteRaiseToShow)
+        assertFalse("Steady front-floating Quick Console defaults wrist raise-to-show OFF", defSnap.paletteRaiseToShow)
+        assertFalse(defCfg.vrPaletteRaiseToShow)
         assertFalse("Debug controller poke defaults OFF per §6.3", defSnap.debugPalettePoke)
         assertFalse(defCfg.vrPaletteDebugPoke)
         assertFalse("P1: Debug hand-tracking palm-up raise defaults OFF", defSnap.debugPaletteHandRaise)
@@ -483,11 +483,11 @@ class StreamSettingsMapperTest {
         assertTrue(updatedSnap.debugPaletteHandPoke)
         assertTrue(updatedCfg.vrPaletteDebugHandPoke)
 
-        // A8: Legacy raise-to-show=false key on an upgraded install never leaves palette hidden
+        // Default steady front-floating Quick Console keeps wrist raise-to-show OFF
         val upgraded = MapPrefsStore()
         upgraded.putBoolean(PreferenceConfiguration.VR_PALETTE_RAISE_TO_SHOW_PREF_STRING, false)
-        assertTrue(StreamSettingsMapper.read(upgraded, HeadsetProfile.STANDARD).paletteRaiseToShow)
-        assertTrue(PreferenceConfiguration.readPreferences(upgraded, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
+        assertFalse(StreamSettingsMapper.read(upgraded, HeadsetProfile.STANDARD).paletteRaiseToShow)
+        assertFalse(PreferenceConfiguration.readPreferences(upgraded, HeadsetProfile.STANDARD).vrPaletteRaiseToShow)
     }
 
     @Test

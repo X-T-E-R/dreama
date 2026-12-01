@@ -3708,8 +3708,33 @@ static void testGripToAimFallbackContinuity(void) {
     CHECK(paletteNormalAngleDeg(palColdHeld, head) < PALETTE_RAISE_NORM_ENTER_DEG);
 }
 
+static void testSteadyFrontQuickConsole(void) {
+    PaletteState st;
+    paletteInit(&st);
+    paletteSetRaiseToShow(&st, 0);
+    XrPosef head = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 1.5f, 0.0f } };
+
+    st.pinFar = 1;
+    paletteToggleSteadyFront(&st, head, 0, 1000000000LL);
+    CHECK(st.open == 1 && st.pinned == 1 && st.pinFar == 0);
+    CHECK_NEAR(paletteWidthM(&st), 0.32f, 1e-3f);
+    CHECK_NEAR(paletteHeightM(&st), 0.24f, 1e-3f);
+    Vec3 delta = {
+        st.currentPose.position.x - head.position.x,
+        st.currentPose.position.y - head.position.y,
+        st.currentPose.position.z - head.position.z
+    };
+    float dLen = sqrtf(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    CHECK_NEAR(dLen, PALETTE_STEADY_DIST_M, 1e-3f);
+    CHECK(delta.y < -0.10f && delta.z < -0.55f);
+
+    paletteToggleSteadyFront(&st, head, 0, 1500000000LL);
+    CHECK(st.open == 0);
+}
+
 int main(void) {
     testPaletteStaysInFrontOfNearScreen();
+    testSteadyFrontQuickConsole();
     testPaletteFarPin();
     testPaletteFarPinDrag();
     testPaletteFarPinGoneFlat();

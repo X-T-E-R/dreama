@@ -83,6 +83,7 @@ class WallPluginSourceManager(
         val displayName: String,
         val instanceUpdatedAt: Long,
         val authState: String,
+        val authUserJson: String?,
         val pluginVersion: String,
         val pluginSha256: String,
         val pluginUpdatedAt: Long,
@@ -99,6 +100,7 @@ class WallPluginSourceManager(
     private val pluginSemaphore = Semaphore(permits = maxConcurrentPluginLoads)
     private val activeBySourceId = LinkedHashMap<String, Pair<InstanceSignature, MediaSource>>()
     private val refreshJobs = ConcurrentHashMap<String, Job>()
+    private val refreshGen = ConcurrentHashMap<String, Long>()
     private val instanceToPluginId = ConcurrentHashMap<String, String>()
 
     fun pluginIdForSource(source: MediaSource): String? {
@@ -142,6 +144,7 @@ class WallPluginSourceManager(
                 displayName = inst.displayName,
                 instanceUpdatedAt = inst.updatedAt,
                 authState = inst.authState,
+                authUserJson = inst.authUserJson,
                 pluginVersion = pkg.version,
                 pluginSha256 = pkg.sha256,
                 pluginUpdatedAt = pkg.updatedAt,
@@ -158,6 +161,7 @@ class WallPluginSourceManager(
             if (existingId !in desiredIds) {
                 iter.remove()
                 removed += existingId
+                refreshGen.compute(existingId) { _, v -> (v ?: 0L) + 1L }
                 refreshJobs.remove(existingId)?.cancel()
             }
         }
@@ -166,9 +170,12 @@ class WallPluginSourceManager(
         val ordered = LinkedHashMap<String, Pair<InstanceSignature, MediaSource>>()
         for ((sourceId, sig) in desired) {
             val prev = activeBySourceId[sourceId]
-            if (prev != null && prev.first == sig) {
+            val prevClosed = (prev?.second as? PluginMediaSource)?.isClosed == true
+            if (prev != null && !prevClosed && prev.first == sig) {
                 ordered[sourceId] = prev
             } else {
+                refreshGen.compute(sourceId) { _, v -> (v ?: 0L) + 1L }
+                refreshJobs.remove(sourceId)?.cancel()
                 val opened = try {
                     withContext(ioDispatcher) { openSource(sig.instanceId) }
                 } catch (e: CancellationException) {
@@ -218,6 +225,7 @@ class WallPluginSourceManager(
         onReady: ((sourceId: String, shelves: List<Shelf>) -> Unit)? = null,
     ): Job {
         val sourceId = source.source.id
+        val gen = refreshGen.compute(sourceId) { _, v -> (v ?: 0L) + 1L } ?: 1L
         refreshJobs.remove(sourceId)?.cancel()
         if (forceLoadingState || shelves[sourceId] !is Load.Ready) {
             shelves[sourceId] = Load.Loading
@@ -232,6 +240,8 @@ class WallPluginSourceManager(
                 LimeLog.warning("depth3d: ${source.source.name} home failed: ${e.javaClass.simpleName}")
                 Load.Failed(e)
             }
+            // Discard late shelf writes after a source replacement, edit, or removal
+            if (refreshGen[sourceId] != gen) return@launch
             shelves[sourceId] = outcome
             if (outcome is Load.Ready) {
                 onReady?.invoke(sourceId, outcome.value)
@@ -242,10 +252,12 @@ class WallPluginSourceManager(
     }
 
     fun cancelSource(sourceId: String) {
+        refreshGen.compute(sourceId) { _, v -> (v ?: 0L) + 1L }
         refreshJobs.remove(sourceId)?.cancel()
     }
 
     fun cancelAll() {
+        refreshJobs.keys.forEach { id -> refreshGen.compute(id) { _, v -> (v ?: 0L) + 1L } }
         refreshJobs.values.forEach { it.cancel() }
         refreshJobs.clear()
     }

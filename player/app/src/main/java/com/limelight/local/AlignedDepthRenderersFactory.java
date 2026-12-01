@@ -47,6 +47,7 @@ public class AlignedDepthRenderersFactory extends LocalRenderersFactory {
     public static final class DepthAlignClockMath {
         public static final long MAX_APPLIED_DELAY_NS = 120_000_000L;
         public static final long MAX_RELEASE_LEAD_CLAMP_NS = 60_000_000L;
+        public static final long MAX_BT_AUDIO_LAG_MS = 500L;
 
         private DepthAlignClockMath() {
         }
@@ -87,11 +88,37 @@ public class AlignedDepthRenderersFactory extends LocalRenderersFactory {
                                              float playbackSpeed, boolean playing,
                                              boolean isLive, boolean eligible,
                                              boolean isDecodeOnlyBuffer) {
+            return shiftedPositionUsWithAudioLag(
+                    audioPositionUs, appliedDelayNs, 0L, playbackSpeed, playing,
+                    isLive, eligible, isDecodeOnlyBuffer);
+        }
+
+        public static long computeEffectiveVideoLeadUs(long appliedDelayNs, long btAudioLagMs,
+                                                       float playbackSpeed, boolean playing,
+                                                       boolean isLive, boolean depthAlignEligible) {
+            long depthLeadUs = computeLeadMediaUs(
+                    appliedDelayNs, playbackSpeed, playing, isLive, depthAlignEligible);
+            if (!playing || btAudioLagMs == 0L) {
+                return depthLeadUs;
+            }
+            long clampedLagMs = Math.max(-MAX_BT_AUDIO_LAG_MS, Math.min(MAX_BT_AUDIO_LAG_MS, btAudioLagMs));
+            float spd = (Float.isFinite(playbackSpeed)
+                    && playbackSpeed >= 0.25f && playbackSpeed <= 4.0f)
+                    ? playbackSpeed : 1.0f;
+            long btLagMediaUs = Math.round((clampedLagMs * 1000.0) * (double) spd);
+            return depthLeadUs - btLagMediaUs;
+        }
+
+        public static long shiftedPositionUsWithAudioLag(long audioPositionUs, long appliedDelayNs,
+                                                         long btAudioLagMs, float playbackSpeed,
+                                                         boolean playing, boolean isLive,
+                                                         boolean depthAlignEligible,
+                                                         boolean isDecodeOnlyBuffer) {
             if (isDecodeOnlyBuffer) {
                 return audioPositionUs;
             }
-            return audioPositionUs + computeLeadMediaUs(
-                    appliedDelayNs, playbackSpeed, playing, isLive, eligible);
+            return audioPositionUs + computeEffectiveVideoLeadUs(
+                    appliedDelayNs, btAudioLagMs, playbackSpeed, playing, isLive, depthAlignEligible);
         }
 
         /**
@@ -237,14 +264,31 @@ public class AlignedDepthRenderersFactory extends LocalRenderersFactory {
     private volatile float playbackSpeed = 1.0f;
     private volatile boolean isLive;
     private volatile float contentFps = 30.0f;
+    private volatile boolean depthAlignEnabled = true;
+    private volatile long bluetoothAudioLagMs = 0L;
 
     public AlignedDepthRenderersFactory(Context context) {
         super(context);
     }
 
+    public void setDepthAlignEnabled(boolean enabled) {
+        this.depthAlignEnabled = enabled;
+    }
+
+    public void setBluetoothAudioLagMs(long lagMs) {
+        this.bluetoothAudioLagMs = Math.max(
+                -DepthAlignClockMath.MAX_BT_AUDIO_LAG_MS,
+                Math.min(DepthAlignClockMath.MAX_BT_AUDIO_LAG_MS, lagMs));
+    }
+
+    public long getBluetoothAudioLagMs() {
+        return this.bluetoothAudioLagMs;
+    }
+
     /** Attaches (or detaches when {@code null}) the active OpenXR renderer for this session. */
     public void attachRenderer(@Nullable XrRenderer renderer) {
         this.attachedRenderer = renderer;
+        setHeadYawSupplier(renderer != null ? renderer::getHeadYaw : null);
         pushPlaybackState();
     }
 
@@ -324,10 +368,11 @@ public class AlignedDepthRenderersFactory extends LocalRenderersFactory {
                 boolean isLastBuffer,
                 Format format) throws ExoPlaybackException {
             XrRenderer r = attachedRenderer;
-            long appliedDelayNs = (r != null) ? r.getAppliedDepthDelayNs() : 0L;
-            long shiftedPosUs = DepthAlignClockMath.shiftedPositionUs(
-                    positionUs, appliedDelayNs, playbackSpeed, playing, isLive,
-                    r != null, isDecodeOnlyBuffer);
+            boolean alignOn = depthAlignEnabled && r != null;
+            long appliedDelayNs = alignOn ? r.getAppliedDepthDelayNs() : 0L;
+            long shiftedPosUs = DepthAlignClockMath.shiftedPositionUsWithAudioLag(
+                    positionUs, appliedDelayNs, bluetoothAudioLagMs, playbackSpeed, playing,
+                    isLive, alignOn, isDecodeOnlyBuffer);
             return super.processOutputBuffer(
                     shiftedPosUs,
                     elapsedRealtimeUs,

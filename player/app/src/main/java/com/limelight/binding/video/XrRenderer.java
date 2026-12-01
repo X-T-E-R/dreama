@@ -348,6 +348,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     // names them by
     private XrPanels.Toast toast;
     private boolean screenAdjustActive;
+    private boolean pointerHitActive;
+    private volatile boolean speedBoost2xActive;
+    // Pending cinema & control state applied on nativeInit if set early
+    private volatile int cinemaSeatPresetState = SEAT_PRESET_CENTER;
+    private volatile boolean houseLightsPlayingState = true;
+    private volatile float passthroughDimAlphaState = 0.0f;
+    private volatile int videoHdrTransferState = VIDEO_TRANSFER_SDR;
+    private volatile float stereoIpdOffsetMmState = 0.0f;
+    private volatile boolean ceilingLyingLockState = false;
     private float lastReportedContentPhi = -1.0f;
     private float lastReportedTransportYieldV = -1.0f;
     private final float[] lastReportedScreenGeom = new float[] { Float.NaN, Float.NaN, Float.NaN };
@@ -473,6 +482,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
      */
     public interface InputListener {
         void onVrPointerMove(float u, float v);
+        default void onVrPointerLeave() { }
         // Relative mouse motion in host pixels, right and down positive: the
         // head's turn while head aim is on, with the pointer's nudges added,
         // since in that mode nothing moves the mouse to a position
@@ -499,6 +509,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         void onVrExit();
         // Local-playback discrete actions & screen-adjust state (G1)
         default void onVrLocalPlayPause() { }
+        default void onVrLocalWakeHud() { }
+        default void onVrLocalDismissHud() { }
+        default void onVrLocalVolumeDelta(int deltaPct) { }
+        default void onVrLocalSpeedBoostChanged(boolean active) { }
         default void onVrLocalSeek(int deltaSec) { }
         default void onVrLocalBack(int action) { }
         default void onVrLocalToggleDanmaku() { }
@@ -506,6 +520,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         // A VR180/360 picture is round the viewer with nothing up over it, so the ray was not
         // drawn, and a trigger or pinch asked for the controls instead of landing on the picture
         default void onVrLocalSummonControls() { }
+        default void onVrLocalRecenter() { }
+        default void onVrLocalCycleSeat() { }
+        default void onVrLocalDepthStep(int deltaTenths) { }
+        default void onVrLocalEpisodeStep(int delta) { }
         default void onVrScreenAdjustChanged(boolean active) { }
         // Local-playback VR Quick Palette frame state & events (G2)
         default void onVrPaletteFrame(boolean open, boolean pinned, boolean handTrackingMode,
@@ -603,10 +621,34 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         showNotice(text, more, path, null);
     }
 
-    private void showNotice(String text, String more, boolean path, Runnable onShown) {
-        if (text != null) {
-            pendingNotices.add(new NoticeWords(text, more, path, onShown));
+    private void clearCoalescablePendingNotices() {
+        java.util.Iterator<NoticeWords> it = pendingNotices.iterator();
+        while (it.hasNext()) {
+            NoticeWords w = it.next();
+            if (w.onShown == null) {
+                it.remove();
+            }
         }
+    }
+
+    /** Immediately clears pending transient notices and asks native C to dismiss any visible toast. */
+    public void dismissTransientNotice() {
+        clearCoalescablePendingNotices();
+        pendingNotices.add(new NoticeWords("", null, false, null));
+    }
+
+    private void showNotice(String text, String more, boolean path, Runnable onShown) {
+        if (text == null) {
+            return;
+        }
+        if (text.isEmpty()) {
+            dismissTransientNotice();
+            return;
+        }
+        if (onShown == null) {
+            clearCoalescablePendingNotices();
+        }
+        pendingNotices.add(new NoticeWords(text, more, path, onShown));
     }
 
     // A notice of this side's own, as it waits for its turn
@@ -766,6 +808,9 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeUploadExitSheet(long ctx, int sheet, ByteBuffer pixels);
     private native void nativeUploadExitButton(long ctx, ByteBuffer button, boolean markComplete);
     private native boolean nativeGetCylinderSupported(long ctx);
+    private native void nativeSet4kProxyFusion(long ctx, boolean enabled);
+    private native void nativeSetAspectRatioOverride(long ctx, float aspectWOverH);
+    private native void nativeRequestRecenter(long ctx);
     private native boolean nativeHasBeenFocused(long ctx);
     // A PRESENCE_ value, for a removed headset's hold
     private native int nativeGetPresence(long ctx);
@@ -783,6 +828,15 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private native void nativeSetScreenFaceViewer(long ctx, boolean enabled);
     // G1: Upload 256x256 RGBA stick badge pixels (local playback only, lazy swapchain)
     private native void nativeUploadStickBadge(long ctx, ByteBuffer pixels);
+    private native void nativeSetCinemaSeatPreset(long ctx, int preset);
+    private native int nativeGetCinemaSeatPreset(long ctx);
+    private native void nativeSetHouseLightsPlaying(long ctx, boolean playing);
+    private native void nativeSetLocalLighting(long ctx, boolean ambilight, int ambiLevel, boolean roomLight);
+    private native void nativeSetPassthroughDimAlpha(long ctx, float alpha);
+    private native void nativeSetVideoHdrTransfer(long ctx, int transferMode);
+    private native void nativeSetStereoIpdOffsetMm(long ctx, float offsetMm);
+    private native void nativeSetCeilingLyingLock(long ctx, boolean locked);
+    private native boolean nativePollImuStillnessAutoPause(long ctx);
     private native void nativeUploadStereoButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadRayButton(long ctx, ByteBuffer off, ByteBuffer on);
     private native void nativeUploadAimButton(long ctx, ByteBuffer off, ByteBuffer on);
@@ -3190,6 +3244,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             stickBadgeRenderer = null;
         }
         screenAdjustActive = false;
+        pointerHitActive = false;
         lastReportedContentPhi = -1.0f;
         lastReportedTransportYieldV = -1.0f;
         lastDmZoneActive = false;
@@ -3227,6 +3282,14 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 BuildConfig.DEBUG && prefs.vrPaletteDebugHandRaise,
                 BuildConfig.DEBUG && prefs.vrPaletteDebugHandPoke);
         nativeSetPassthroughDim(nativeCtx, hasPalette() && dimAtStart);
+        nativeSetCinemaSeatPreset(nativeCtx, cinemaSeatPresetState);
+        nativeSetHouseLightsPlaying(nativeCtx, houseLightsPlayingState);
+        nativeSetPassthroughDimAlpha(nativeCtx, passthroughDimAlphaState);
+        nativeSetVideoHdrTransfer(nativeCtx, videoHdrTransferState);
+        nativeSetStereoIpdOffsetMm(nativeCtx, stereoIpdOffsetMmState);
+        nativeSet4kProxyFusion(nativeCtx, prefs.vr4kProxyFusion);
+        nativeSetAspectRatioOverride(nativeCtx, aspectRatioOverrideState);
+        nativeSetCeilingLyingLock(nativeCtx, ceilingLyingLockState);
         if (hasPalette() && !initialStereoLive) {
             stereoLive = false;
         }
@@ -3838,6 +3901,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         if (inputListener != null) {
             if (inputState[IN_HIT] != 0.0f) {
                 inputListener.onVrPointerMove(inputState[IN_U], inputState[IN_V]);
+                pointerHitActive = true;
+            } else if (pointerHitActive) {
+                pointerHitActive = false;
+                inputListener.onVrPointerLeave();
             }
             // Head aim's turn and the pointer's nudges while it is on, as one
             // relative move. The native side never sets a hit then.
@@ -3897,6 +3964,21 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     if (inputState[IN_LOCAL_PLAY_PAUSE] != 0.0f) {
                         inputListener.onVrLocalPlayPause();
                     }
+                    int wakeHud = (int)inputState[IN_LOCAL_WAKE_HUD];
+                    if (wakeHud == 1) {
+                        inputListener.onVrLocalWakeHud();
+                    } else if (wakeHud == 2) {
+                        inputListener.onVrLocalDismissHud();
+                    }
+                    int volDelta = (int)inputState[IN_LOCAL_VOLUME_DELTA];
+                    if (volDelta != 0) {
+                        inputListener.onVrLocalVolumeDelta(volDelta);
+                    }
+                    boolean boost = inputState[IN_LOCAL_SPEED_BOOST] != 0.0f;
+                    if (boost != speedBoost2xActive) {
+                        speedBoost2xActive = boost;
+                        inputListener.onVrLocalSpeedBoostChanged(boost);
+                    }
                     int seekSec = (int)inputState[IN_LOCAL_SEEK_SEC];
                     if (seekSec != 0) {
                         inputListener.onVrLocalSeek(seekSec);
@@ -3919,6 +4001,20 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                     boolean dockNow = inputState[IN_IMMERSIVE_DOCK] != 0.0f;
                     if (dockNow != immersiveDock) {
                         immersiveDock = dockNow;
+                    }
+                    if (inputState[IN_LOCAL_RECENTER] != 0.0f) {
+                        inputListener.onVrLocalRecenter();
+                    }
+                    if (inputState[IN_LOCAL_CYCLE_SEAT] != 0.0f) {
+                        inputListener.onVrLocalCycleSeat();
+                    }
+                    int depthStep = (int)inputState[IN_LOCAL_DEPTH_STEP];
+                    if (depthStep != 0) {
+                        inputListener.onVrLocalDepthStep(depthStep);
+                    }
+                    int epStep = (int)inputState[IN_LOCAL_EPISODE_STEP];
+                    if (epStep != 0) {
+                        inputListener.onVrLocalEpisodeStep(epStep);
                     }
                 }
                 boolean paletteDockNow = inputState[IN_PALETTE_DOCK] != 0.0f;
@@ -4372,6 +4468,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
             case ENV_CELL_HOME_THEATER: return "home theater";
             case ENV_CELL_GRAND_CINEMA: return "grand cinema";
             case ENV_CELL_SYNTHWAVE: return "synthwave";
+            case ENV_CELL_MOONLIT_LAKE: return "moonlit lake";
             default: return "cell " + cell;
         }
     }
@@ -4581,6 +4678,10 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
     private void updateToast() {
         NoticeWords notice;
         while ((notice = pendingNotices.poll()) != null) {
+            if (notice.text.isEmpty()) {
+                nativePushNotice(nativeCtx, -1, 0);
+                continue;
+            }
             int slot = noticeSlot;
             noticeSlot = (noticeSlot + 1) % TOAST_TEXT_SLOTS;
             noticeTexts[slot] = notice;
@@ -4716,7 +4817,7 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
                 break;
             case TOAST_TEXT: {
                 NoticeWords words = arg >= 0 && arg < TOAST_TEXT_SLOTS ? noticeTexts[arg] : null;
-                if (words == null) {
+                if (words == null || words.text == null || words.text.isEmpty()) {
                     return;
                 }
                 text = words.text;
@@ -5578,5 +5679,157 @@ public class XrRenderer implements SurfaceTexture.OnFrameAvailableListener, Dept
         StackTraceElement[] stack = t.getStackTrace();
         String top = stack.length > 0 ? ("@" + stack[0]) : "";
         return t.getState() + "(alive=" + t.isAlive() + top + ")";
+    }
+
+    // --- Cinema & Control Controls ---
+
+    /** Seat preset indices: 0 = Sweet-Spot (Center), 1 = Front Row, 2 = Back Panorama, 3 = Recline/Balcony. */
+    public static final int SEAT_PRESET_CENTER = 0;
+    public static final int SEAT_PRESET_FRONT = 1;
+    public static final int SEAT_PRESET_BACK = 2;
+    public static final int SEAT_PRESET_RECLINE = 3;
+
+    /** Video transfer curves for ingestion HDR->SDR mapping: 0 = SDR, 1 = PQ (ST.2084), 2 = HLG (ARIB STD-B67). */
+    public static final int VIDEO_TRANSFER_SDR = 0;
+    public static final int VIDEO_TRANSFER_PQ = 1;
+    public static final int VIDEO_TRANSFER_HLG = 2;
+
+    /** Returns true while hold-A / hold-stick-right 2.0x speed boost is engaged. */
+    public boolean isSpeedBoost2xActive() {
+        return speedBoost2xActive;
+    }
+
+    /** Switches active theater row/seat preset (0..3) in 3D room environments. */
+    public void setCinemaSeatPreset(int preset) {
+        int clamped = (preset >= SEAT_PRESET_CENTER && preset <= SEAT_PRESET_RECLINE)
+                ? preset : SEAT_PRESET_CENTER;
+        cinemaSeatPresetState = clamped;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetCinemaSeatPreset(nativeCtx, clamped);
+            }
+        }
+    }
+
+    /** Returns active theater seat preset (0..3). */
+    public int getCinemaSeatPreset() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                return nativeGetCinemaSeatPreset(nativeCtx);
+            }
+        }
+        return cinemaSeatPresetState;
+    }
+
+    /** Drives smooth cinema house-lights ritual (1.8s dim on play, warm 35% lift on pause). */
+    public void setHouseLightsPlaying(boolean playing) {
+        houseLightsPlayingState = playing;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetHouseLightsPlaying(nativeCtx, playing);
+            }
+        }
+    }
+
+    /** Updates ambilight toggle, ambilight level [0..100], and room light toggle live. */
+    public void setLocalLighting(boolean ambilight, int ambiLevel, boolean roomLight) {
+        int clampedLevel = Math.max(0, Math.min(100, ambiLevel));
+        if (prefConfig != null) {
+            prefConfig.vrAmbilight = ambilight;
+            prefConfig.vrAmbilightLevel = clampedLevel;
+            prefConfig.vrRoomLight = roomLight;
+        }
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetLocalLighting(nativeCtx, ambilight, clampedLevel, roomLight);
+            }
+        }
+    }
+
+    /** Continuous passthrough dimmer & radial screen feathering level [0.0f .. 1.0f]. */
+    public void setPassthroughDimAlpha(float alpha) {
+        float clamped = Float.isNaN(alpha) ? 0.0f : Math.max(0.0f, Math.min(1.0f, alpha));
+        passthroughDimAlphaState = clamped;
+        setPassthroughDim(clamped > 0.05f);
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetPassthroughDimAlpha(nativeCtx, clamped);
+            }
+        }
+    }
+
+    /** Configures ingestion-stage BT.2020 PQ/HLG -> sRGB tone mapping when VPU SDR transfer is inactive. */
+    public void setVideoHdrTransfer(int transferMode) {
+        int clamped = (transferMode == VIDEO_TRANSFER_PQ || transferMode == VIDEO_TRANSFER_HLG)
+                ? transferMode : VIDEO_TRANSFER_SDR;
+        videoHdrTransferState = clamped;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetVideoHdrTransfer(nativeCtx, clamped);
+            }
+        }
+    }
+
+    /** Per-eye horizontal stereo convergence/IPD vernier offset in millimeters [-3.0f .. +3.0f]. */
+    public void setStereoIpdOffsetMm(float offsetMm) {
+        float clamped = Float.isNaN(offsetMm) ? 0.0f : Math.max(-3.0f, Math.min(3.0f, offsetMm));
+        stereoIpdOffsetMmState = clamped;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetStereoIpdOffsetMm(nativeCtx, clamped);
+            }
+        }
+    }
+
+    private volatile float aspectRatioOverrideState = 0.0f;
+
+    /** Toggles 4K proxy downscale (<=1920x1080/eye stereo) + compositor super-sampling fusion live. */
+    public void set4kProxyFusion(boolean enabled) {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSet4kProxyFusion(nativeCtx, enabled);
+            }
+        }
+    }
+
+    /** Overrides flat screen width/height aspect ratio (0f = automatic from decoded video shape). */
+    public void setAspectRatioOverride(float aspectWOverH) {
+        float clamped = (Float.isFinite(aspectWOverH) && aspectWOverH >= 0.5f && aspectWOverH <= 4.0f)
+                ? aspectWOverH : 0.0f;
+        aspectRatioOverrideState = clamped;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetAspectRatioOverride(nativeCtx, clamped);
+            }
+        }
+    }
+
+    /** Requests a native gaze recenter identical to pressing L3 on the left controller. */
+    public void recenterScreen() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeRequestRecenter(nativeCtx);
+            }
+        }
+    }
+
+    /** Toggles 3DoF ceiling-lying yaw lock (prevents micro-drift while lying flat). */
+    public void setCeilingLyingLock(boolean locked) {
+        ceilingLyingLockState = locked;
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                nativeSetCeilingLyingLock(nativeCtx, locked);
+            }
+        }
+    }
+
+    /** Polls and clears one-shot trigger when IMU detects >=8s flat tabletop stillness. */
+    public boolean pollImuStillnessAutoPause() {
+        synchronized (nativeLock) {
+            if (nativeCtx != 0) {
+                return nativePollImuStillnessAutoPause(nativeCtx);
+            }
+        }
+        return false;
     }
 }

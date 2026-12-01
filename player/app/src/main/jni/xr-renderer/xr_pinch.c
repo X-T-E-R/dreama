@@ -151,3 +151,51 @@ float turnRateDegS(XrQuaternionf now, XrQuaternionf was, float dt) {
     }
     return 2.0f * acosf(dot) * (180.0f / 3.14159265f) / dt;
 }
+
+void fistTapReset(FistTapGesture* g) {
+    if (g == NULL) {
+        return;
+    }
+    memset(g, 0, sizeof(*g));
+}
+
+int fistTapStep(FistTapGesture* g, int jointsValid,
+                float midPalmDistM, float ringPalmDistM, float pinkyPalmDistM,
+                float thumbIndexGapM, int64_t nowNs) {
+    if (g == NULL) {
+        return 0;
+    }
+    if (!jointsValid) {
+        g->tapDown = 0;
+        g->validFistOnDown = 0;
+        return 0;
+    }
+    int fistClosed = (midPalmDistM <= FIST_CURL_MAX_M
+                      && ringPalmDistM <= FIST_CURL_MAX_M
+                      && pinkyPalmDistM <= FIST_CURL_MAX_M) ? 1 : 0;
+    int nowDown = thumbIndexGapM < (g->tapDown ? FIST_TAP_OFF_M : FIST_TAP_ON_M);
+
+    int fired = 0;
+    if (nowDown && !g->tapDown) {
+        g->tapDown = 1;
+        g->tapDownNs = nowNs;
+        g->validFistOnDown = fistClosed;
+    }
+    else if (nowDown && g->tapDown) {
+        if (!fistClosed) {
+            g->validFistOnDown = 0;
+        }
+    }
+    else if (!nowDown && g->tapDown) {
+        int64_t heldNs = nowNs - g->tapDownNs;
+        int refractoryOk = (g->lastFireNs == 0) || ((nowNs - g->lastFireNs) >= FIST_TAP_REFRACTORY_NS);
+        if (g->validFistOnDown && fistClosed && heldNs >= 0
+                && heldNs <= FIST_TAP_MAX_HOLD_NS && refractoryOk) {
+            g->lastFireNs = nowNs;
+            fired = 1;
+        }
+        g->tapDown = 0;
+        g->validFistOnDown = 0;
+    }
+    return fired;
+}

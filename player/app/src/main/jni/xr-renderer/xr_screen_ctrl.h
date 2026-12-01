@@ -136,6 +136,13 @@
 #define SCREEN_B_EXIT_WINDOW_NS   2000000000LL
 // Left menu (≡) long-press threshold for toggling raise-to-show (§6.3, §6.4: 0.8 s)
 #define SCREEN_MENU_LONG_PRESS_NS 800000000LL
+// Ergonomic playback controls: temporary 2.0x speed boost hold (350 ms),
+// stick-Y volume step (+/-5%), and ceiling-lying 3DoF yaw-lock pitch threshold (55 deg).
+#define SCREEN_SPEED_BOOST_HOLD_NS      350000000LL
+#define SCREEN_VOL_STEP_PCT             5
+#define SCREEN_VOL_REPEAT_NS            250000000LL
+#define SCREEN_CEILING_LYING_PITCH_DEG  55.0f
+#define SCREEN_GRIP_DOUBLE_CLICK_NS     400000000LL
 
 // Palette row continuous stick repeat (§6.3, §6.5, 待头显验证): 400 ms delay -> 8 Hz (125 ms)
 #define SCREEN_PALETTE_REPEAT_DELAY_NS    400000000LL
@@ -285,10 +292,16 @@ typedef struct {
     int rStickClick;
     float lStickX;
     float lStickY;
+    int lStickClick;
+    int allowRoomAdjust;
     int btnA;
     int btnB;
+    int btnX;
     int btnY;
     int btnMenu;
+    int hudVisible;
+    int antiMisclickCanvasTap;
+    int speedBoostEnabled;
     Vec3 aimDir;
     Vec3 handPos;
     Vec3 headRight;
@@ -324,11 +337,22 @@ typedef struct {
     int prevGrip;
     int prevA;
     int prevB;
+    int prevX;
     int prevY;
     int prevMenu;
+    int64_t aDownNs;
+    int aBoostActive;
+    int stickRBoostActive;
+    int stickYDir;
+    int64_t stickYNextRepeatNs;
     int64_t menuDownNs;
     int menuLongFired;
     int prevRStickClick;
+    int prevLStickClick;
+    int trigOnEmpty;
+    int idleLStickXLatched;
+    int idleLStickYDir;
+    int64_t idleLStickYNextNs;
 
     int trigState;
     int64_t trigDownNs;
@@ -406,6 +430,10 @@ typedef struct {
 // Resolved per-frame actions and readout state
 typedef struct {
     int playPause;
+    int wakeHud;
+    int dismissHud;
+    int speedBoost2x;
+    int volumeDeltaPct;
     int seekDeltaSec;
     int bAction;
     int yToggleDanmaku;
@@ -416,6 +444,11 @@ typedef struct {
     int paletteRowReset;
     int paletteTabStep;
     int palettePageStep;
+    int recenterRequested;
+    int cycleSeatRequested;
+    int depthStep;
+    int episodeStep;
+    int summonPalette;
 
     int adjustActive;
     // Released, still gliding / settling to where it will be saved: the screen is still placed
@@ -526,6 +559,13 @@ extern const float SCREEN_DIST_DETENTS[SCREEN_DIST_DETENT_COUNT];
 float screenClampFov(float fovDeg);
 float screenClampDistFov(float fovDeg);
 float screenClampDist(float distM);
+float screenClampRoomDist(float distM);
+float screenClampWideFov(float fovDeg);
+float screenGripPullDistEx(float startScreenDistM, float startHandDistM, float curHandDistM,
+                           float stickY, float dtSec, int inRoom);
+float screenGripPullDist(float startScreenDistM, float startHandDistM, float curHandDistM,
+                         float stickY, float dtSec);
+float screenDualGripScaleFov(float startFovDeg, float startHandSepM, float curHandSepM);
 float screenStreamClampDist(float distM);
 float screenStreamClampFov(float fovDeg);
 float screenStreamClampWidth(float widthM);
@@ -1085,5 +1125,50 @@ XrPosef screenGiantToggle(ScreenGiantSnap* snap, int on, XrPosef current, Vec3* 
 // Two screen commands queued in one batch run in the order they were sent, from the sequence
 // numbers given them when queued (wrapping): 1 when the 巨幕 one was sent before the dimensions
 int screenLocalCmdGiantFirst(uint32_t dimsSeq, uint32_t giantSeq);
+
+// Unique-operator Grip arbitration state machine:
+// Enforces priority: UI capture/drag > unconsumed dual-grip scale (!paletteOpen && !paletteHit)
+// > single-hand pull on screen.
+typedef struct {
+    int prevDown[2];
+    int disarmed[2];
+    int dualActive;
+    int dualChordUsed;
+    int singleActive;
+    int singleHand;
+    int64_t lastClickNs;
+    int lastClickHand;
+    int lastImmersive;
+    int lastPaletteOpen;
+} ScreenGripArb;
+
+typedef struct {
+    int64_t nowNs;
+    int gripDown[2];
+    int aimValid[2];
+    int isHandTracking;
+    int externalGrabActive;
+    int modalOpen;
+    int immersiveActive;
+    int uiCaptured;
+    int paletteOpen;
+    int paletteHit;
+    int screenHit;
+} ScreenGripArbIn;
+
+typedef struct {
+    int uiHasPriority;
+    int dualScaleActive;
+    int singlePullActive;
+    int singlePullHand;
+    int doubleClickReset;
+    int clearGrab;
+} ScreenGripArbOut;
+
+void screenGripArbInit(ScreenGripArb* st);
+void screenGripArbStep(ScreenGripArb* st, const ScreenGripArbIn* in, ScreenGripArbOut* out);
+
+int screenApplyCeilingLyingLock(XrPosef* ioHeadPose, int locked,
+                                float* ioLockedYawRad, int* ioYawLatched);
 
 #endif

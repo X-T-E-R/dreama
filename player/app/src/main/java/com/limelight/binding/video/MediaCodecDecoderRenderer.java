@@ -485,9 +485,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL ?
                     MediaFormat.COLOR_RANGE_FULL : MediaFormat.COLOR_RANGE_LIMITED);
 
-            // If the stream is HDR-capable, the decoder will detect transitions in color standards
-            // rather than us hardcoding them into the MediaFormat.
-            if ((getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_10BIT) == 0) {
+            if ((getActiveVideoFormat() & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    videoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                            MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                }
+            } else {
                 // Set color format keys when not in HDR mode, since we know they won't change
                 videoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
                 switch (getPreferredColorSpace()) {
@@ -512,6 +515,25 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     // screen and the numbers have to be drawn into the scene instead.
     public XrRenderer getXrRenderer() {
         return xrRenderer;
+    }
+
+    private void notifyXrHdrTransfer(MediaFormat fmt) {
+        XrRenderer r = xrRenderer;
+        if (r == null || fmt == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return;
+        }
+        int transfer = fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)
+                ? fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                : MediaFormat.COLOR_TRANSFER_SDR_VIDEO;
+        int mode;
+        if (transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+            mode = XrRenderer.VIDEO_TRANSFER_PQ;
+        } else if (transfer == MediaFormat.COLOR_TRANSFER_HLG) {
+            mode = XrRenderer.VIDEO_TRANSFER_HLG;
+        } else {
+            mode = XrRenderer.VIDEO_TRANSFER_SDR;
+        }
+        r.setVideoHdrTransfer(mode);
     }
 
     private void notifyXrSourceVideoSize(MediaFormat fmt) {
@@ -1299,6 +1321,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     outputFormat = videoDecoder.getOutputFormat();
                                     LimeLog.info("New output format: " + outputFormat);
                                     notifyXrSourceVideoSize(outputFormat);
+                                    notifyXrHdrTransfer(outputFormat);
                                     break;
                                 default:
                                     break;

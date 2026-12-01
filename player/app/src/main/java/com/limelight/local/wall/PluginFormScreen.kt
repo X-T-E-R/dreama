@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -606,10 +609,17 @@ fun PluginFormScreen(model: WallModel, nav: WallNav, page: Page.PluginForm) {
 
             !useHeadsetKeyboard -> {
                 // Phone Form Mode card matching design-opus/mockups/sources.html#phone
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(top = 104.dp, bottom = 24.dp, start = 48.dp, end = 48.dp)
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Row(
                         Modifier
-                            .width(960.dp)
+                            .widthIn(max = 960.dp)
+                            .fillMaxWidth()
                             .shadow(32.dp, RoundedCornerShape(Wall.RadiusXl))
                             .clip(RoundedCornerShape(Wall.RadiusXl))
                             .background(Wall.Sheet)
@@ -687,6 +697,19 @@ fun PluginFormScreen(model: WallModel, nav: WallNav, page: Page.PluginForm) {
                                         color = Wall.Text,
                                         modifier = Modifier.padding(top = 4.dp),
                                     )
+                                    val consoleInfo = nav.remoteConsoleDiscovery()
+                                    if (consoleInfo.running && !consoleInfo.url.isNullOrBlank()) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.plugin_form_remote_hint,
+                                                consoleInfo.url,
+                                                consoleInfo.pin.orEmpty(),
+                                            ),
+                                            style = WallType.Caption,
+                                            color = Wall.Accent,
+                                            modifier = Modifier.padding(top = 12.dp),
+                                        )
+                                    }
                                 }
                                 else -> {
                                     Box(Modifier.padding(top = 24.dp)) {
@@ -732,7 +755,10 @@ fun PluginFormScreen(model: WallModel, nav: WallNav, page: Page.PluginForm) {
                 // Headset keyboard fallback rendering ALL 6 ConfigFieldTypes natively
                 val showHttpWarn = PluginConfigFormCodec.hasCleartextHttpUrl(manifest, fieldValues)
                 LazyColumn(
-                    Modifier.offset(64.dp, 120.dp).width(920.dp).height(572.dp),
+                    Modifier
+                        .fillMaxSize()
+                        .padding(start = 64.dp, end = 64.dp, top = 120.dp, bottom = 24.dp)
+                        .widthIn(max = 920.dp),
                     contentPadding = PaddingValues(bottom = 48.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {

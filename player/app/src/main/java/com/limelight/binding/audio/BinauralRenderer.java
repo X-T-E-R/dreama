@@ -236,6 +236,9 @@ public final class BinauralRenderer {
         if (fft != 0) {
             NativeConvolver.resetFft(fft);
         }
+        if (tailSamples != null) {
+            Arrays.fill(tailSamples, 0.0f);
+        }
         if (rearDelay != null) {
             for (float[] ring : rearDelay) {
                 Arrays.fill(ring, 0.0f);

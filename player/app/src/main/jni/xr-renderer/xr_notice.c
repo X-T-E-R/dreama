@@ -104,10 +104,45 @@ int noticeGroup(int kind) {
 }
 
 void noticePush(NoticeBoard* board, int kind, int arg) {
-    if (kind < 0) {
+    if (kind < 0 || (kind == TOAST_TEXT && arg < 0)) {
+        // Explicit dismissal (e.g. empty toast string on video start): clear active
+        // and queued notices immediately so stale buffering pills vanish on the same frame.
+        board->current.kind = -1;
+        board->current.arg = 0;
+        board->count = 0;
         return;
     }
     Notice notice = { kind, arg };
+    if (kind == TOAST_TEXT) {
+        // Drop any stale queued TOAST_TEXT entries so rapid volume/status bursts
+        // never stack into a multi-second backlog.
+        int out = 0;
+        for (int i = 0; i < board->count; i++) {
+            if (board->waiting[i].kind != TOAST_TEXT) {
+                board->waiting[out++] = board->waiting[i];
+            }
+        }
+        board->count = out;
+        if (board->current.kind == TOAST_TEXT) {
+            if (board->count == NOTICE_QUEUE) {
+                board->count--;
+            }
+            for (int i = board->count; i > 0; i--) {
+                board->waiting[i] = board->waiting[i - 1];
+            }
+            board->waiting[0] = notice;
+            board->count++;
+            return;
+        }
+        if (board->count == NOTICE_QUEUE) {
+            for (int i = 1; i < NOTICE_QUEUE; i++) {
+                board->waiting[i - 1] = board->waiting[i];
+            }
+            board->count--;
+        }
+        board->waiting[board->count++] = notice;
+        return;
+    }
     for (int i = 0; i < board->count; i++) {
         if (noticeGroup(board->waiting[i].kind) == noticeGroup(kind)) {
             board->waiting[i] = notice;

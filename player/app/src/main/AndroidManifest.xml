@@ -90,7 +90,7 @@
             android:value="vr" />
         <meta-data
             android:name="com.oculus.supportedDevices"
-            android:value="quest2|questpro|quest3" />
+            android:value="quest2|questpro|quest3|quest3s" />
         <uses-native-library
             android:name="libopenxr.google.so"
             android:required="false" />
@@ -106,7 +106,14 @@
             android:label="@string/app_label"
             android:exported="true"
             android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:screenOrientation="landscape"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale">
+            <layout
+                android:defaultWidth="1280dp"
+                android:defaultHeight="800dp"
+                android:minWidth="900dp"
+                android:minHeight="560dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

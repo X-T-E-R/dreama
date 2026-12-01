@@ -239,16 +239,19 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      */
     val privacyEpoch: StateFlow<Int> get() = _privacyEpoch
 
-    private val _appliedSourceVersions = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private val _appliedSourceVersions = MutableStateFlow<Map<String, Long>>(SourceConfigCoordinator.sourceVersions.value)
 
     /** Monotonic per-source configuration revision bumped after live source list swaps. */
     val sourceConfigVersions: StateFlow<Map<String, Long>> get() = _appliedSourceVersions
 
     private fun bumpAppliedSourceVersions(sourceIds: Collection<String>) {
         if (sourceIds.isEmpty()) return
+        val coordVersions = SourceConfigCoordinator.sourceVersions.value
         val next = LinkedHashMap(_appliedSourceVersions.value)
         for (id in sourceIds) {
-            next[id] = (next[id] ?: 0L) + 1L
+            val prev = next[id] ?: 0L
+            val coordVer = coordVersions[id] ?: 0L
+            next[id] = maxOf(prev + 1L, coordVer)
         }
         _appliedSourceVersions.value = next
     }
@@ -821,6 +824,24 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             reconcileHomeRows()
         }
         viewModelScope.launch { followPrivacy() }
+        viewModelScope.launch {
+            var lastSeenWebDav = SourceConfigCoordinator.webDavVersion.value
+            SourceConfigCoordinator.webDavVersion.collect { ver ->
+                if (ver != lastSeenWebDav) {
+                    lastSeenWebDav = ver
+                    syncWebDavFromStore(triggerScan = false)
+                }
+            }
+        }
+        viewModelScope.launch {
+            var lastSeenSmb = SourceConfigCoordinator.smbVersion.value
+            SourceConfigCoordinator.smbVersion.collect { ver ->
+                if (ver != lastSeenSmb) {
+                    lastSeenSmb = ver
+                    syncSmbFromStore()
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val db = WallDatabase.get(app)
             val invalidations = merge(
@@ -990,6 +1011,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun reloadSavedWebDav() {
+        syncWebDavFromStore(triggerScan = true)
+    }
+
+    private fun syncWebDavFromStore(triggerScan: Boolean) {
         val configs = WebDav.loadAll(getApplication())
         val nextSources = configs.map(::WebDavSource)
         nextSources.firstOrNull()?.let { lastKnownWebDavName = it.source.name }
@@ -1006,7 +1031,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 if (!SourcePrivacy.state.value.isExcluded(cfg.id)) {
                     refresh(cfg.id)
                 }
-                if (cfg.allowBackgroundScan) {
+                if (triggerScan && cfg.allowBackgroundScan) {
                     libraryMutationQueue.enqueue {
                         LibraryScanner.get(getApplication())
                             .scanSource(WebDavLibraryDriver(cfg.toWebDavServer(), cfg.id))
@@ -1018,9 +1043,34 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             pluginManager.cancelSource(removedId)
             shelves.remove(removedId)
             searchAggregator.invalidateSourceCache(removedId)
-            libraryMutationQueue.enqueue {
-                LibraryScanner.get(getApplication()).removeSource(removedId)
+            if (triggerScan) {
+                libraryMutationQueue.enqueue {
+                    LibraryScanner.get(getApplication()).removeSource(removedId)
+                }
             }
+        }
+        homeLibraryFeed.requestImmediateRefresh()
+    }
+
+    private fun syncSmbFromStore() {
+        val prevIds = smbSources.value.map { it.source.id }.toSet()
+        val configs = smbStore.all()
+        val nextSources = configs.map(::SmbSource)
+        val nextIds = nextSources.map { it.source.id }.toSet()
+        smbSources.value = nextSources
+        bumpAppliedSourceVersions(prevIds + nextIds)
+        for (cfg in configs) {
+            pluginManager.cancelSource(cfg.id)
+            shelves.remove(cfg.id)
+            searchAggregator.invalidateSourceCache(cfg.id)
+            if (!SourcePrivacy.state.value.isExcluded(cfg.id)) {
+                refresh(cfg.id)
+            }
+        }
+        for (removedId in prevIds - nextIds) {
+            pluginManager.cancelSource(removedId)
+            shelves.remove(removedId)
+            searchAggregator.invalidateSourceCache(removedId)
         }
         homeLibraryFeed.requestImmediateRefresh()
     }
@@ -1351,17 +1401,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deletePluginInstance(instanceId: String) {
         val sourceId = PluginMediaSource.sourceIdFor(instanceId)
-        withContext(Dispatchers.IO) {
-            pluginHost.packageManager().deleteInstance(instanceId)
-            val db = WallDatabase.get(getApplication())
-            db.homeRows().deleteByPrefix(HomeRowIds.sourcePrefix(sourceId))
-            db.titles().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
-            db.titlePrefs().deleteByTitleKeyPrefix(PluginFavoriteKey.sourcePrefix(sourceId))
-        }
+        SourceConfigCoordinator.deletePluginInstance(getApplication(), instanceId)
         shelves.remove(sourceId)
         cachedPluginShelves.remove(sourceId)
-        SourcePrivacy.controller().removeSource(sourceId)
-        pluginHost.notifyChanged()
+        searchAggregator.invalidateSourceCache(sourceId)
         reconcileHomeRowsAsync()
         homeLibraryFeed.requestImmediateRefresh()
     }
@@ -1762,10 +1805,23 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             WebDav.list(server, "/")
             WebDav.save(getApplication(), server)
         }
+        SourceConfigCoordinator.notifySourceChanged(WebDavSource.ID, bumpWebDav = true)
         reloadSavedWebDav()
     }
 
-    fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())
+    suspend fun saveWebDavConfig(config: WebDavServerConfig) {
+        SourceConfigCoordinator.saveWebDav(getApplication(), config)
+        syncWebDavFromStore(triggerScan = false)
+    }
+
+    fun removeWebDavConfig(id: String) {
+        viewModelScope.launch {
+            SourceConfigCoordinator.removeWebDav(getApplication(), id)
+            syncWebDavFromStore(triggerScan = false)
+        }
+    }
+
+    fun savedWebDav(): WebDav.Server? = WebDav.loadPrimary(getApplication())
 
     fun savedWebDavConfigs(): List<WebDavServerConfig> = WebDav.loadAll(getApplication())
 
@@ -1790,49 +1846,20 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      * share keeps them (see [SmbServerConfig.libraryMovedFrom]).
      */
     suspend fun saveSmb(cfg: SmbServerConfig) {
-        val previous = withContext(Dispatchers.IO) {
-            SmbConnector.validate(cfg)
-            val old = smbStore.get(cfg.id)
-            smbStore.save(cfg)
-            old
-        }
-        val moved = previous != null && cfg.libraryMovedFrom(previous)
-        if (previous != null && !previous.sameEndpoint(cfg)) SmbClientPool.shared.evict(previous)
-        reloadSmbSources()
-        pluginManager.cancelSource(cfg.id)
-        shelves.remove(cfg.id)
-        searchAggregator.invalidateSourceCache(cfg.id)
-        refresh(cfg.id)
-        libraryMutationQueue.enqueue {
-            val scanner = LibraryScanner.get(getApplication())
-            if (moved) scanner.removeSource(cfg.id)
-            scanner.scanSource(SmbLibraryDriver(cfg))
-        }
+        SourceConfigCoordinator.saveSmb(getApplication(), cfg)
+        syncSmbFromStore()
     }
 
     fun renameSmb(sourceId: String, name: String) {
-        val cfg = smbStore.get(sourceId) ?: return
-        smbStore.save(cfg.copy(name = name))
+        SourceConfigCoordinator.renameSmb(getApplication(), sourceId, name) ?: return
         reloadSmbSources()
         homeLibraryFeed.requestImmediateRefresh()
     }
 
     /** Forgets an SMB share: its account, its scanned files and its pooled session. */
     suspend fun removeSmb(sourceId: String) {
-        val cfg = withContext(Dispatchers.IO) {
-            smbStore.get(sourceId).also { smbStore.remove(sourceId) }
-        }
-        reloadSmbSources()
-        pluginManager.cancelSource(sourceId)
-        shelves.remove(sourceId)
-        searchAggregator.invalidateSourceCache(sourceId)
-        if (cfg != null && smbStore.all().none { it.sameEndpoint(cfg) }) SmbClientPool.shared.evict(cfg)
-        libraryMutationQueue.enqueue {
-            LibraryScanner.get(getApplication()).removeSource(sourceId)
-            // Only once its files are gone: a hidden or protected share must not flash them up
-            SourcePrivacy.controller().removeSource(sourceId)
-        }
-        homeLibraryFeed.requestImmediateRefresh()
+        SourceConfigCoordinator.removeSmb(getApplication(), sourceId)
+        syncSmbFromStore()
     }
 
     private fun reloadSmbSources() {

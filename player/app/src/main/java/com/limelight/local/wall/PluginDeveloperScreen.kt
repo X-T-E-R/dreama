@@ -339,7 +339,9 @@ fun PluginDeveloperScreen(model: WallModel, nav: WallNav) {
 
         // Two-column workspace: left = discovered + installed dev plugins, right = diagnostics + recent logs
         Row(
-            Modifier.offset(64.dp, 160.dp).width(1152.dp).height(524.dp),
+            Modifier
+                .fillMaxSize()
+                .padding(start = 64.dp, end = 64.dp, top = 160.dp, bottom = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             // Left column: discovered servers & installed dev plugins

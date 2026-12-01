@@ -256,7 +256,7 @@ class DlnaService : Service(), RendererHost {
                 .putExtra(LocalPlayerXR.EXTRA_TITLE, media.title ?: getString(R.string.dlna_untitled))
                 .putExtra(LocalPlayerXR.EXTRA_START_MS, media.startMs)
                 .putExtra(LocalPlayerXR.EXTRA_CAST_ID, media.castId)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            com.limelight.local.playback.VrLaunchHelper.applyVrLaunchFlags(intent)
             media.mimeType?.let { intent.putExtra(LocalPlayerXR.EXTRA_MIME, it) }
             // A cast names no source of the app's, so privacy has nothing to hold back
             PrivacyLaunchGate.stamp(intent)

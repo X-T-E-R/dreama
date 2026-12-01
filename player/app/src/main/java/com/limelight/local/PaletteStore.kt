@@ -282,7 +282,8 @@ object PaletteStore {
             VrEnvironmentPreset.VOID -> PaletteEnvironment.VOID
             VrEnvironmentPreset.HOME_THEATER,
             VrEnvironmentPreset.GRAND_CINEMA,
-            VrEnvironmentPreset.SYNTHWAVE -> PaletteEnvironment.THEATER
+            VrEnvironmentPreset.SYNTHWAVE,
+            VrEnvironmentPreset.MOONLIT_LAKE -> PaletteEnvironment.THEATER
         }
         val rawFloatPct = store.getInt(KEY_FLOAT_PCT, DanmakuSettings.DEFAULT_FLOAT_PCT)
         val quantizedFloatPct = ((rawFloatPct / 5f).roundToInt() * 5).coerceIn(0, 50)
@@ -398,6 +399,55 @@ object PaletteStore {
             danmakuShadowOn = store.getBoolean(KEY_DANMAKU_SHADOW_ON, false),
             debugLiftInsideCap = store.getBoolean(KEY_DEBUG_LIFT_INSIDE_CAP, false),
             screenNearSaved = readSavedScreenNear(store),
+            depthMultTenths = store.getInt(
+                PreferenceConfiguration.VR_DEPTH_MULT_TENTHS_PREF_STRING,
+                PaletteController.strengthToMultTenths(snap.depthStrength),
+            ).coerceIn(0, 50),
+            popoutOffsetHundredths = store.getInt(
+                PreferenceConfiguration.VR_POPOUT_OFFSET_HUNDREDTHS_PREF_STRING,
+                PreferenceConfiguration.DEFAULT_VR_POPOUT_OFFSET_HUNDREDTHS,
+            ).coerceIn(-100, 100),
+            proxy4kFusion = store.getBoolean(
+                PreferenceConfiguration.VR_4K_PROXY_FUSION_PREF_STRING,
+                PreferenceConfiguration.DEFAULT_VR_4K_PROXY_FUSION,
+            ),
+            renderEngine = PreferenceConfiguration.normalizeRenderEngine(
+                store.getString(
+                    PreferenceConfiguration.VR_RENDER_ENGINE_PREF_STRING,
+                    PreferenceConfiguration.DEFAULT_VR_RENDER_ENGINE,
+                ),
+            ),
+            offloadHost = PreferenceConfiguration.normalizeOffloadHost(
+                store.getString(
+                    PreferenceConfiguration.VR_OFFLOAD_HOST_PREF_STRING,
+                    PreferenceConfiguration.DEFAULT_VR_OFFLOAD_HOST,
+                ),
+            ),
+            offloadToken = store.getString(
+                PreferenceConfiguration.VR_OFFLOAD_TOKEN_PREF_STRING,
+                PreferenceConfiguration.DEFAULT_VR_OFFLOAD_TOKEN,
+            )?.trim().orEmpty(),
+            offloadInpaint = store.getBoolean(
+                PreferenceConfiguration.VR_REMOTE_INPAINT_PREF_STRING,
+                PreferenceConfiguration.DEFAULT_VR_REMOTE_INPAINT,
+            ),
+            offloadVsrMode = PreferenceConfiguration.normalizeVsrMode(
+                store.getString(
+                    PreferenceConfiguration.VR_REMOTE_VSR_MODE_PREF_STRING,
+                    PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+                ),
+            ),
+            offloadVfiMode = PreferenceConfiguration.normalizeVfiMode(
+                store.getString(
+                    PreferenceConfiguration.VR_REMOTE_VFI_MODE_PREF_STRING,
+                    PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+                ),
+            ),
+            roomEnvId = rememberedRoomEnvId(store),
+            seatPreset = store.getInt(
+                PreferenceConfiguration.VR_CINEMA_SEAT_PRESET_PREF_STRING,
+                com.limelight.binding.video.XrShared.CINEMA_SEAT_PRESET_CENTER,
+            ).coerceIn(0, 3),
         )
     }
 
@@ -435,10 +485,10 @@ object PaletteStore {
         // Resolve current environment/room BEFORE opening batch editor so reads see committed state
         val currentEnvId = EnvironmentIds.listValue(store.asSharedPreferences()).toIntOrNull()
             ?: PreferenceConfiguration.VR_ENV_VOID
-        val targetRoomId = if (settings.environment == PaletteEnvironment.THEATER) {
-            rememberedRoomEnvId(store)
+        val targetRoomId = if (PreferenceConfiguration.isRoomEnvironment(settings.roomEnvId)) {
+            settings.roomEnvId
         } else {
-            PreferenceConfiguration.VR_ENV_HOME_THEATER
+            rememberedRoomEnvId(store)
         }
         val clampedDist = ScreenReadout.clampDist(settings.screenDistM)
         val clampedFov = ScreenReadout.clampDistFov(settings.screenFovDeg)
@@ -454,6 +504,42 @@ object PaletteStore {
             b.putInt(KEY_FLOAT_PCT, ((settings.floatPct / 5f).roundToInt() * 5).coerceIn(0, 50))
             b.putBoolean(KEY_DEPTH_LAYER_MIGRATED_V1, true)
             b.putInt(KEY_DEPTH_LAYER, settings.depthLayer.ordinal)
+            b.putInt(
+                PreferenceConfiguration.VR_DEPTH_MULT_TENTHS_PREF_STRING,
+                settings.depthMultTenths.coerceIn(0, 50),
+            )
+            b.putInt(
+                PreferenceConfiguration.VR_POPOUT_OFFSET_HUNDREDTHS_PREF_STRING,
+                settings.popoutOffsetHundredths.coerceIn(-100, 100),
+            )
+            b.putBoolean(
+                PreferenceConfiguration.VR_4K_PROXY_FUSION_PREF_STRING,
+                settings.proxy4kFusion,
+            )
+            b.putString(
+                PreferenceConfiguration.VR_RENDER_ENGINE_PREF_STRING,
+                PreferenceConfiguration.normalizeRenderEngine(settings.renderEngine),
+            )
+            b.putString(
+                PreferenceConfiguration.VR_OFFLOAD_HOST_PREF_STRING,
+                PreferenceConfiguration.normalizeOffloadHost(settings.offloadHost),
+            )
+            b.putString(
+                PreferenceConfiguration.VR_OFFLOAD_TOKEN_PREF_STRING,
+                settings.offloadToken.trim(),
+            )
+            b.putBoolean(
+                PreferenceConfiguration.VR_REMOTE_INPAINT_PREF_STRING,
+                settings.offloadInpaint,
+            )
+            b.putString(
+                PreferenceConfiguration.VR_REMOTE_VSR_MODE_PREF_STRING,
+                PreferenceConfiguration.normalizeVsrMode(settings.offloadVsrMode),
+            )
+            b.putString(
+                PreferenceConfiguration.VR_REMOTE_VFI_MODE_PREF_STRING,
+                PreferenceConfiguration.normalizeVfiMode(settings.offloadVfiMode),
+            )
 
             // R1: Persist local playback screen distance/size into dedicated local keys so wide
             // local poses (0.5..40 m, 12..110 deg) never contaminate PC streaming's global keys.
@@ -478,9 +564,15 @@ object PaletteStore {
                 ScreenReadout.clampDist(settings.giantPrevDistM),
             ) * 1000f).roundToInt())
 
-            if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {
+            if (PreferenceConfiguration.isRoomEnvironment(settings.roomEnvId)) {
+                b.putInt(KEY_LAST_ROOM_ENV_ID, settings.roomEnvId)
+            } else if (PreferenceConfiguration.isRoomEnvironment(currentEnvId)) {
                 b.putInt(KEY_LAST_ROOM_ENV_ID, currentEnvId)
             }
+            b.putInt(
+                PreferenceConfiguration.VR_CINEMA_SEAT_PRESET_PREF_STRING,
+                settings.seatPreset.coerceIn(0, 3),
+            )
             val envPreset = when (settings.environment) {
                 PaletteEnvironment.PASSTHROUGH -> {
                     b.putBoolean(PreferenceConfiguration.VR_PASSTHROUGH_DIM_PREF_STRING, false)
@@ -561,17 +653,29 @@ object PaletteStore {
     fun rememberedRoomEnvId(store: PrefsStore): Int {
         val current = EnvironmentIds.listValue(store.asSharedPreferences()).toIntOrNull() ?: -1
         if (PreferenceConfiguration.isRoomEnvironment(current)) return current
-        val stored = store.getInt(KEY_LAST_ROOM_ENV_ID, PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        val stored = store.getInt(KEY_LAST_ROOM_ENV_ID, PreferenceConfiguration.VR_ENV_GRAND_CINEMA)
         return if (PreferenceConfiguration.isRoomEnvironment(stored)) stored
-        else PreferenceConfiguration.VR_ENV_HOME_THEATER
+        else PreferenceConfiguration.VR_ENV_GRAND_CINEMA
     }
 
     /** Resolves the native ENV_CELL_* index for a [PaletteEnvironment]. */
     @JvmStatic
-    fun envCellFor(store: PrefsStore, env: PaletteEnvironment): Int = when (env) {
+    fun envCellFor(store: PrefsStore, env: PaletteEnvironment): Int =
+        envCellFor(store, env, rememberedRoomEnvId(store))
+
+    /** Resolves the native ENV_CELL_* index for a [PaletteEnvironment] with explicit [roomEnvId]. */
+    @JvmStatic
+    fun envCellFor(store: PrefsStore, env: PaletteEnvironment, roomEnvId: Int): Int = when (env) {
         PaletteEnvironment.PASSTHROUGH,
         PaletteEnvironment.DIM -> EnvironmentIds.cellForId(PreferenceConfiguration.VR_ENV_PASSTHROUGH)
-        PaletteEnvironment.THEATER -> EnvironmentIds.cellForId(rememberedRoomEnvId(store))
+        PaletteEnvironment.THEATER -> {
+            val resolvedRoom = if (PreferenceConfiguration.isRoomEnvironment(roomEnvId)) {
+                roomEnvId
+            } else {
+                rememberedRoomEnvId(store)
+            }
+            EnvironmentIds.cellForId(resolvedRoom)
+        }
         PaletteEnvironment.VOID -> EnvironmentIds.cellForId(PreferenceConfiguration.VR_ENV_VOID)
     }
 

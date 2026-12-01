@@ -375,7 +375,6 @@ class DetailEpisodeFocusTest {
         val navScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val actions = object : WallActions {
             override val hostActivity: Activity = composeRule.activity
-            override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?) = Unit
             override fun launchPlayer(
                 info: PlaybackInfo,
                 sourceId: String,
@@ -505,7 +504,6 @@ class DetailEpisodeFocusTest {
         val navScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val actions = object : WallActions {
             override val hostActivity: Activity = composeRule.activity
-            override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?) = Unit
             override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?, queueItems: List<Pair<String, PlaybackInfo>>, queueIndex: Int) = Unit
             override fun launchPluginPlayer(instanceId: String, sourceId: String, itemId: String, title: String?, startMs: Long, durationMs: Long?, parentId: String?, stereoHint: StereoHint) { launchedItemId = itemId }
             override fun launchPluginPlayer(instanceId: String, sourceId: String, itemId: String, title: String?, startMs: Long, durationMs: Long?, parentId: String?, siblingQueue: List<Pair<String, String>>, stereoHint: StereoHint) { launchedItemId = itemId }
@@ -574,7 +572,6 @@ class DetailEpisodeFocusTest {
         val navScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val actions = object : WallActions {
             override val hostActivity: Activity = composeRule.activity
-            override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?) = Unit
             override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?, queueItems: List<Pair<String, PlaybackInfo>>, queueIndex: Int) = Unit
             override fun launchPluginPlayer(instanceId: String, sourceId: String, itemId: String, title: String?, startMs: Long, durationMs: Long?, parentId: String?, stereoHint: StereoHint) = Unit
             override fun launchPluginPlayer(instanceId: String, sourceId: String, itemId: String, title: String?, startMs: Long, durationMs: Long?, parentId: String?, siblingQueue: List<Pair<String, String>>, stereoHint: StereoHint) = Unit

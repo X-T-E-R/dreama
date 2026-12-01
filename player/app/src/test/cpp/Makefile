@@ -16,7 +16,9 @@ TESTS := $(OUT)/test_math $(OUT)/test_depthmap $(OUT)/test_depthalign $(OUT)/tes
          $(OUT)/test_pinch $(OUT)/test_notice $(OUT)/test_glow $(OUT)/test_grade \
          $(OUT)/test_keys $(OUT)/test_controller $(OUT)/test_headaim $(OUT)/test_gamepad \
          $(OUT)/test_screen_ctrl $(OUT)/test_palette $(OUT)/test_overlay \
-         $(OUT)/test_immersive $(OUT)/test_hand $(OUT)/test_pointer
+         $(OUT)/test_immersive $(OUT)/test_hand $(OUT)/test_pointer \
+         $(OUT)/test_one_euro $(OUT)/test_cinema_room $(OUT)/test_hdr_tonemap $(OUT)/test_imu_still \
+         $(OUT)/test_sgsr
 
 # The FFmpeg decoder's channel matrix against a real libswresample, where the
 # machine has one (brew install ffmpeg, apt install libswresample-dev)
@@ -216,6 +218,28 @@ $(OUT)/test_pointer: test_pointer.c check.h $(SRC)/xr_pointer_geom.c $(SRC)/xr_p
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_pointer.c $(SRC)/xr_pointer_geom.c $(SRC)/xr_palette.c \
 		$(SRC)/xr_screen_ctrl.c $(SRC)/xr_math.c $(SRC)/xr_shaders.c -lm
+
+$(OUT)/test_one_euro: test_one_euro.c check.h $(SRC)/xr_one_euro.c $(SRC)/xr_one_euro.h $(SRC)/xr_math.c $(SRC)/xr_math.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_one_euro.c $(SRC)/xr_one_euro.c $(SRC)/xr_math.c -lm
+
+$(OUT)/test_cinema_room: test_cinema_room.c check.h $(SRC)/xr_cinema.c $(SRC)/xr_cinema.h \
+                         $(SRC)/xr_math.h $(SRC)/xr_shared.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_cinema_room.c $(SRC)/xr_cinema.c -lm
+
+$(OUT)/test_hdr_tonemap: test_hdr_tonemap.c check.h $(SRC)/xr_hdr.c $(SRC)/xr_hdr.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_hdr_tonemap.c $(SRC)/xr_hdr.c -lm
+
+$(OUT)/test_imu_still: test_imu_still.c check.h $(SRC)/xr_imu_still.c $(SRC)/xr_imu_still.h \
+                       $(SRC)/xr_math.c $(SRC)/xr_math.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_imu_still.c $(SRC)/xr_imu_still.c $(SRC)/xr_math.c -lm
+
+$(OUT)/test_sgsr: test_sgsr.c check.h $(SRC)/xr_shaders.c $(SRC)/xr_shaders.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_sgsr.c $(SRC)/xr_shaders.c -lm
 
 # Pictures of the hands in each pose, drawn in software the way the headset
 # draws them, with the bundled controller in hand for the fit. Not a test.

@@ -57,7 +57,7 @@ int pressHysteresis(float value, int wasDown, float on, float off);
 // it is the way back. The first two reach whatever they were aimed at as
 // clicks, untouched and on time; the third is the lock's, held back from
 // where it lands until it lets go.
-#define TRIPLE_PINCH_WINDOW_NS 900000000L
+#define TRIPLE_PINCH_WINDOW_NS INT64_C(900000000)
 
 typedef struct {
     // When the last two presses landed, older first, and how many of those
@@ -87,7 +87,7 @@ int triplePinchHeld(const TriplePinch* t);
 // 12 degrees a second: a tracker walks its estimate of a still hand as the
 // headset turns, and the drag's gearing multiplies that. The hand's travel is
 // still followed while it holds, so the drag picks up from where the hand is.
-#define GAZE_DRAG_RAMP_NS 500000000L
+#define GAZE_DRAG_RAMP_NS INT64_C(500000000)
 #define GAZE_DRAG_RAMP_GAIN 1.25f
 #define HEAD_TURN_HOLD_DEG_S 12.0f
 // How far the hand travels before a slider the eyes picked moves at all, since
@@ -117,5 +117,24 @@ Vec3 dragDeadZone(Vec3 d, float dead);
 // How fast the head is turning, in degrees a second, from two orientations dt
 // seconds apart
 float turnRateDegS(XrQuaternionf now, XrQuaternionf was, float dt);
+
+// Dark-room closed-fist index-thumb tap micro-gesture (pause toggle without waking laser rays).
+#define FIST_CURL_MAX_M          0.055f
+#define FIST_TAP_ON_M            0.022f
+#define FIST_TAP_OFF_M           0.032f
+#define FIST_TAP_MAX_HOLD_NS     INT64_C(450000000)
+#define FIST_TAP_REFRACTORY_NS   INT64_C(600000000)
+
+typedef struct {
+    int tapDown;
+    int64_t tapDownNs;
+    int64_t lastFireNs;
+    int validFistOnDown;
+} FistTapGesture;
+
+void fistTapReset(FistTapGesture* g);
+int fistTapStep(FistTapGesture* g, int jointsValid,
+                float midPalmDistM, float ringPalmDistM, float pinkyPalmDistM,
+                float thumbIndexGapM, int64_t nowNs);
 
 #endif

@@ -22,7 +22,9 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.TrackSelectionOverride;
@@ -31,7 +33,6 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
-import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
@@ -44,6 +45,7 @@ import com.limelight.binding.video.XrLeakDiagnostics;
 import com.limelight.binding.video.XrRenderer;
 import com.limelight.binding.video.XrShared;
 import com.limelight.binding.video.XrStartFailure;
+import com.limelight.local.audio.BluetoothLatencyStore;
 import com.limelight.local.danmaku.DanmakuPreviewStrings;
 import com.limelight.local.danmaku.DanmakuSessionManager;
 import com.limelight.local.danmaku.DanmakuXmlParser;
@@ -57,8 +59,32 @@ import com.limelight.local.media.SourceKind;
 import com.limelight.local.media.SourceUnsupportedException;
 import com.limelight.local.media.StereoHint;
 import com.limelight.local.media.WatchHistory;
+import com.limelight.local.playback.EpisodeQueueController;
+import com.limelight.local.playback.HdrFormatDetector;
+import com.limelight.local.playback.IntroSkipEvent;
+import com.limelight.local.playback.PlaybackQueueItem;
+import com.limelight.local.playback.PlaybackSpeedController;
+import com.limelight.local.playback.SessionKeepAliveController;
+import com.limelight.local.playback.VrLaunchHelper;
+import com.limelight.local.remote.ActiveOffloadSession;
+import com.limelight.local.remote.OffloadParamConflater;
+import com.limelight.local.remote.OffloadParamSnapshot;
+import com.limelight.local.remote.OffloadSessionTracker;
+import com.limelight.local.remote.OffloadStartResult;
+import com.limelight.local.remote.RemoteSettingsSyncPayload;
+import com.limelight.local.remote.RemoteStereoClient;
 import com.limelight.local.plugin.PluginHostGuards;
 import com.limelight.local.privacy.PrivacyLaunchGate;
+import com.limelight.local.remote.PhonePushPayload;
+import com.limelight.local.remote.PhoneRemoteBridge;
+import com.limelight.local.remote.PhoneRemoteCommand;
+import com.limelight.local.remote.PhoneRemoteHandler;
+import com.limelight.local.remote.RemoteActionResult;
+import com.limelight.local.remote.RemoteEpisodeOption;
+import com.limelight.local.remote.RemoteOffloadReconnectPolicy;
+import com.limelight.local.remote.RemotePlaybackState;
+import com.limelight.local.remote.RemoteQualityOption;
+import com.limelight.local.remote.RemoteTrackOption;
 import com.limelight.local.smb.SmbClientPool;
 import com.limelight.local.smb.SmbDataSource;
 import com.limelight.local.smb.SmbFs;
@@ -73,6 +99,7 @@ import com.limelight.local.subtitle.ExternalSubtitleDescriptor;
 import com.limelight.local.subtitle.LocalSubtitlePlaybackBridge;
 import com.limelight.local.subtitle.SubtitleDefaultLang;
 import com.limelight.local.subtitle.SubtitleSessionManager;
+import com.limelight.local.subtitle.XunleiCidSubtitleFetcher;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.Closeable;
@@ -90,8 +117,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
@@ -119,7 +149,17 @@ public class LocalPlayerXR extends Activity
     private static final int SEEK_STEP_MS = 10_000;
     // An Authorization header for an http source (the WebDAV share)
     public static final String EXTRA_AUTH = "auth";
+    public static final String EXTRA_HEADERS = "headers_bundle";
     public static final String EXTRA_TITLE = "title";
+    // Episode queue & chapter/intro markers for seamless binge-play
+    public static final String EXTRA_QUEUE_URIS = "queue_uris";
+    public static final String EXTRA_QUEUE_TITLES = "queue_titles";
+    public static final String EXTRA_QUEUE_IDS = "queue_ids";
+    public static final String EXTRA_QUEUE_INDEX = "queue_index";
+    public static final String EXTRA_INTRO_START_MS = "intro_start_ms";
+    public static final String EXTRA_INTRO_END_MS = "intro_end_ms";
+    public static final String EXTRA_OUTRO_START_MS = "outro_start_ms";
+    public static final String EXTRA_SLEEP_GRACE_MS = "sleep_grace_ms";
     // Where to start, and what the wall files the watch progress under
     public static final String EXTRA_START_MS = "start_ms";
     public static final String EXTRA_SOURCE_ID = "source_id";
@@ -141,11 +181,9 @@ public class LocalPlayerXR extends Activity
     private static final long PROBE_WAIT_MS = 8000;
     // The session's screen keeps its shape; a picture further off than this starts it again
     private static final float SHAPE_SLACK = 0.03f;
-    // A flat picture this many times the session's pixels starts it again, or the screen would
-    // show it at the size the session started with
+    // A flat picture this many times the session's pixels starts it again
     private static final float SIZE_GROWTH_SLACK = 1.5f;
-    // How long a local file's tracks get to say what the container knows of its shape (a round
-    // film tagged only in its sv3d box) before the session starts without them
+    // How long a local file's tracks get to say what the container knows of its shape
     private static final long SHAPE_WAIT_MS = 1500;
 
     private Map<String, String> headers = Collections.emptyMap();
@@ -159,10 +197,27 @@ public class LocalPlayerXR extends Activity
     // Main thread
     private ExoPlayer player;
     private AlignedDepthRenderersFactory alignRenderersFactory;
+    private boolean depthAlignEligibleUi;
     private DefaultTrackSelector trackSelector;
-    private DefaultHttpDataSource.Factory http;
+    private WebDav.OriginScopedHttpDataSourceFactory http;
     private SourceKind sourceKind = SourceKind.LOCAL;
     private PluginPlayerSession pluginSession;
+    private final EpisodeQueueController episodeQueue = new EpisodeQueueController();
+    private final PlaybackSpeedController speedController = new PlaybackSpeedController();
+    private final SessionKeepAliveController keepAliveController = new SessionKeepAliveController();
+    private BluetoothLatencyStore bluetoothLatencyStore;
+    private Closeable bluetoothMonitorHandle;
+    private float savedVolumeBeforeSleep = 1.0f;
+    private float passthroughDimAlphaUi = 0.0f;
+    private int activeSeatPresetUi = XrRenderer.SEAT_PRESET_CENTER;
+    private int lastHdrTransferMode = -1;
+    private boolean introOfferToastShown;
+    private final Runnable sleepGraceExpireTask = () -> {
+        if (keepAliveController.isSleepGraceExpired() && !isDestroyedOrFinishing()) {
+            LimeLog.info("depth3d: sleep grace expired; closing LocalPlayerXR cleanly");
+            finish();
+        }
+    };
 
     // G2 VR Quick Palette state, renderer & stores (confined exclusively to paletteThread;
     // render thread communicates via lock-free zero-allocation paletteMailbox)
@@ -187,6 +242,43 @@ public class LocalPlayerXR extends Activity
     private boolean savedAudOverrideApplied;
     private boolean screenGestureHintQueued;
     private volatile String activeDepthModel;
+    // Hardware-agnostic Remote GPU stereo offload session state
+    private volatile String activeDirectStreamUrl;
+    private volatile Map<String, String> activeDirectStreamHeaders = Collections.emptyMap();
+    private volatile long cachedPositionMs;
+    private volatile long cachedDurationMs;
+    private volatile boolean cachedPlaying;
+    private volatile String activeOffloadSessionId;
+    private volatile String activeOffloadMediaId;
+    private long monotonicOffloadMaxRawMs = 0L;
+    private volatile long pendingSeekLatchTargetMs = -1L;
+    private volatile long pendingSeekLatchUntilMonoMs = 0L;
+    private static final long LOCAL_SEEK_SETTLE_LATCH_MS = 550L;
+    private volatile long activeOffloadServerGeneration = 0L;
+    private volatile String activeOffloadHost = PreferenceConfiguration.DEFAULT_VR_OFFLOAD_HOST;
+    private volatile String activeOffloadToken = PreferenceConfiguration.DEFAULT_VR_OFFLOAD_TOKEN;
+    private volatile String activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+    private volatile String activeOffloadCodec = RemoteStereoClient.DEFAULT_CODEC;
+    private volatile int activeOffloadAudioTrackIndex = 0;
+    private volatile boolean offloadHevcFallbackUsed = false;
+    private volatile long offloadBaseStartMs = 0L;
+    private volatile long offloadSourceDurationMs = 0L;
+    private volatile boolean offloadSeekInFlight = false;
+    private final OffloadStereoTransitionState offloadStereoState = new OffloadStereoTransitionState();
+    private final AtomicLong offloadReqGen = new AtomicLong(0L);
+    private final OffloadSessionTracker offloadSessionTracker = new OffloadSessionTracker();
+    private final OffloadParamConflater offloadParamConflater = new OffloadParamConflater();
+    private final ExecutorService offloadControlExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "dreama-remote-stereo-ctrl");
+        t.setDaemon(true);
+        return t;
+    });
+    private final MidPlaybackRecoveryCoordinator recoveryCoordinator = new MidPlaybackRecoveryCoordinator();
+    private Runnable pendingRecoveryRunnable;
+    private Runnable pendingOffloadWatchdog;
+    private static final long BUFFERING_NOTICE_DELAY_MS = 900L;
+    private boolean loadingNoticeActive;
+    private final Runnable showBufferingNoticeTask = this::onBufferingNoticeDelayExpired;
     private volatile boolean initialStereoLiveForSession = true;
     private volatile boolean initialVideoHasExplicitStereoOn;
     private volatile StereoSourceFormat savedVideoSourceOverride;
@@ -194,11 +286,11 @@ public class LocalPlayerXR extends Activity
     // What is known of the picture's shape, for 自动 to pick flat, 左右 / 上下 or round (ImmersiveFormat.kt)
     private final SourceShapeTracker sourceShape = new SourceShapeTracker();
     private volatile ImmersiveLayout savedVideoImmersiveLayout;
-    // The names the shape is read from: the file's (not a content:// id) and the title
     private volatile String shapeFileName;
     private volatile String shapeTitle;
-    // Said once a video, as 自动 puts it round the viewer
     private volatile boolean immersiveNoticePending;
+    private volatile boolean playbackPrivacyBlocked;
+    private Closeable privacyWatchHandle;
     private volatile boolean depthModelUnavailableUi;
     private volatile boolean danmakuGlUnavailableUi;
     private volatile boolean subtitleGlUnavailableUi;
@@ -232,25 +324,22 @@ public class LocalPlayerXR extends Activity
 
                 @Override
                 public void onScrubCommitSeek(long targetMs) {
-                    ExoPlayer p = player;
-                    if (p != null) {
-                        lastKnownPositionMs = targetMs;
-                        p.seekTo(targetMs);
-                    }
+                    seekPlaybackTo(targetMs, true);
                 }
 
                 @Override
                 public void onScrubEnd(Long commitTargetMs) {
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onScrubEnd(commitTargetMs);
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onScrubEnd(commitTargetMs);
+                    if (commitTargetMs == null) {
+                        if (danmakuBridge != null) {
+                            danmakuBridge.onScrubEnd(null);
+                        }
+                        if (subtitleBridge != null) {
+                            subtitleBridge.onScrubEnd(null);
+                        }
                     }
                 }
             };
     // ---- transport dock on the palette's top edge (flat & immersive local playback) ----
-    // Main thread: the art and what was last posted
     private TransportDock dock;
     private boolean dockPrimed;
     private boolean dockForce;
@@ -258,11 +347,7 @@ public class LocalPlayerXR extends Activity
     private boolean dockLastOpen;
     private boolean dockErrorSummoned;
     private boolean dockLastPlayWhenReady;
-    // The pointer on the dock in its own texels (NaN off it), written by the render thread:
-    // x and y in one word (TransportDock.packPoint), so the main thread never draws the x of
-    // one point with the y of the next
     private volatile long dockHover = TransportDock.NO_POINT;
-    // Render thread only: the last point published, and a track press held
     private float rtDockHoverX = Float.NaN;
     private float rtDockHoverY = Float.NaN;
     private boolean rtDockScrub;
@@ -302,13 +387,14 @@ public class LocalPlayerXR extends Activity
     private boolean errorCanRetry = true;
     private boolean checkShape;
     private int sessionW, sessionH;
+    private volatile ScreenAspectMode activeAspectModeUi = ScreenAspectMode.AUTO;
+    private volatile boolean singleLoopUi = false;
     private Intent relaunch;
     private String pendingNotice, pendingMore;
 
     // What a cast's stream says its picture is, for the session's size
     private final CountDownLatch probed = new CountDownLatch(1);
-    // The current file's tracks are in, so how its picture goes up is known: until then the
-    // session holds it back, so a round film never shows flat for a moment first
+    // The current file's tracks are in, so how its picture goes up is known
     private volatile boolean pictureShapeKnown;
     private volatile int probeW, probeH;
     private volatile float probeFps;
@@ -317,7 +403,10 @@ public class LocalPlayerXR extends Activity
     // pointer fields are written on the frame loop thread.
     private TransportBar bar;
     private volatile float pointerU = -1f, pointerV = -1f;
-    private volatile long pointerMovedMs;
+    private volatile boolean pointerOnScreen;
+    private volatile boolean activePalettePinnedUi;
+    private volatile boolean lastImmersiveDockUi;
+    private final TransportVisibilityController hudVisibility = new TransportVisibilityController();
     private volatile boolean screenAdjusting;
     private volatile boolean dmZoneDragging;
     private volatile float latestContentPhiUi;
@@ -332,10 +421,9 @@ public class LocalPlayerXR extends Activity
     private com.limelight.local.danmaku.NativeDanmakuResolvedLayout paletteCachedNativeLayout;
     private boolean lastDmZoneHoverOnWorker;
     private boolean migrationToastChecked;
-    private float lastU, lastV;
-    private static final long BAR_LINGER_MS = 3000;
     private static final long BAR_TICK_MS = 200;
     private final Runnable barTick = this::tickBar;
+    private final Runnable hudExpiryTask = this::onHudExpiryTimeout;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -348,6 +436,7 @@ public class LocalPlayerXR extends Activity
             finish();
             return;
         }
+        privacyWatchHandle = PrivacyLaunchGate.watchStateOnMain(this::onPrivacyStateChangedOnMain);
 
         final PluginLaunchArgs pluginArgs;
         try {
@@ -452,25 +541,58 @@ public class LocalPlayerXR extends Activity
                 },
                 videoUri -> SmbDataSource.Companion.isSmb(videoUri)
                         ? SmbSidecars.discoverSubtitles(SmbStore.Companion.of(appContext), videoUri.toString())
-                        : LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri));
+                        : LocalSidecarResolver.discoverSiblingSubtitles(appContext, videoUri),
+                kotlinx.coroutines.Dispatchers.getIO(),
+                SubtitleSessionManager.DEFAULT_PROBE_CONNECT_DEADLINE_MS,
+                SubtitleSessionManager.DEFAULT_BODY_READ_DEADLINE_MS,
+                new XunleiCidSubtitleFetcher());
         subtitleBridge = new LocalSubtitlePlaybackBridge(subtitleManager);
         refreshCoordinator = createPluginRefreshCoordinator();
         qualitySwitcher = createQualitySwitcher();
+        if (globalPaletteStore != null
+                && !globalPaletteStore.contains(PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING)
+                && !globalPaletteStore.contains(PreferenceConfiguration.VR_ENVIRONMENT_PREF_STRING)
+                && !globalPaletteStore.contains(PreferenceConfiguration.VR_PASSTHROUGH_PREF_STRING)) {
+            globalPaletteStore.putInt(
+                    PreferenceConfiguration.VR_ENVIRONMENT_ID_PREF_STRING,
+                    PreferenceConfiguration.VR_ENV_GRAND_CINEMA);
+            globalPaletteStore.putInt(
+                    PaletteStore.KEY_LAST_ROOM_ENV_ID,
+                    PreferenceConfiguration.VR_ENV_GRAND_CINEMA);
+            globalPaletteStore.putBoolean(
+                    PreferenceConfiguration.VR_PASSTHROUGH_PREF_STRING,
+                    false);
+        }
         initPaletteForIntent(getIntent(), false);
 
         SubtitleDefaultLang prefSubLang = PaletteStore.readGlobal(
                 globalPaletteStore, com.limelight.headset.Headsets.profile()).getSubtitleDefaultLang();
         trackSelector = createTrackSelector(appContext, prefSubLang);
 
+        long requestedSleepGrace = getIntent().getLongExtra(
+                EXTRA_SLEEP_GRACE_MS, SessionKeepAliveController.DEFAULT_SLEEP_GRACE_MS);
+        keepAliveController.setGraceDurationMs(requestedSleepGrace);
+
         boolean alignEligibleAtLaunch = AlignedDepthRenderersFactory.isEligibleAtLaunch(
                 uri != null ? uri.getScheme() : null,
                 PreferenceConfiguration.readPreferences(appContext).vrDepthAligned,
                 XrRenderer.readDebugDepthAlignedOverride());
-        alignRenderersFactory = alignEligibleAtLaunch ? new AlignedDepthRenderersFactory(appContext) : null;
+        depthAlignEligibleUi = alignEligibleAtLaunch;
+        // Always use AlignedDepthRenderersFactory so Quest 3S Bluetooth A2DP/LE Audio lip-sync
+        // offset applies in both 2D and 3D modes while depth-ring lead stays gated by depthAlignEligibleUi.
+        alignRenderersFactory = new AlignedDepthRenderersFactory(appContext);
+        alignRenderersFactory.setDepthAlignEnabled(alignEligibleAtLaunch);
+
+        bluetoothLatencyStore = BluetoothLatencyStore.create(appContext);
+        applyBluetoothAudioLagMs(bluetoothLatencyStore.getCurrent().getLagMs());
+        bluetoothLatencyStore.addListener(active -> {
+            applyBluetoothAudioLagMs(active.getLagMs());
+            return kotlin.Unit.INSTANCE;
+        });
+        bluetoothMonitorHandle = bluetoothLatencyStore.attachAndroidMonitor(appContext);
+
         // Either way audio the headset cannot decode falls back to FFmpeg
-        ExoPlayer.Builder playerBuilder = new ExoPlayer.Builder(appContext, alignRenderersFactory != null
-                ? alignRenderersFactory
-                : new com.limelight.local.audio.LocalRenderersFactory(appContext));
+        ExoPlayer.Builder playerBuilder = new ExoPlayer.Builder(appContext, alignRenderersFactory);
         if (pluginMode) {
             // Plugin sources NEVER use DefaultHttpDataSource: every manifest, segment,
             // backup URL, and subtitle goes strictly through PluginPlayback + NetworkPolicy.
@@ -479,11 +601,10 @@ public class LocalPlayerXR extends Activity
                     .build();
             pluginSession = PluginPlayerSession.create(appContext);
         } else {
-            // The user agent Android's own MediaPlayer sends, which the WebDAV
-            // share always got and which the phones' CDNs take from TV boxes
-            http = new DefaultHttpDataSource.Factory()
-                    .setUserAgent("stagefright/1.2 (Linux;Android " + Build.VERSION.RELEASE + ")")
-                    .setAllowCrossProtocolRedirects(true);
+            // Origin-scoped HTTP data source strips Authorization/Cookie on cross-origin 302
+            // redirects (OpenList / CloudDrive2 / 115 / Quark / Aliyun / S3 presigned URLs).
+            http = new WebDav.OriginScopedHttpDataSourceFactory()
+                    .setUserAgent("stagefright/1.2 (Linux;Android " + Build.VERSION.RELEASE + ")");
             player = playerBuilder
                     .setTrackSelector(trackSelector)
                     // smb:// goes to the share's own data source, everything else as before; the
@@ -508,6 +629,8 @@ public class LocalPlayerXR extends Activity
         }
         guardCastAttachment(sourceKind, castId);
         PlayerLink.attach(this, castId);
+        PhoneRemoteBridge.attachPlayer(phoneRemoteHandler);
+        PhoneRemoteBridge.ensureStarted(appContext);
         main.post(barTick);
 
         final boolean cast = castId != 0;
@@ -565,7 +688,7 @@ public class LocalPlayerXR extends Activity
     }
 
     private void loadPlugin(PluginLaunchArgs args) {
-        loadPlugin(args, null);
+        loadPlugin(args, null, true);
     }
 
     /**
@@ -574,15 +697,35 @@ public class LocalPlayerXR extends Activity
      *                    item, next episode, an item that never loaded)
      */
     private void loadPlugin(PluginLaunchArgs args, String keepQuality) {
+        loadPlugin(args, keepQuality, false);
+    }
+
+    private void loadPlugin(PluginLaunchArgs args, String keepQuality, boolean resetQueue) {
         if (args == null || pluginSession == null || player == null) {
             finish();
             return;
         }
+        if (resetQueue) {
+            populatePluginEpisodeQueue(args);
+        }
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
+        String logicalKey = "plugin:" + args.getInstanceId() + ":" + args.getItemId();
+        if (!logicalKey.equals(recoveryCoordinator.currentLogicalItemKey())) {
+            recoveryCoordinator.onNewLogicalItem(logicalKey);
+            hudVisibility.resetForNewItem();
+        } else {
+            recoveryCoordinator.onNewStreamLoadGeneration();
+        }
+        teardownOffloadSessionAsync(true);
+        main.removeCallbacks(showBufferingNoticeTask);
         if (qualitySwitcher != null) {
             qualitySwitcher.onLoading(args.getItemId());
         }
         audioRetry.startItem(args.getSourceId() + "\n" + args.getItemId());
         qualitySwapPending = false;
+        introOfferToastShown = false;
+        lastHdrTransferMode = -1;
         castId = 0;
         startMs = args.getStartMs();
         lastKnownPositionMs = startMs;
@@ -618,7 +761,7 @@ public class LocalPlayerXR extends Activity
         // cannot start a URL refresh or put an error over the item that is loading.
         player.stop();
         pluginLoadPending = true;
-        notice(getString(com.limelight.R.string.plugin_player_opening), title());
+        showLoadingNotice(getString(com.limelight.R.string.plugin_player_opening), title());
 
         pluginSession.loadAsync(
                 args.getInstanceId(),
@@ -637,9 +780,9 @@ public class LocalPlayerXR extends Activity
                         if (media.getDurationMs() != null && media.getDurationMs() > 0L) {
                             fallbackDurationMs = media.getDurationMs();
                         }
-                        final boolean supportsDm = pluginSession != null && pluginSession.getSupportsDanmaku();
-                        // The plugin's own say on the picture, over the one the wall launched with;
-                        // its 2D says nothing (the title or the container may still)
+                        final com.limelight.local.plugin.LiveDanmakuConfig liveDmCfg = media.getLiveDanmaku();
+                        final boolean hasLiveDm = liveDmCfg != null && liveDmCfg.getRoomId() > 0L;
+                        final boolean supportsDm = hasLiveDm || (pluginSession != null && pluginSession.getSupportsDanmaku());
                         final StereoHint mediaHint = media.getStereoHint();
                         noteSourceShape(in -> mediaHint != null && mediaHint != StereoHint.MONO
                                 ? in.withHint(mediaHint) : in);
@@ -650,12 +793,44 @@ public class LocalPlayerXR extends Activity
                         danmakuSupportedUi = supportsDm;
                         DanmakuSessionManager dm = danmakuManager;
                         if (dm != null) {
-                            dm.bindPluginSource(
-                                    pluginSession,
-                                    supportsDm,
-                                    media.getResumePositionMs(),
-                                    danmakuMergeDuplicatesUi,
-                                    args.getSourceId());
+                            if (hasLiveDm) {
+                                dm.bindLiveDanmakuSource(
+                                        liveDmCfg,
+                                        media.getResumePositionMs(),
+                                        args.getSourceId());
+                            } else {
+                                dm.bindPluginSource(
+                                        pluginSession,
+                                        supportsDm,
+                                        media.getResumePositionMs(),
+                                        danmakuMergeDuplicatesUi,
+                                        args.getSourceId());
+                            }
+                        }
+                        java.util.List<com.limelight.local.plugin.PlaybackChapter> chList = media.getChapters();
+                        if (chList != null && !chList.isEmpty()) {
+                            long inStart = androidx.media3.common.C.TIME_UNSET;
+                            long inEnd = androidx.media3.common.C.TIME_UNSET;
+                            long outStart = androidx.media3.common.C.TIME_UNSET;
+                            for (com.limelight.local.plugin.PlaybackChapter ch : chList) {
+                                String k = ch.getKind() != null ? ch.getKind().name() : "";
+                                if (("INTRO".equalsIgnoreCase(k) || "SPONSOR".equalsIgnoreCase(k))
+                                        && inStart == androidx.media3.common.C.TIME_UNSET
+                                        && ch.getEndMs() != null && ch.getEndMs() > ch.getStartMs()) {
+                                    inStart = ch.getStartMs();
+                                    inEnd = ch.getEndMs();
+                                } else if ("OUTRO".equalsIgnoreCase(k) && outStart == androidx.media3.common.C.TIME_UNSET) {
+                                    outStart = ch.getStartMs();
+                                }
+                            }
+                            if (inStart >= 0L || outStart > 0L) {
+                                episodeQueue.applyPluginMarkers(
+                                        args.getItemId() != null ? args.getItemId() : "plugin",
+                                        media.getSourceName() != null ? media.getSourceName() : "",
+                                        inStart,
+                                        inEnd,
+                                        outStart);
+                            }
                         }
                         SubtitleSessionManager sm = subtitleManager;
                         if (sm != null) {
@@ -680,9 +855,32 @@ public class LocalPlayerXR extends Activity
                                     media.getQualities(), media.getSelectedQualityId(), keepQuality);
                         }
                         startMs = media.getResumePositionMs();
+                        offloadBaseStartMs = 0L;
+                        offloadSourceDurationMs = media.getDurationMs() != null && media.getDurationMs() > 0L
+                                ? media.getDurationMs() : fallbackDurationMs;
+                        offloadSeekInFlight = false;
+                        activeOffloadSessionId = null;
+                        activeOffloadMediaId = null;
+                        monotonicOffloadMaxRawMs = 0L;
+                        pendingSeekLatchTargetMs = -1L;
+                        p.setPlaybackParameters(new PlaybackParameters(speedController.getActiveSpeed()));
                         p.setMediaSource(media.getMediaSource());
                         p.prepare();
                         tickBar();
+                        if (shouldHoldStartupForRemote(true)) {
+                            offloadStereoState.armStartupHold();
+                            syncPictureHold(renderer);
+                        }
+                        postToPaletteWorker(() -> {
+                            if (palette != null && isCurrentSourceEligibleForRemoteOffload()
+                                    && RemoteStereoClient.isRemoteEngine(palette.getGlobal().getRenderEngine())) {
+                                applyRenderEngineChangeOnWorker(
+                                        palette.getGlobal().getRenderEngine(),
+                                        palette.getGlobal().getOffloadHost());
+                            } else if (offloadStereoState.clearStartupHold()) {
+                                syncPictureHold(renderer);
+                            }
+                        });
                     }
 
                     @Override
@@ -712,19 +910,42 @@ public class LocalPlayerXR extends Activity
     }
 
     private void load(Intent in) {
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
+        teardownOffloadSessionAsync(true);
+        main.removeCallbacks(showBufferingNoticeTask);
         Uri uri = in.getData();
+        String logicalItemId = in.getStringExtra(EXTRA_ITEM_ID);
+        recoveryCoordinator.onNewLogicalItem(
+                (sourceKind != null ? sourceKind.name() : "LOCAL") + ":"
+                        + (logicalItemId != null && !logicalItemId.isEmpty() ? logicalItemId : String.valueOf(uri)));
+        hudVisibility.resetForNewItem();
         castId = in.getLongExtra(EXTRA_CAST_ID, 0);
         startMs = in.getLongExtra(EXTRA_START_MS, 0);
         lastKnownPositionMs = startMs;
         fallbackDurationMs = in.getLongExtra(EXTRA_DURATION_MS, 0);
+        offloadSourceDurationMs = fallbackDurationMs;
+        introOfferToastShown = false;
+        lastHdrTransferMode = -1;
+
+        Map<String, String> h = new HashMap<>();
+        Bundle headerBundle = in.getBundleExtra(EXTRA_HEADERS);
+        if (headerBundle != null) {
+            for (String key : headerBundle.keySet()) {
+                String val = headerBundle.getString(key);
+                if (val != null) {
+                    h.put(key, val);
+                }
+            }
+        }
         String auth = in.getStringExtra(EXTRA_AUTH);
-        Map<String, String> h = Collections.emptyMap();
-        if (auth != null) {
-            h = new HashMap<>();
+        if (auth != null && !h.containsKey("Authorization")) {
             h.put("Authorization", auth);
         }
-        headers = h;
-        http.setDefaultRequestProperties(h);
+        headers = h.isEmpty() ? Collections.emptyMap() : h;
+        http.setDefaultRequestProperties(headers);
+
+        populateEpisodeQueueFromIntent(in, uri, headers);
 
         MediaItem.Builder item = new MediaItem.Builder().setUri(uri);
         String mime = in.getStringExtra(EXTRA_MIME);
@@ -759,13 +980,34 @@ public class LocalPlayerXR extends Activity
         if (subtitleBridge != null) {
             subtitleBridge.onNewItemLoading();
         }
-        // A film of its own loops as it always did; a cast ends, for the phone to send the next
-        player.setRepeatMode(castId != 0 ? Player.REPEAT_MODE_OFF : Player.REPEAT_MODE_ONE);
+        // Never hardcode REPEAT_MODE_ONE: use queue-aware repeat mode for seamless binge-play
+        player.setRepeatMode(episodeQueue.recommendedRepeatMode(false));
+        player.setPlaybackParameters(new PlaybackParameters(speedController.getActiveSpeed()));
         player.setWakeMode(isHttp(uri) || SmbDataSource.Companion.isSmb(uri) ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
         player.setPlayWhenReady(false);
         audioRetry.startItem(uri != null ? uri.toString() : null);
+        activeDirectStreamUrl = (uri != null && isHttp(uri)) ? uri.toString() : null;
+        activeDirectStreamHeaders = headers != null ? new HashMap<>(headers) : Collections.emptyMap();
+        offloadBaseStartMs = 0L;
+        offloadSeekInFlight = false;
         player.setMediaItem(item.build());
         player.prepare();
+        if (activeDirectStreamUrl != null) {
+            if (shouldHoldStartupForRemote(true)) {
+                offloadStereoState.armStartupHold();
+                syncPictureHold(renderer);
+            }
+            postToPaletteWorker(() -> {
+                if (palette != null && isCurrentSourceEligibleForRemoteOffload()
+                        && RemoteStereoClient.isRemoteEngine(palette.getGlobal().getRenderEngine())) {
+                    applyRenderEngineChangeOnWorker(
+                            palette.getGlobal().getRenderEngine(),
+                            palette.getGlobal().getOffloadHost());
+                } else if (offloadStereoState.clearStartupHold()) {
+                    syncPictureHold(renderer);
+                }
+            });
+        }
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             if (castId != 0) {
@@ -775,7 +1017,7 @@ public class LocalPlayerXR extends Activity
                 if (nonPluginSrcId == null || nonPluginSrcId.isEmpty()) {
                     nonPluginSrcId = sourceKind != null ? sourceKind.name().toLowerCase(Locale.US) : "local";
                 }
-                dm.bindSidecarXmlSource(uri, h, startMs, danmakuMergeDuplicatesUi, nonPluginSrcId);
+                dm.bindSidecarXmlSource(uri, headers, startMs, danmakuMergeDuplicatesUi, nonPluginSrcId);
             }
         }
         SubtitleSessionManager sm = subtitleManager;
@@ -783,7 +1025,431 @@ public class LocalPlayerXR extends Activity
             if (castId != 0) {
                 sm.bindPluginExternalSubtitles(Collections.emptyList(), false);
             } else {
-                sm.probeNonPluginSidecars(uri, h);
+                sm.probeNonPluginSidecars(uri, headers);
+            }
+        }
+    }
+
+    private void populateEpisodeQueueFromIntent(Intent in, Uri primaryUri, Map<String, String> reqHeaders) {
+        ArrayList<String> uris = in.getStringArrayListExtra(EXTRA_QUEUE_URIS);
+        ArrayList<String> titles = in.getStringArrayListExtra(EXTRA_QUEUE_TITLES);
+        ArrayList<String> ids = in.getStringArrayListExtra(EXTRA_QUEUE_IDS);
+        long introStart = in.getLongExtra(EXTRA_INTRO_START_MS, C.TIME_UNSET);
+        long introEnd = in.getLongExtra(EXTRA_INTRO_END_MS, C.TIME_UNSET);
+        long outroStart = in.getLongExtra(EXTRA_OUTRO_START_MS, C.TIME_UNSET);
+        String srcId = in.getStringExtra(EXTRA_SOURCE_ID);
+        String parentId = in.getStringExtra(EXTRA_PARENT_ID);
+        String mime = in.getStringExtra(EXTRA_MIME);
+
+        PlaybackQueueValidator.ValidatedDirectQueue validated = PlaybackQueueValidator.validateDirectQueue(
+                primaryUri != null ? primaryUri.toString() : null,
+                in.getStringExtra(EXTRA_ITEM_ID),
+                in.getStringExtra(EXTRA_TITLE),
+                uris,
+                titles,
+                ids,
+                in.getIntExtra(EXTRA_QUEUE_INDEX, -1));
+        List<PlaybackQueueItem> queue = new ArrayList<>(validated.getItems().size());
+        for (int i = 0; i < validated.getItems().size(); i++) {
+            PlaybackQueueValidator.DirectQueueEntry e = validated.getItems().get(i);
+            long dur = (i == validated.getIndex()) ? fallbackDurationMs : 0L;
+            queue.add(new PlaybackQueueItem(
+                    e.getId(), e.getTitle(), e.getUri(), reqHeaders, srcId, parentId, mime, dur,
+                    introStart, introEnd, outroStart, null));
+        }
+        if (!queue.isEmpty()) {
+            episodeQueue.setQueue(queue, validated.getIndex());
+        }
+    }
+
+    private void populatePluginEpisodeQueue(PluginLaunchArgs args) {
+        PlaybackQueueValidator.ValidatedPluginQueue validated = PlaybackQueueValidator.validatePluginQueue(
+                args.getItemId(),
+                args.getTitle(),
+                args.getSiblingQueue(),
+                args.getQueueIndex());
+        List<PlaybackQueueItem> queue = new ArrayList<>(validated.getItems().size());
+        for (int i = 0; i < validated.getItems().size(); i++) {
+            kotlin.Pair<String, String> pair = validated.getItems().get(i);
+            String epId = pair.getFirst();
+            String epTitle = pair.getSecond();
+            long dur = (i == validated.getIndex() && args.getDurationMs() != null) ? args.getDurationMs() : 0L;
+            queue.add(new PlaybackQueueItem(
+                    epId,
+                    epTitle != null && !epTitle.isEmpty() ? epTitle : epId,
+                    "",
+                    Collections.emptyMap(),
+                    args.getSourceId(),
+                    args.getParentId(),
+                    null,
+                    dur,
+                    C.TIME_UNSET,
+                    C.TIME_UNSET,
+                    C.TIME_UNSET,
+                    args.getInstanceId()));
+        }
+        episodeQueue.setQueue(queue, validated.getIndex());
+    }
+
+    /** Switches to [ep] inside the existing OpenXR session (zero black-screen relaunch). */
+    private void switchToQueueItem(PlaybackQueueItem ep) {
+        ExoPlayer p = player;
+        if (ep == null || p == null || isDestroyedOrFinishing()) {
+            return;
+        }
+        String checkSrcId = ep.getSourceId() != null && !ep.getSourceId().isEmpty()
+                ? ep.getSourceId() : getIntent().getStringExtra(EXTRA_SOURCE_ID);
+        if (!PrivacyLaunchGate.isPlaybackAllowedNow(this, null, checkSrcId, ep.getUri())) {
+            playbackPrivacyBlocked = true;
+            p.setPlayWhenReady(false);
+            finish();
+            return;
+        }
+        pictureShapeKnown = false;
+        XrRenderer holdXr = renderer;
+        if (holdXr != null) {
+            holdXr.setPictureHold(true);
+        }
+        boolean isPluginEp = PluginHostGuards.isPluginSource(sourceKind)
+                || (ep.getPluginInstanceId() != null && !ep.getPluginInstanceId().isEmpty());
+        if (isPluginEp) {
+            if (pluginSession == null) {
+                return;
+            }
+            saveProgress();
+            teardownOffloadSessionAsync(true);
+            pluginSession.reportStopFireAndForget(effectivePositionMs(), effectiveDurationMs());
+            String instId = ep.getPluginInstanceId();
+            if (instId == null || instId.isEmpty()) {
+                instId = getIntent().getStringExtra(EXTRA_PLUGIN_INSTANCE_ID);
+            }
+            String srcId = ep.getSourceId() != null && !ep.getSourceId().isEmpty()
+                    ? ep.getSourceId()
+                    : getIntent().getStringExtra(EXTRA_SOURCE_ID);
+            String parentId = ep.getParentId() != null
+                    ? ep.getParentId()
+                    : getIntent().getStringExtra(EXTRA_PARENT_ID);
+            Intent updated = new Intent(getIntent())
+                    .putExtra(EXTRA_PLUGIN_INSTANCE_ID, instId)
+                    .putExtra(EXTRA_SOURCE_ID, srcId)
+                    .putExtra(EXTRA_ITEM_ID, ep.getId())
+                    .putExtra(EXTRA_TITLE, ep.getTitle())
+                    .putExtra(EXTRA_START_MS, 0L)
+                    .putExtra(EXTRA_QUEUE_INDEX, episodeQueue.getCurrentIndex());
+            if (parentId != null && !parentId.isEmpty()) {
+                updated.putExtra(EXTRA_PARENT_ID, parentId);
+            }
+            updated.removeExtra(EXTRA_DURATION_MS);
+            setIntent(updated);
+            initPaletteForIntent(updated, false);
+            latestTracks = Tracks.EMPTY;
+            PluginLaunchArgs nextArgs = PluginPlayerLaunch.parseIntent(updated);
+            if (nextArgs != null) {
+                loadPlugin(nextArgs, null, false);
+            }
+            XrRenderer r = renderer;
+            if (r != null) {
+                r.notifyNewVideo();
+                r.showNotice("正在播放", ep.getTitle());
+                postToPaletteWorker(() -> {
+                    applyPaletteStereoOnWorker(r);
+                    redrawPaletteOnWorker(r);
+                });
+            }
+            tickBar();
+            return;
+        }
+        saveProgress();
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
+        recoveryCoordinator.onNewLogicalItem((sourceKind != null ? sourceKind.name() : "LOCAL") + ":" + ep.getId());
+        hudVisibility.resetForNewItem();
+        teardownOffloadSessionAsync(true);
+        main.removeCallbacks(showBufferingNoticeTask);
+        Uri nextUri = Uri.parse(ep.getUri());
+        Intent updated = new Intent(getIntent())
+                .setData(nextUri)
+                .putExtra(EXTRA_TITLE, ep.getTitle())
+                .putExtra(EXTRA_ITEM_ID, ep.getId())
+                .putExtra(EXTRA_START_MS, 0L)
+                .putExtra(EXTRA_QUEUE_INDEX, episodeQueue.getCurrentIndex());
+        setIntent(updated);
+        headers = ep.getHeaders();
+        if (http != null) {
+            http.setDefaultRequestProperties(headers);
+        }
+        activeDirectStreamUrl = isHttp(nextUri) ? nextUri.toString() : null;
+        activeDirectStreamHeaders = headers != null ? new HashMap<>(headers) : Collections.emptyMap();
+        fallbackDurationMs = ep.getDurationMs();
+        offloadSourceDurationMs = fallbackDurationMs;
+        startMs = 0L;
+        lastKnownPositionMs = 0L;
+        ready = false;
+        errored = false;
+        wantPlay = true;
+        introOfferToastShown = false;
+        lastHdrTransferMode = -1;
+        resetTrackSelectorForNewItem();
+        latestExternalSubtitles = Collections.emptyList();
+        if (danmakuBridge != null) danmakuBridge.onNewItemLoading();
+        if (subtitleBridge != null) subtitleBridge.onNewItemLoading();
+        MediaItem.Builder mb = new MediaItem.Builder().setUri(nextUri);
+        if (ep.getMimeType() != null) {
+            mb.setMimeType(ep.getMimeType());
+        }
+        p.setRepeatMode(episodeQueue.recommendedRepeatMode(singleLoopUi));
+        p.setPlaybackParameters(new PlaybackParameters(speedController.getActiveSpeed()));
+        p.setMediaItem(mb.build());
+        p.prepare();
+        p.setPlayWhenReady(true);
+        XrRenderer r = renderer;
+        if (r != null) {
+            r.notifyNewVideo();
+            r.showNotice("正在播放", ep.getTitle());
+        }
+        if (subtitleManager != null) {
+            subtitleManager.probeNonPluginSidecars(nextUri, headers);
+        }
+        tickBar();
+        if (activeDirectStreamUrl != null) {
+            if (shouldHoldStartupForRemote(true)) {
+                offloadStereoState.armStartupHold();
+                syncPictureHold(renderer);
+            }
+            postToPaletteWorker(() -> {
+                if (palette != null && isCurrentSourceEligibleForRemoteOffload()
+                        && RemoteStereoClient.isRemoteEngine(palette.getGlobal().getRenderEngine())) {
+                    applyRenderEngineChangeOnWorker(
+                            palette.getGlobal().getRenderEngine(),
+                            palette.getGlobal().getOffloadHost());
+                } else if (offloadStereoState.clearStartupHold()) {
+                    syncPictureHold(renderer);
+                }
+            });
+        }
+    }
+
+    /**
+     * Synchronizes episode queue, intent metadata, subtitles, danmaku, and HDR state when
+     * ExoPlayer auto-transitions into a prebuffered MediaItem (zero black screen, no re-prepare).
+     */
+    private void onAutoTransitionToNextEpisode() {
+        ExoPlayer p = player;
+        if (p == null || isDestroyedOrFinishing() || !episodeQueue.getHasNext()) {
+            return;
+        }
+        saveProgress();
+        PlaybackQueueItem ep = episodeQueue.advanceToNext();
+        if (ep == null) {
+            return;
+        }
+        String checkSrcId = ep.getSourceId() != null && !ep.getSourceId().isEmpty()
+                ? ep.getSourceId() : getIntent().getStringExtra(EXTRA_SOURCE_ID);
+        if (!PrivacyLaunchGate.isPlaybackAllowedNow(this, null, checkSrcId, ep.getUri())) {
+            playbackPrivacyBlocked = true;
+            p.setPlayWhenReady(false);
+            finish();
+            return;
+        }
+        cancelPendingRecoveryOnMain();
+        long autoGen = recoveryCoordinator.onNewLogicalItem(
+                (sourceKind != null ? sourceKind.name() : "LOCAL") + ":" + ep.getId());
+        if (p.getPlaybackState() == Player.STATE_READY && p.isPlaying()) {
+            recoveryCoordinator.onRenderedFirstFrameForGen(autoGen);
+        }
+        Uri nextUri = Uri.parse(ep.getUri());
+        Intent updated = new Intent(getIntent())
+                .setData(nextUri)
+                .putExtra(EXTRA_TITLE, ep.getTitle())
+                .putExtra(EXTRA_ITEM_ID, ep.getId())
+                .putExtra(EXTRA_START_MS, 0L)
+                .putExtra(EXTRA_QUEUE_INDEX, episodeQueue.getCurrentIndex());
+        setIntent(updated);
+        headers = ep.getHeaders();
+        if (http != null) {
+            http.setDefaultRequestProperties(headers);
+        }
+        activeDirectStreamUrl = isHttp(nextUri) ? nextUri.toString() : null;
+        activeDirectStreamHeaders = headers != null ? new HashMap<>(headers) : Collections.emptyMap();
+        fallbackDurationMs = ep.getDurationMs();
+        offloadSourceDurationMs = fallbackDurationMs;
+        startMs = 0L;
+        lastKnownPositionMs = 0L;
+        errored = false;
+        introOfferToastShown = false;
+        lastHdrTransferMode = -1;
+        latestExternalSubtitles = Collections.emptyList();
+        float spd = p.getPlaybackParameters().speed;
+        boolean actuallyPlaying = p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
+        if (danmakuBridge != null) {
+            danmakuBridge.onNewItemLoading();
+            danmakuBridge.onPlayerReady(0L, actuallyPlaying, spd);
+        }
+        if (subtitleBridge != null) {
+            subtitleBridge.onNewItemLoading();
+            subtitleBridge.onPlayerReady(0L, actuallyPlaying, spd);
+        }
+        p.setRepeatMode(episodeQueue.recommendedRepeatMode(singleLoopUi));
+        XrRenderer r = renderer;
+        if (r != null) {
+            r.notifyNewVideo();
+            r.showNotice("正在播放", ep.getTitle());
+        }
+        if (subtitleManager != null) {
+            subtitleManager.probeNonPluginSidecars(nextUri, headers);
+        }
+        tickBar();
+    }
+
+    private void applyBluetoothAudioLagMs(long lagMs) {
+        AlignedDepthRenderersFactory f = alignRenderersFactory;
+        if (f != null) {
+            f.setBluetoothAudioLagMs(lagMs);
+        }
+        SubtitleSessionManager sm = subtitleManager;
+        if (sm != null) {
+            sm.setBluetoothAudioLagMs(lagMs);
+        }
+        DanmakuSessionManager dm = danmakuManager;
+        if (dm != null) {
+            dm.setBluetoothAudioLagMs(lagMs);
+        }
+    }
+
+    private void applyPlaybackSpeed(float newSpeed) {
+        ExoPlayer p = player;
+        String sid = activeOffloadSessionId;
+        boolean remoteLiveTs = sid != null && !sid.isEmpty();
+        float effectiveSpeed = newSpeed;
+        if (remoteLiveTs && Math.abs(newSpeed - 1.0f) > 0.04f) {
+            // Real-time remote GPU MPEG-TS streams encode at 1.0x wall-clock pace; running local
+            // ExoPlayer >1.0x drains the live TS buffer and makes the progress bar jump & stutter.
+            effectiveSpeed = speedController.setSpeed(1.0f);
+            notice("远程实时渲染固定 1.0x 原速", null);
+        }
+        if (p != null) {
+            p.setPlaybackParameters(new PlaybackParameters(effectiveSpeed));
+        }
+        if (danmakuBridge != null && p != null) {
+            danmakuBridge.onPlaybackUpdate(
+                    effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored, effectiveSpeed);
+        }
+        if (subtitleBridge != null && p != null) {
+            subtitleBridge.onPlaybackUpdate(
+                    effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored, effectiveSpeed);
+        }
+        final float syncedSpeed = effectiveSpeed;
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.syncExternalPlaybackSpeed(syncedSpeed);
+                redrawPaletteIfAttachedOnWorker();
+            }
+        });
+        tickBar();
+    }
+
+    private int readMusicVolumePct() {
+        android.media.AudioManager am =
+                (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return 60;
+        }
+        int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+        int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+        return Math.max(0, Math.min(100, Math.round(cur * 100f / max)));
+    }
+
+    private void applyMusicVolumePct(int pct) {
+        android.media.AudioManager am =
+                (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) {
+            return;
+        }
+        int clamped = Math.max(0, Math.min(100, pct));
+        int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+        int target = Math.max(0, Math.min(max, Math.round(max * clamped / 100f)));
+        am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0);
+    }
+
+    private void applySingleLoop(boolean enabled) {
+        singleLoopUi = enabled;
+        main.post(() -> {
+            ExoPlayer p = player;
+            if (p != null) {
+                p.setRepeatMode(episodeQueue.recommendedRepeatMode(enabled));
+            }
+        });
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.syncExternalSingleLoop(enabled);
+                redrawPaletteIfAttachedOnWorker();
+            }
+        });
+    }
+
+    private void applyAspectRatioMode(ScreenAspectMode mode) {
+        ScreenAspectMode safe = mode != null ? mode : ScreenAspectMode.AUTO;
+        activeAspectModeUi = safe;
+        XrRenderer r = renderer;
+        if (r != null) {
+            r.setAspectRatioOverride(safe.getOverrideWOverH());
+        }
+        updateTransportBarAspect();
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.syncExternalAspectRatio(safe);
+                syncDanmakuContextOnWorker();
+                syncSubtitleContextOnWorker();
+                redrawPaletteIfAttachedOnWorker();
+            }
+        });
+    }
+
+    private String resolveTransportQualityLabel() {
+        PluginQualitySwitcher<PreparedQualitySwitch> qs = qualitySwitcher;
+        if (qs != null) {
+            if (qs.isBusy()) {
+                return "切换中";
+            }
+            if (qs.hasOtherChoice()) {
+                String activeId = qs.getCommittedId();
+                if (activeId != null) {
+                    for (PaletteQualityOption o : qs.getOptions()) {
+                        if (activeId.equals(o.getId())) {
+                            return TransportBar.compactQualityLabel(o.getLabel());
+                        }
+                    }
+                    return TransportBar.compactQualityLabel(activeId);
+                }
+            }
+        }
+        return TransportBar.formatResolutionBadge(sessionW, sessionH, activeSourceFormatUi);
+    }
+
+    private boolean isTransportQualityHighlighted() {
+        PluginQualitySwitcher<PreparedQualitySwitch> qs = qualitySwitcher;
+        return qs != null && (qs.isBusy() || qs.getTargetId() != null);
+    }
+
+    private String resolveQualityLabelById(String qualityId) {
+        PluginQualitySwitcher<PreparedQualitySwitch> qs = qualitySwitcher;
+        if (qs != null && qualityId != null) {
+            for (PaletteQualityOption o : qs.getOptions()) {
+                if (qualityId.equals(o.getId())) {
+                    return o.getLabel();
+                }
+            }
+        }
+        return qualityId != null ? qualityId : "画质";
+    }
+
+    private void notifyVideoHdrFormat(Format format) {
+        int transfer = HdrFormatDetector.detectTransfer(format);
+        if (transfer != lastHdrTransferMode) {
+            lastHdrTransferMode = transfer;
+            XrRenderer r = renderer;
+            if (r != null) {
+                r.setVideoHdrTransfer(transfer);
             }
         }
     }
@@ -813,8 +1479,6 @@ public class LocalPlayerXR extends Activity
             size = videoSize(uri);
             fps = frameRate(uri);
             if (!pictureShapeKnown) {
-                // A film only its container says is round starts round, without the depth
-                // model or the screen's double-wide picture
                 try {
                     probed.await(SHAPE_WAIT_MS, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
@@ -824,8 +1488,6 @@ public class LocalPlayerXR extends Activity
         }
 
         if (!guessed) {
-            // The frame's shape, and for a picked file its own name: a round picture is known
-            // before the session starts, so it starts round and without the depth model
             final int fw = size[0], fh = size[1];
             final String displayName = cast || pluginMode ? null : displayNameOf(uri);
             noteSourceShape(shapeVideo, in -> {
@@ -867,9 +1529,8 @@ public class LocalPlayerXR extends Activity
 
         XrRenderer r = new XrRenderer();
         r.setLocalMedia(true);
-        r.setDepthAlignedEligible(alignRenderersFactory != null);
+        r.setDepthAlignedEligible(depthAlignEligibleUi);
         r.setInitialStereoLive(startStereoLive);
-        // A round picture is not on the screen: the screen's stereo pass starts as for 2D
         r.setInitialSourceFormat(activeSourceFormatUi.getFlatNativeCode());
         ImmersiveMode startMode = startImmersiveMode();
         r.setImmersiveMode(startMode.getProjection(), startMode.getLayout().getNativeCode());
@@ -877,8 +1538,7 @@ public class LocalPlayerXR extends Activity
             LimeLog.info("depth3d: starts round the viewer, " + activeSourceFormatUi
                     + " " + startMode.getLayout());
         }
-        // Still no tracks: the picture waits for them (applyPaletteStereoOnWorker lets it go)
-        r.setPictureHold(!pictureShapeKnown);
+        r.setPictureHold(!pictureShapeKnown || offloadStereoState.isStartupHoldActive());
         r.setInputListener(this);
         r.setSessionListener(this);
         if (!r.start(this, size[0], size[1], prefs)) {
@@ -942,14 +1602,27 @@ public class LocalPlayerXR extends Activity
         });
         p.setVideoSurface(r.getInputSurface());
         DepthPlaybackSignals.dispatchPlayingChanged(r, p.isPlaying());
+        r.setHouseLightsPlaying(p.isPlaying());
+        if (lastHdrTransferMode >= 0) {
+            r.setVideoHdrTransfer(lastHdrTransferMode);
+        }
         VideoSize curSize = p.getVideoSize();
-        DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
+        MediaItem curItem = p.getCurrentMediaItem();
+        if (offloadStereoState.shouldDispatchVideoSizeNow(
+                curSize.width, curSize.height,
+                curItem != null ? curItem.mediaId : null,
+                p.getPlaybackState())) {
+            DepthPlaybackSignals.dispatchVideoSizeChanged(r, curSize.width, curSize.height);
+        }
         final AlignedDepthRenderersFactory alignFactory = alignRenderersFactory;
         if (alignFactory != null) {
             p.setVideoFrameMetadataListener((ptsUs, releaseTimeNs, format, mediaFormat) -> {
                 r.onVideoFrameMetadata(ptsUs, releaseTimeNs);
-                if (format != null && format.frameRate > 0f) {
-                    alignFactory.setContentFps(format.frameRate);
+                if (format != null) {
+                    if (format.frameRate > 0f) {
+                        alignFactory.setContentFps(format.frameRate);
+                    }
+                    notifyVideoHdrFormat(format);
                 }
             });
             alignFactory.setLiveStream(p.isCurrentMediaItemLive());
@@ -962,30 +1635,32 @@ public class LocalPlayerXR extends Activity
             pendingMore = null;
         } else if (!ready) {
             if (castId != 0) {
-                r.showNotice(getString(com.limelight.R.string.player_opening_cast), title());
+                showLoadingNotice(getString(com.limelight.R.string.player_opening_cast), title());
             } else if (PluginHostGuards.isPluginSource(sourceKind)) {
-                r.showNotice(getString(com.limelight.R.string.plugin_player_opening), title());
-            } else if (isHttp(getIntent().getData())) {
-                r.showNotice(getString(com.limelight.R.string.player_buffering_webdav), title());
-            } else if (SmbDataSource.Companion.isSmb(getIntent().getData())) {
-                r.showNotice(getString(com.limelight.R.string.player_buffering_smb), title());
+                showLoadingNotice(getString(com.limelight.R.string.plugin_player_opening), title());
+            } else if (isHttp(getIntent().getData()) || SmbDataSource.Companion.isSmb(getIntent().getData())) {
+                main.removeCallbacks(showBufferingNoticeTask);
+                if (wantPlay && !errored) {
+                    main.postDelayed(showBufferingNoticeTask, BUFFERING_NOTICE_DELAY_MS);
+                }
             }
         }
         if (ready && !errored) {
+            cancelAndDismissLoadingNotice();
             r.notifyPalettePlaybackStart();
             tryShowFirstTimeGestureHint(r);
             p.setPlayWhenReady(wantPlay);
             if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
-                pluginSession.reportStartAsync(position(), duration());
+                pluginSession.reportStartAsync(effectivePositionMs(), effectiveDurationMs());
             }
             if (danmakuBridge != null) {
                 danmakuBridge.onPlaybackUpdate(
-                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
             if (subtitleBridge != null) {
                 subtitleBridge.onPlaybackUpdate(
-                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
         }
@@ -1065,20 +1740,93 @@ public class LocalPlayerXR extends Activity
     }
 
     private void handlePlaybackFailure(Throwable error) {
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
         String srcName = pluginSession != null ? pluginSession.getSourceName() : "";
         boolean needsPermReconfirm = pluginSession != null && pluginSession.getNeedsPermissionReconfirm();
         Uri data = getIntent().getData();
         PlayerErrorUi ui = PluginPlayerSession.formatPlayerError(
-                this, error, sourceKind, srcName, needsPermReconfirm, data != null ? data.toString() : null);
+                this, error, sourceKind, srcName, needsPermReconfirm,
+                data != null ? data.toString() : null,
+                recoveryCoordinator.hasItemEverRenderedFrame());
         errored = true;
+        main.removeCallbacks(showBufferingNoticeTask);
         errorReason = ui.getReason();
         errorCanRetry = ui.getCanRetry();
         // Retrying a quality the source refuses is pointless when another one is on offer
         errorSwitchQuality = ui.getSwitchQuality() && qualitySwitcher != null && qualitySwitcher.hasOtherChoice();
         notice(errorReason, null);
+        if (offloadStereoState.isOffloadInProgressOrActive()) {
+            resetOffloadStereoImmediate();
+        } else {
+            offloadStereoState.clearStartupHold();
+        }
         releasePictureHold();
         probed.countDown();
         tickBar();
+    }
+
+    private void cancelPendingRecoveryOnMain() {
+        if (pendingRecoveryRunnable != null) {
+            main.removeCallbacks(pendingRecoveryRunnable);
+            pendingRecoveryRunnable = null;
+        }
+    }
+
+    private void cancelOffloadWatchdogOnMain() {
+        if (pendingOffloadWatchdog != null) {
+            main.removeCallbacks(pendingOffloadWatchdog);
+            pendingOffloadWatchdog = null;
+        }
+    }
+
+    private void armOffloadWatchdogOnMain(final long gen, final long resumePosMs, final boolean hadPreviousSession) {
+        cancelOffloadWatchdogOnMain();
+        Runnable wd = () -> {
+            pendingOffloadWatchdog = null;
+            if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                return;
+            }
+            if (offloadStereoState.isExpectedOffloadGenConfirmed()) {
+                return;
+            }
+            LimeLog.warning("depth3d: remote GPU offload timed out awaiting first frame (gen=" + gen + ")");
+            cancelAndDismissLoadingNotice();
+            prepareOffloadFallbackToLocalStream(false);
+            reloadOriginalStreamForFallback(resumePosMs);
+            notice("远程渲染响应超时，已回退本地推理", null);
+        };
+        pendingOffloadWatchdog = wd;
+        main.postDelayed(wd, MidPlaybackRecoveryCoordinator.CHAIN_HARD_DEADLINE_MS);
+    }
+
+    /**
+     * Prepares a remote MPEG-TS offload stream on ExoPlayer with an isolated HTTP DataSource
+     * carrying ONLY the stereo server's auth token (never leaking upstream media cookies/headers).
+     */
+    private void prepareRemoteOffloadMediaSource(
+            ExoPlayer p, String mediaId, String streamUrl, String authToken) {
+        recoveryCoordinator.onNewStreamLoadGeneration();
+        offloadStereoState.onOffloadMediaPrepared(mediaId);
+        activeOffloadMediaId = mediaId;
+        monotonicOffloadMaxRawMs = 0L;
+        pendingSeekLatchTargetMs = -1L;
+        p.setPlaybackParameters(new PlaybackParameters(1.0f));
+        WebDav.OriginScopedHttpDataSourceFactory tsHttp = new WebDav.OriginScopedHttpDataSourceFactory()
+                .setUserAgent("stagefright/1.2 (Linux;Android " + Build.VERSION.RELEASE + ")");
+        Map<String, String> tokenHeaders = RemoteStereoClient.buildStreamAuthHeaders(authToken);
+        if (!tokenHeaders.isEmpty()) {
+            tsHttp.setDefaultRequestProperties(tokenHeaders);
+        }
+        MediaItem offloadItem = new MediaItem.Builder()
+                .setMediaId(mediaId)
+                .setUri(Uri.parse(streamUrl))
+                .setMimeType(MimeTypes.VIDEO_MP2T)
+                .build();
+        DefaultMediaSourceFactory tsFactory = new DefaultMediaSourceFactory(
+                tsHttp, com.limelight.local.audio.LocalExtractorsFactory.create());
+        p.setMediaSource(tsFactory.createMediaSource(offloadItem));
+        p.prepare();
     }
 
     /**
@@ -1086,14 +1834,30 @@ public class LocalPlayerXR extends Activity
      * palette's worker behind the reseed the tracks asked for, so the session has heard how the
      * picture goes up before it is let go.
      */
+    private void syncPictureHold(XrRenderer r) {
+        if (r != null) {
+            r.setPictureHold(!pictureShapeKnown || offloadStereoState.isStartupHoldActive());
+        }
+    }
+
+    private boolean shouldHoldStartupForRemote(boolean hasOffloadableStream) {
+        if (!hasOffloadableStream || castId != 0 || !isCurrentSourceEligibleForRemoteOffload()) {
+            return false;
+        }
+        PrefsStore store = globalPaletteStore;
+        if (store == null) {
+            return false;
+        }
+        GlobalPaletteSettings g = PaletteStore.readGlobal(store, com.limelight.headset.Headsets.profile());
+        if (!RemoteStereoClient.isRemoteEngine(g.getRenderEngine())) {
+            return false;
+        }
+        return !PreferenceConfiguration.normalizeOffloadHost(g.getOffloadHost()).isEmpty();
+    }
+
     private void releasePictureHold() {
         pictureShapeKnown = true;
-        postToPaletteWorker(() -> {
-            XrRenderer r = renderer;
-            if (r != null && pictureShapeKnown) {
-                r.setPictureHold(false);
-            }
-        });
+        postToPaletteWorker(() -> syncPictureHold(renderer));
     }
 
     private boolean isRefreshInFlight() {
@@ -1119,12 +1883,12 @@ public class LocalPlayerXR extends Activity
 
             @Override
             public long currentPositionMs() {
-                return position();
+                return effectivePositionMs();
             }
 
             @Override
             public long computeResumePositionMs() {
-                return PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+                return PluginPlayerLaunch.computeRetryPositionMs(effectivePositionMs(), lastKnownPositionMs, startMs);
             }
 
             @Override
@@ -1140,10 +1904,25 @@ public class LocalPlayerXR extends Activity
             }
 
             @Override
+            public boolean canAttemptForcedRefresh() {
+                return pluginSession != null && pluginSession.canAttemptAutoRefresh(null, true);
+            }
+
+            @Override
             public void requestRefreshAsync(
                     long resumePosMs, Integer httpCode, PluginPlayerSession.RefreshCallback callback) {
-                if (pluginSession != null) {
-                    pluginSession.refreshAsync(resumePosMs, httpCode, wantPlay, callback);
+                if (pluginSession != null && isCurrentPlaybackAllowedForRemote()) {
+                    pluginSession.refreshAsync(resumePosMs, httpCode, wantPlay, false, callback);
+                } else {
+                    callback.onNoRefreshNeeded();
+                }
+            }
+
+            @Override
+            public void requestForcedRefreshAsync(
+                    long resumePosMs, PluginPlayerSession.RefreshCallback callback) {
+                if (pluginSession != null && isCurrentPlaybackAllowedForRemote()) {
+                    pluginSession.refreshAsync(resumePosMs, null, wantPlay, true, callback);
                 } else {
                     callback.onNoRefreshNeeded();
                 }
@@ -1161,7 +1940,7 @@ public class LocalPlayerXR extends Activity
 
             @Override
             public void showRefreshingNotice() {
-                notice(getString(com.limelight.R.string.plugin_player_refreshing), null);
+                showLoadingNotice(getString(com.limelight.R.string.plugin_player_refreshing), null);
             }
 
             @Override
@@ -1184,9 +1963,14 @@ public class LocalPlayerXR extends Activity
                 if (qualitySwitcher != null) {
                     qualitySwitcher.onRefreshed(media.getQualities(), media.getSelectedQualityId());
                 }
+                if (isOffloadActiveOrFraming()) {
+                    suspendOffloadForPluginSwap();
+                }
+                recoveryCoordinator.onNewStreamLoadGeneration();
                 p.setMediaSource(media.getMediaSource());
                 p.prepare();
                 tickBar();
+                scheduleRemoteReconnectAfterPluginSwap(effectiveStartMs);
             }
 
             @Override
@@ -1216,7 +2000,7 @@ public class LocalPlayerXR extends Activity
 
             @Override
             public long positionMs() {
-                return position();
+                return effectivePositionMs();
             }
 
             @Override
@@ -1257,15 +2041,19 @@ public class LocalPlayerXR extends Activity
 
             @Override
             public long swapTo(PreparedQualitySwitch prepared) {
-                long pos = position();
-                swapPluginMedia(prepared.getMedia(), pos);
+                long pos = effectivePositionMs();
+                swapPluginMedia(prepared.getMedia(), pos, true);
                 return pos;
             }
 
             @Override
             public boolean commit(PreparedQualitySwitch prepared) {
                 PluginPlayerSession s = pluginSession;
-                return s != null && s.commitQualitySwitch(prepared, position(), duration(), playing());
+                boolean committed = s != null && s.commitQualitySwitch(prepared, effectivePositionMs(), effectiveDurationMs(), playing());
+                if (committed) {
+                    scheduleRemoteReconnectAfterPluginSwap(effectivePositionMs());
+                }
+                return committed;
             }
 
             @Override
@@ -1273,6 +2061,9 @@ public class LocalPlayerXR extends Activity
                 PluginPlayerSession s = pluginSession;
                 if (s != null) {
                     s.abandonQualitySwitch(prepared, positionMs);
+                }
+                if (offloadStereoState.clearStartupHold()) {
+                    syncPictureHold(renderer);
                 }
             }
 
@@ -1292,12 +2083,16 @@ public class LocalPlayerXR extends Activity
                     @Override
                     public void onLoaded(LoadedPluginMedia media) {
                         if (callback.isCurrent()) {
-                            swapPluginMedia(media, positionMs);
+                            swapPluginMedia(media, positionMs, true);
+                            scheduleRemoteReconnectAfterPluginSwap(positionMs);
                         }
                     }
 
                     @Override
                     public void onFailed(Throwable error) {
+                        if (offloadStereoState.clearStartupHold()) {
+                            syncPictureHold(renderer);
+                        }
                         callback.onFailed(error);
                     }
 
@@ -1401,9 +2196,20 @@ public class LocalPlayerXR extends Activity
      * the new stream's tracks are known.
      */
     private void swapPluginMedia(LoadedPluginMedia media, long positionMs) {
+        swapPluginMedia(media, positionMs, false);
+    }
+
+    private void swapPluginMedia(LoadedPluginMedia media, long positionMs, boolean holdForRemoteReconnect) {
         ExoPlayer p = player;
         if (p == null || isDestroyedOrFinishing()) {
             return;
+        }
+        if (isOffloadActiveOrFraming()) {
+            if (holdForRemoteReconnect) {
+                suspendOffloadForPluginSwap();
+            } else {
+                prepareOffloadFallbackToLocalStream(false);
+            }
         }
         if (media.getDurationMs() != null && media.getDurationMs() > 0L) {
             fallbackDurationMs = media.getDurationMs();
@@ -1433,6 +2239,9 @@ public class LocalPlayerXR extends Activity
             savedSubOverrideApplied = false;
             savedAudOverrideApplied = false;
         });
+        recoveryCoordinator.onNewStreamLoadGeneration();
+        pendingSeekLatchTargetMs = -1L;
+        p.setPlaybackParameters(new PlaybackParameters(speedController.getActiveSpeed()));
         if (media.isLive()) {
             p.setMediaSource(media.getMediaSource());
         } else {
@@ -1440,6 +2249,43 @@ public class LocalPlayerXR extends Activity
         }
         p.prepare();
         tickBar();
+        if (holdForRemoteReconnect && shouldHoldStartupForRemote(true)) {
+            offloadStereoState.armStartupHold();
+            syncPictureHold(renderer);
+        }
+    }
+
+    /**
+     * Re-opens the remote GPU stereo offload session on the newly committed plugin stream
+     * (carrying current VSR, VFI, and inpaint params) after a quality switch, rollback, or refresh.
+     */
+    private void scheduleRemoteReconnectAfterPluginSwap(long resumePosMs) {
+        final long safePos = Math.max(0L, resumePosMs);
+        if (shouldHoldStartupForRemote(true)) {
+            offloadStereoState.armStartupHold();
+            syncPictureHold(renderer);
+        }
+        postToPaletteWorker(() -> {
+            boolean eligible = isCurrentSourceEligibleForRemoteOffload();
+            if (palette != null && RemoteOffloadReconnectPolicy.shouldReconnectAfterPluginSwap(
+                    true,
+                    eligible,
+                    palette.getGlobal().getRenderEngine(),
+                    palette.getGlobal().getOffloadHost())) {
+                GlobalPaletteSettings g = palette.getGlobal();
+                int audioIdx = resolveOffloadAudioTrackIndex(
+                        palette.getSelectedAudioTrack(), palette.getAudioTracks());
+                startOrRestartOffloadSessionOnWorker(
+                        g.getRenderEngine(),
+                        g.getOffloadHost(),
+                        RemoteStereoClient.DEFAULT_CODEC,
+                        audioIdx,
+                        safePos,
+                        RemoteStereoClient.engineDisplayLabel(g.getRenderEngine()));
+            } else if (offloadStereoState.clearStartupHold()) {
+                syncPictureHold(renderer);
+            }
+        });
     }
 
     private void retryCurrentPlayback() {
@@ -1447,7 +2293,10 @@ public class LocalPlayerXR extends Activity
         if (p == null) {
             return;
         }
-        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
+        recoveryCoordinator.onUserExplicitRetry();
+        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(effectivePositionMs(), lastKnownPositionMs, startMs);
         if (PluginHostGuards.isPluginSource(sourceKind)) {
             // The quality kept for the item being retried: none when that item never loaded
             PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
@@ -1457,6 +2306,7 @@ public class LocalPlayerXR extends Activity
             if (sourceKind == SourceKind.SMB) {
                 SmbClientPool.onUserRetry(); // the user asked again: a refused login may be tried once more
             }
+            recoveryCoordinator.onNewStreamLoadGeneration();
             startMs = resumePos;
             lastKnownPositionMs = resumePos;
             errored = false;
@@ -1475,7 +2325,7 @@ public class LocalPlayerXR extends Activity
 
     /** Loads the plugin item of the current intent again at the live position, asking for [quality] (null: the plugin's choice). */
     private void reloadPlugin(String quality) {
-        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(position(), lastKnownPositionMs, startMs);
+        long resumePos = PluginPlayerLaunch.computeRetryPositionMs(effectivePositionMs(), lastKnownPositionMs, startMs);
         PluginLaunchArgs parsed = PluginPlayerLaunch.parseIntent(getIntent());
         loadPlugin(parsed != null ? PluginPlayerLaunch.withResumePosition(parsed, resumePos) : null, quality);
     }
@@ -1498,6 +2348,7 @@ public class LocalPlayerXR extends Activity
                 redrawPaletteIfAttachedOnWorker();
             }
         });
+        hudVisibility.onExplicitPanelOpened();
         if (!paletteOpenUi) {
             // Opens only: the bar's own palette button toggles a palette pinned in front
             xr.openPaletteFromBar();
@@ -1507,10 +2358,39 @@ public class LocalPlayerXR extends Activity
 
     private final Player.Listener events = new Player.Listener() {
         @Override
+        public void onMediaItemTransition(MediaItem mediaItem, int reason) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
+                    && castId == 0 && episodeQueue.getHasNext()) {
+                onAutoTransitionToNextEpisode();
+            }
+        }
+
+        @Override
         public void onTimelineChanged(Timeline timeline, int reason) {
             ExoPlayer p = player;
             if (p != null && alignRenderersFactory != null) {
                 alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
+            }
+        }
+
+        @Override
+        public void onRenderedFirstFrame() {
+            cancelAndDismissLoadingNotice();
+            commitPendingOffloadStereoTransition();
+            if (pluginLoadPending || offloadSeekInFlight) {
+                return;
+            }
+            ExoPlayer p = player;
+            MediaItem curItem = p != null ? p.getCurrentMediaItem() : null;
+            String curMediaId = curItem != null ? curItem.mediaId : null;
+            if (isOffloadActiveOrFraming()) {
+                if (offloadStereoState.isExpectedOffloadGenConfirmed()) {
+                    cancelOffloadWatchdogOnMain();
+                    recoveryCoordinator.onRenderedFirstFrameForGen(recoveryCoordinator.currentStreamGen());
+                }
+            } else if (!OffloadStereoTransitionState.isOffloadMediaId(curMediaId)) {
+                cancelOffloadWatchdogOnMain();
+                recoveryCoordinator.onRenderedFirstFrameForGen(recoveryCoordinator.currentStreamGen());
             }
         }
 
@@ -1524,6 +2404,16 @@ public class LocalPlayerXR extends Activity
                 alignRenderersFactory.setLiveStream(p.isCurrentMediaItemLive());
             }
             audioRetry.onPlaybackStateChanged(state);
+            if (state == Player.STATE_READY) {
+                cancelAndDismissLoadingNotice();
+                MediaItem curItem = p.getCurrentMediaItem();
+                applyOffloadCommitResult(offloadStereoState.onPlaybackStateChanged(
+                        state, curItem != null ? curItem.mediaId : null));
+                if (isOffloadActiveOrFraming() && offloadStereoState.isExpectedOffloadGenConfirmed()) {
+                    cancelOffloadWatchdogOnMain();
+                    recoveryCoordinator.onRenderedFirstFrameForGen(recoveryCoordinator.currentStreamGen());
+                }
+            }
             if (state == Player.STATE_READY && !ready) {
                 ready = true;
                 final boolean afterSwap = qualitySwapPending;
@@ -1531,25 +2421,35 @@ public class LocalPlayerXR extends Activity
                 if (pluginSession != null) {
                     pluginSession.markPlaybackReady();
                 }
-                long d = duration();
-                // A resume point in the last seconds would only loop round to the start
-                boolean nearEnd = castId == 0 && d > 0 && startMs >= d - 5000;
-                long resolvedStartMs = (startMs > 0 && !nearEnd) ? startMs : position();
-                if (startMs > 0 && !nearEnd) {
-                    p.seekTo(startMs);
+                if (activeOffloadSessionId == null && duration() > 0L) {
+                    offloadSourceDurationMs = duration();
+                }
+                long d = effectiveDurationMs();
+                long resolvedStartMs;
+                if (activeOffloadSessionId != null && !activeOffloadSessionId.isEmpty()) {
+                    // Remote offload stream already started at offloadBaseStartMs; never seek non-seekable TS.
+                    resolvedStartMs = effectivePositionMs();
+                } else {
+                    // Kazumi resumedNearEnd guard: restart from 0 if resumed in final 5s
+                    resolvedStartMs = episodeQueue.resolveStartPositionMs(startMs, d);
+                    if (resolvedStartMs > 0L) {
+                        p.seekTo(resolvedStartMs);
+                    } else {
+                        resolvedStartMs = effectivePositionMs();
+                    }
                 }
                 if (surfaceSet) {
                     XrRenderer xrReady = renderer;
                     if (xrReady != null && !afterSwap) {
                         xrReady.notifyPalettePlaybackStart();
+                        hudVisibility.onStartupDebut();
                     }
                     if (!afterSwap && !showImmersiveNotice(renderer)) {
-                        // The screen's gesture hint is for a screen, which a round picture has not
                         tryShowFirstTimeGestureHint(renderer);
                     }
                     p.setPlayWhenReady(wantPlay);
                     if (wantPlay && PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
-                        pluginSession.reportStartAsync(position(), duration());
+                        pluginSession.reportStartAsync(effectivePositionMs(), effectiveDurationMs());
                     }
                 }
                 if (danmakuBridge != null) {
@@ -1568,25 +2468,48 @@ public class LocalPlayerXR extends Activity
             } else if (state == Player.STATE_BUFFERING && ready && !audioRetry.isQuiet()
                     && (PluginHostGuards.isPluginSource(sourceKind) || isHttp(getIntent().getData())
                             || SmbDataSource.Companion.isSmb(getIntent().getData()))) {
-                notice(getString(com.limelight.R.string.player_buffering), null);
-            } else if (state == Player.STATE_ENDED) {
-                saveProgress();
-                qualitySwapPending = false;
-                if (qualitySwitcher != null) {
-                    qualitySwitcher.onPlaybackEnded();
+                main.removeCallbacks(showBufferingNoticeTask);
+                if (wantPlay && !errored) {
+                    main.postDelayed(showBufferingNoticeTask, BUFFERING_NOTICE_DELAY_MS);
                 }
-                if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
-                    long d = duration();
-                    pluginSession.reportFinishAsync(d > 0 ? d : position(), d);
+            } else if (state == Player.STATE_ENDED) {
+                main.removeCallbacks(showBufferingNoticeTask);
+                if (isOffloadActiveOrFraming()) {
+                    if (offloadSeekInFlight) {
+                        // Stale outgoing TS stream ended during an in-flight seek: retire silently.
+                        return;
+                    }
+                    long curPos = effectivePositionMs();
+                    long curDur = effectiveDurationMs();
+                    boolean cleanTail = recoveryCoordinator.shouldTreatRemoteEndAsCleanFinish(
+                            recoveryCoordinator.currentStreamGen(),
+                            true,
+                            p.isCurrentMediaItemLive(),
+                            false,
+                            curPos,
+                            curDur,
+                            true);
+                    if (!cleanTail) {
+                        // Premature remote TS termination mid-movie: recover instead of falsely finishing!
+                        PlaybackException premature = new PlaybackException(
+                                "Remote offload stream ended prematurely",
+                                null,
+                                PlaybackException.ERROR_CODE_IO_UNSPECIFIED);
+                        events.onPlayerError(premature);
+                        return;
+                    }
+                }
+                if (completePlaybackIdempotently()) {
+                    return;
                 }
             }
             if (danmakuBridge != null && ready) {
                 danmakuBridge.onPlaybackUpdate(
-                        position(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
+                        effectivePositionMs(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
             }
             if (subtitleBridge != null && ready) {
                 subtitleBridge.onPlaybackUpdate(
-                        position(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
+                        effectivePositionMs(), state, p.getPlayWhenReady(), errored, p.getPlaybackParameters().speed);
             }
             tickBar();
         }
@@ -1594,17 +2517,24 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
             ExoPlayer p = player;
+            if (isPlaying) {
+                cancelAndDismissLoadingNotice();
+            }
             // Always forward playback pause state to depth post-processing (static-overlay
-            // detector) regardless of whether per-frame depth alignment is enabled.
-            DepthPlaybackSignals.dispatchPlayingChanged(renderer, isPlaying);
+            // detector) and cinema house-lights ritual (1.8s dim on play, lift on pause).
+            XrRenderer r = renderer;
+            DepthPlaybackSignals.dispatchPlayingChanged(r, isPlaying);
+            if (r != null) {
+                r.setHouseLightsPlaying(isPlaying);
+            }
             if (danmakuBridge != null && p != null) {
                 danmakuBridge.onPlaybackUpdate(
-                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
             if (subtitleBridge != null && p != null) {
                 subtitleBridge.onPlaybackUpdate(
-                        position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                        effectivePositionMs(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
                         p.getPlaybackParameters().speed);
             }
             if (!PluginHostGuards.isPluginSource(sourceKind) || pluginSession == null || !ready) {
@@ -1614,9 +2544,9 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             if (isPlaying) {
-                pluginSession.reportStartAsync(position(), duration());
+                pluginSession.reportStartAsync(effectivePositionMs(), effectiveDurationMs());
             } else if (p.getPlaybackState() != Player.STATE_ENDED && !errored && !isRefreshInFlight()) {
-                pluginSession.reportPauseAsync(position(), duration());
+                pluginSession.reportPauseAsync(effectivePositionMs(), effectiveDurationMs());
             }
         }
 
@@ -1627,6 +2557,12 @@ public class LocalPlayerXR extends Activity
             boolean isSeekOrTransition = reason == Player.DISCONTINUITY_REASON_SEEK
                     || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
                     || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION;
+            if (isSeekOrTransition) {
+                long latched = pendingSeekLatchTargetMs;
+                if (latched >= 0L && Math.abs(newPosition.positionMs - latched) <= 5_000L) {
+                    pendingSeekLatchTargetMs = -1L;
+                }
+            }
             // Always notify depth post-processing of seeks/transitions regardless of
             // whether per-frame depth alignment is enabled.
             DepthPlaybackSignals.dispatchDiscontinuity(renderer, isSeekOrTransition);
@@ -1648,9 +2584,13 @@ public class LocalPlayerXR extends Activity
                 releasePictureHold();
                 return;
             }
-            Format shapeFormat = videoFormat(tracks);
-            if (shapeFormat != null) {
-                noteContainerShape(shapeFormat);
+            Format vf = videoFormat(tracks);
+            if (vf != null) {
+                notifyVideoHdrFormat(vf);
+                // Never feed remote Full-SBS stream tracks into SourceShapeTracker
+                if (!isOffloadActiveOrFraming()) {
+                    noteContainerShape(vf);
+                }
             }
             if (!tracks.isEmpty()) {
                 releasePictureHold();
@@ -1658,7 +2598,7 @@ public class LocalPlayerXR extends Activity
             if (tracks.isEmpty() || probed.getCount() == 0) {
                 return;
             }
-            Format f = videoFormat(tracks);
+            Format f = vf;
             if (f != null && f.width > 0 && f.height > 0) {
                 boolean turned = f.rotationDegrees == 90 || f.rotationDegrees == 270;
                 probeW = turned ? f.height : f.width;
@@ -1671,18 +2611,38 @@ public class LocalPlayerXR extends Activity
         @Override
         public void onVideoSizeChanged(VideoSize size) {
             if (size.width > 0 && size.height > 0) {
-                DepthPlaybackSignals.dispatchVideoSizeChanged(renderer, size.width, size.height);
+                ExoPlayer p = player;
+                MediaItem curItem = p != null ? p.getCurrentMediaItem() : null;
+                int pbState = p != null ? p.getPlaybackState() : Player.STATE_IDLE;
+                if (offloadStereoState.shouldDispatchVideoSizeNow(
+                        size.width, size.height,
+                        curItem != null ? curItem.mediaId : null,
+                        pbState)) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(renderer, size.width, size.height);
+                }
                 if (sessionW <= 0 || sessionH <= 0) {
                     sessionW = size.width;
                     sessionH = size.height;
                 }
-                postToPaletteWorker(() -> syncSubtitleContextOnWorker());
+                final int resolvedW = sessionW;
+                final int resolvedH = sessionH;
+                updateTransportBarAspect();
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.setDecodedResolution(resolvedW, resolvedH);
+                        redrawPaletteIfAttachedOnWorker();
+                    }
+                    syncSubtitleContextOnWorker();
+                });
+            }
+            if (offloadStereoState.isOffloadInProgressOrActive() || activeOffloadSessionId != null) {
+                checkShape = false;
+                return;
             }
             if (!checkShape || size.width <= 0 || size.height <= 0 || sessionW <= 0 || sessionH <= 0) {
                 return;
             }
             checkShape = false;
-            // Round the viewer the session sizes its picture to the film itself
             StereoSourceFormat known = PaletteTrackManager.resolveInitialSourceFormat(
                     savedVideoSourceOverride, sourceShape.current().getFormat());
             boolean round = activeSourceFormatUi.isImmersive() || known.isImmersive();
@@ -1699,29 +2659,323 @@ public class LocalPlayerXR extends Activity
                 LimeLog.info("depth3d: ignored a player error of the stream a plugin load replaces");
                 return;
             }
-            long curPos = position();
+            boolean wasOffload = isOffloadActiveOrFraming();
+            if (wasOffload && offloadSeekInFlight) {
+                // Stale outgoing remote TS stream errored while seek is already switching streams.
+                LimeLog.info("depth3d: retired stale remote offload error during in-flight seek");
+                return;
+            }
+            long curPos = effectivePositionMs();
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
             }
+            if (tryFallbackOffloadHevcToH264(e, curPos)) {
+                recoveryCoordinator.recordExternalRecoveryAction();
+                return;
+            }
             if (retryAudioWithFfmpeg(e)) {
+                recoveryCoordinator.recordExternalRecoveryAction();
                 return;
             }
-            if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
-                if (qualitySwitcher != null && qualitySwitcher.onPlayerError(e)) {
-                    return;
+            boolean isPlugin = PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null;
+            if (isPlugin && qualitySwitcher != null && qualitySwitcher.onPlayerError(e)) {
+                recoveryCoordinator.recordExternalRecoveryAction();
+                return;
+            }
+            Integer httpCode = PluginPlayerSession.extractHttpStatusCode(e);
+            if (isPlugin && (httpCode != null && (httpCode == 401 || httpCode == 403 || httpCode == 410))) {
+                if (wasOffload) {
+                    prepareOffloadFallbackToLocalStream(false);
                 }
-                Integer httpCode = PluginPlayerSession.extractHttpStatusCode(e);
                 if (refreshCoordinator != null && refreshCoordinator.tryTriggerReactiveRefresh(httpCode, e)) {
+                    recoveryCoordinator.recordExternalRecoveryAction();
                     return;
                 }
-                LimeLog.warning("depth3d: plugin playback error: " + e.getErrorCodeName());
-                handlePlaybackFailure(e);
+            }
+
+            ExoPlayer p = player;
+            boolean isLive = p != null && p.isCurrentMediaItemLive();
+            boolean isCleanEof = hasCauseOfType(e, java.io.EOFException.class)
+                    && (e.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                        || e.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED);
+            boolean isTrueUnsupported = MidPlaybackRecoveryCoordinator.isTrueUnsupportedOrLocalPermissionError(e.errorCode);
+            long errorStreamGen = recoveryCoordinator.currentStreamGen();
+            if (wasOffload) {
+                MediaItem curItem = p != null ? p.getCurrentMediaItem() : null;
+                long itemOffloadGen = OffloadStereoTransitionState.parseOffloadMediaGen(
+                        curItem != null ? curItem.mediaId : null);
+                if (itemOffloadGen > 0L && itemOffloadGen != offloadReqGen.get()) {
+                    errorStreamGen = Math.max(0L, errorStreamGen - 1L);
+                }
+            }
+            MidPlaybackRecoveryCoordinator.Decision decision = recoveryCoordinator.evaluateError(
+                    new MidPlaybackRecoveryCoordinator.ErrorContext(
+                            errorStreamGen,
+                            isDestroyedOrFinishing() || playbackPrivacyBlocked,
+                            isPlugin,
+                            wasOffload,
+                            isLive,
+                            offloadSeekInFlight,
+                            e.errorCode,
+                            httpCode,
+                            false,
+                            isTrueUnsupported,
+                            curPos,
+                            effectiveDurationMs(),
+                            isCleanEof));
+
+            switch (decision.getKind()) {
+                case IGNORE:
+                case RETIRE_STALE_SEEK:
+                    return;
+                case CLEAN_TAIL_FINISH:
+                    completePlaybackIdempotently();
+                    return;
+                case RETRY_IN_PLACE: {
+                    final long resumePos = decision.getResumePositionMs();
+                    final long targetGen = recoveryCoordinator.currentStreamGen();
+                    notice(getString(R.string.recovery_reconnecting), null);
+                    cancelPendingRecoveryOnMain();
+                    Runnable task = () -> {
+                        pendingRecoveryRunnable = null;
+                        if (isDestroyedOrFinishing() || playbackPrivacyBlocked
+                                || targetGen != recoveryCoordinator.currentStreamGen()) {
+                            return;
+                        }
+                        ExoPlayer ep = player;
+                        if (ep == null) return;
+                        recoveryCoordinator.onNewStreamLoadGeneration();
+                        startMs = resumePos;
+                        lastKnownPositionMs = resumePos;
+                        if (resumePos > 0L && !ep.isCurrentMediaItemLive()) {
+                            ep.seekTo(resumePos);
+                        }
+                        ep.prepare();
+                        if (surfaceSet) {
+                            ep.setPlayWhenReady(wantPlay);
+                        }
+                        tickBar();
+                    };
+                    pendingRecoveryRunnable = task;
+                    main.postDelayed(task, decision.getDelayMs());
+                    return;
+                }
+                case PLUGIN_FORCE_REFRESH:
+                    if (wasOffload) {
+                        prepareOffloadFallbackToLocalStream(false);
+                    }
+                    if (refreshCoordinator != null && refreshCoordinator.tryTriggerForcedMidPlaybackRefresh(e)) {
+                        return;
+                    }
+                    break;
+                case REMOTE_RECONNECT: {
+                    final long resumePos = decision.getResumePositionMs();
+                    final long targetGen = recoveryCoordinator.currentStreamGen();
+                    notice(getString(R.string.recovery_reconnecting), null);
+                    cancelPendingRecoveryOnMain();
+                    Runnable task = () -> {
+                        pendingRecoveryRunnable = null;
+                        if (isDestroyedOrFinishing() || playbackPrivacyBlocked
+                                || targetGen != recoveryCoordinator.currentStreamGen()) {
+                            return;
+                        }
+                        final String engine = activeRenderEngine;
+                        final String host = activeOffloadHost;
+                        final String codec = activeOffloadCodec;
+                        final int audioIdx = activeOffloadAudioTrackIndex;
+                        postToPaletteWorker(() -> startOrRestartOffloadSessionOnWorker(
+                                engine, host, codec, audioIdx, resumePos, "重连远程渲染"));
+                    };
+                    pendingRecoveryRunnable = task;
+                    main.postDelayed(task, decision.getDelayMs());
+                    return;
+                }
+                case FALLBACK_TO_ORIGINAL_STREAM:
+                    notice(getString(R.string.recovery_fallback_local), null);
+                    prepareOffloadFallbackToLocalStream(false);
+                    reloadOriginalStreamForFallback(decision.getResumePositionMs());
+                    return;
+                case FAIL_TO_UI:
+                default:
+                    break;
+            }
+
+            if (isPlugin && refreshCoordinator != null && refreshCoordinator.tryTriggerReactiveRefresh(httpCode, e)) {
                 return;
             }
-            LimeLog.warning("depth3d: cannot play " + getIntent().getData() + ": " + e);
+            if (wasOffload) {
+                prepareOffloadFallbackToLocalStream(true);
+            }
+            LimeLog.warning("depth3d: playback error (" + e.getErrorCodeName() + "): " + e);
             handlePlaybackFailure(e);
         }
     };
+
+    private static boolean hasCauseOfType(Throwable t, Class<? extends Throwable> cls) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 12) {
+            if (cls.isInstance(cur)) return true;
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    /** Idempotent completion handler: fires reportFinish & next-episode advance at most once per item. */
+    private boolean completePlaybackIdempotently() {
+        if (!recoveryCoordinator.tryLatchFinish()) {
+            return false;
+        }
+        cancelPendingRecoveryOnMain();
+        cancelOffloadWatchdogOnMain();
+        saveProgress();
+        qualitySwapPending = false;
+        if (qualitySwitcher != null) {
+            qualitySwitcher.onPlaybackEnded();
+        }
+        if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null) {
+            long d = effectiveDurationMs();
+            pluginSession.reportFinishAsync(d > 0 ? d : effectivePositionMs(), d);
+        }
+        if (castId == 0 && episodeQueue.getHasNext()) {
+            PlaybackQueueItem nextEp = episodeQueue.advanceToNext();
+            if (nextEp != null) {
+                switchToQueueItem(nextEp);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Reloads the real underlying plugin or direct stream at [resumePosMs] after a remote GPU
+     * session fails, keeping local playback active and never auto-reconnecting to the broken host.
+     */
+    private void reloadOriginalStreamForFallback(final long resumePosMs) {
+        checkShape = false;
+        final long safePos = Math.max(0L, resumePosMs);
+        final PluginPlayerSession ps = PluginHostGuards.isPluginSource(sourceKind) ? pluginSession : null;
+        if (ps != null) {
+            if (!isCurrentPlaybackAllowedForRemote()) {
+                resetOffloadStereoImmediate();
+                return;
+            }
+            ps.rebuildCommittedAsync(safePos, wantPlay, new PluginPlayerSession.LoadCallback() {
+                @Override
+                public void onLoaded(LoadedPluginMedia media) {
+                    swapPluginMedia(media, safePos);
+                }
+
+                @Override
+                public void onFailed(Throwable error) {
+                    resetOffloadStereoImmediate();
+                    handlePlaybackFailure(error);
+                }
+
+                @Override
+                public void onDiscarded() {}
+            });
+            return;
+        }
+        ExoPlayer p = player;
+        String origUrl = activeDirectStreamUrl;
+        if (p != null && origUrl != null && !origUrl.isEmpty()) {
+            if (http != null) {
+                http.setDefaultRequestProperties(activeDirectStreamHeaders);
+            }
+            recoveryCoordinator.onNewStreamLoadGeneration();
+            MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(origUrl));
+            String mime = getIntent().getStringExtra(EXTRA_MIME);
+            if (mime != null) {
+                mb.setMimeType(mime);
+            }
+            p.setMediaItem(mb.build(), safePos);
+            p.prepare();
+            p.setPlayWhenReady(wantPlay);
+            tickBar();
+        } else {
+            resetOffloadStereoImmediate();
+            handlePlaybackFailure(new PlaybackException(
+                    "No fallback original stream available",
+                    null,
+                    PlaybackException.ERROR_CODE_IO_UNSPECIFIED));
+        }
+    }
+
+    private boolean isOffloadActiveOrFraming() {
+        return offloadStereoState.isOffloadInProgressOrActive()
+                || (activeOffloadSessionId != null && !activeOffloadSessionId.isEmpty());
+    }
+
+    private void resetOffloadStereoImmediate() {
+        offloadStereoState.resetImmediate();
+        activeSourceFormatUi = StereoSourceFormat.AUTO;
+        XrRenderer r = renderer;
+        if (r != null) {
+            r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO);
+            syncPictureHold(r);
+        }
+    }
+
+    /**
+     * Tears down the previous remote GPU offload session before a plugin quality switch,
+     * rollback, or URL refresh WITHOUT resetting activeRenderEngine or palette.global.renderEngine
+     * to LOCAL, so scheduleRemoteReconnectAfterPluginSwap can cleanly reconnect on the new stream.
+     */
+    private void suspendOffloadForPluginSwap() {
+        teardownOffloadSessionAsync(false);
+        offloadStereoState.beginReturningToLocal();
+        syncPictureHold(renderer);
+    }
+
+    private void prepareOffloadFallbackToLocalStream(boolean resetStereoImmediate) {
+        teardownOffloadSessionAsync(resetStereoImmediate);
+        activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+        if (!resetStereoImmediate) {
+            offloadStereoState.beginReturningToLocal();
+            syncPictureHold(renderer);
+        }
+        postToPaletteWorker(() -> {
+            if (palette != null) {
+                palette.setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL);
+                XrRenderer xr = renderer;
+                if (xr != null) redrawPaletteOnWorker(xr);
+            }
+        });
+    }
+
+    private boolean tryFallbackOffloadHevcToH264(PlaybackException e, long resumePosMs) {
+        if (!isCurrentSourceEligibleForRemoteOffload()) {
+            return false;
+        }
+        String sid = activeOffloadSessionId;
+        if (sid == null || sid.isEmpty()) {
+            return false;
+        }
+        String rendererMime = null;
+        if (e instanceof androidx.media3.exoplayer.ExoPlaybackException) {
+            Format rf = ((androidx.media3.exoplayer.ExoPlaybackException) e).rendererFormat;
+            if (rf != null) {
+                rendererMime = rf.sampleMimeType;
+            }
+        }
+        if (!RemoteStereoClient.shouldFallbackHevcToH264(
+                e.errorCode, activeOffloadCodec, offloadHevcFallbackUsed, rendererMime)) {
+            return false;
+        }
+        offloadHevcFallbackUsed = true;
+        final String engine = activeRenderEngine;
+        final String host = activeOffloadHost;
+        final int audioIdx = activeOffloadAudioTrackIndex;
+        final long startAtMs = Math.max(0L, resumePosMs);
+        LimeLog.warning("depth3d: remote HEVC decode failed (" + e.getErrorCodeName()
+                + "), automatically falling back to H.264 at " + startAtMs + "ms");
+        notice("HEVC 解码异常，已自动回退 H.264", null);
+        postToPaletteWorker(() -> startOrRestartOffloadSessionOnWorker(
+                engine, host, RemoteStereoClient.CODEC_H264, audioIdx, startAtMs, "H.264 兼容回退"));
+        return true;
+    }
 
     // A headset audio decoder that failed on a format FFmpeg decodes: FFmpeg gets the track, at
     // the same place, with no error shown and no 「缓冲中」 (once per format and item, see
@@ -1757,18 +3011,129 @@ public class LocalPlayerXR extends Activity
         return any;
     }
 
-    // ---- The picture's shape: flat, 左右 / 上下, or round the viewer (ImmersiveFormat.kt) ----
+    // ---- Privacy & remote offload vs immersive circuit-breaker helpers ----
+
+    private boolean isCurrentPlaybackAllowedForRemote() {
+        if (playbackPrivacyBlocked) {
+            return false;
+        }
+        return PrivacyLaunchGate.isIntentAllowedNow(this, getIntent());
+    }
+
+    private void onPrivacyStateChangedOnMain() {
+        if (isDestroyedOrFinishing()) {
+            return;
+        }
+        if (!PrivacyLaunchGate.isIntentAllowedNow(this, getIntent())) {
+            playbackPrivacyBlocked = true;
+            ExoPlayer p = player;
+            if (p != null) {
+                p.setPlayWhenReady(false);
+            }
+            teardownOffloadSessionAsync(true);
+            LimeLog.info("depth3d: privacy: active playback source became excluded; closing player");
+            finish();
+        }
+    }
 
     /**
-     * Takes in more of what is known about the picture. When that changes what 自动 picks the
-     * palette is seeded again, on its worker, from the latest of it.
+     * Single canonical guard for every remote stereo offload entrypoint: only flat 2D AUTO sources
+     * stream through the remote Full-SBS pipeline; VR180/360 and native SBS/OU never do.
      */
+    private boolean isCurrentSourceEligibleForRemoteOffload() {
+        PaletteController pc = palette;
+        StereoSourceFormat fmt = pc != null ? pc.getEffectiveSourceFormat() : activeSourceFormatUi;
+        return fmt == StereoSourceFormat.AUTO;
+    }
+
+    /**
+     * Immediately invalidates any in-flight remote HTTP start/seek request (via offloadReqGen) even
+     * before a sessionId exists, and if an active remote stream is playing, tears it down and reloads
+     * the original source at effectivePositionMs() while holding SBS until original first frame.
+     * Preserves the user's saved flat renderEngine preference untouched.
+     */
+    private void circuitBreakRemoteForNonAutoOnWorker() {
+        offloadReqGen.incrementAndGet();
+        offloadParamConflater.clearPending();
+        final ActiveOffloadSession detached = offloadSessionTracker.detachActive();
+        final String oldSid = detached != null ? detached.getSessionId() : activeOffloadSessionId;
+        final String stopHost = detached != null ? detached.getHost() : activeOffloadHost;
+        final String stopToken = detached != null ? detached.getAuthToken() : activeOffloadToken;
+        final long stopGen = detached != null ? detached.getGeneration() : activeOffloadServerGeneration;
+        final boolean hadStream = isOffloadActiveOrFraming() || (oldSid != null && !oldSid.isEmpty());
+        final long resumeMs = effectivePositionMs();
+        activeOffloadSessionId = null;
+        activeOffloadMediaId = null;
+        monotonicOffloadMaxRawMs = 0L;
+        activeOffloadServerGeneration = 0L;
+        activeOffloadCodec = RemoteStereoClient.DEFAULT_CODEC;
+        activeOffloadAudioTrackIndex = 0;
+        offloadHevcFallbackUsed = false;
+        offloadBaseStartMs = 0L;
+        offloadSeekInFlight = false;
+        if (oldSid != null && !oldSid.isEmpty()) {
+            offloadControlExecutor.execute(() -> RemoteStereoClient.stopSession(stopHost, oldSid, stopToken, stopGen));
+        }
+        if (!hadStream) {
+            int[] flushed = offloadStereoState.abortEnteringOffload();
+            main.post(() -> {
+                XrRenderer r = renderer;
+                if (flushed != null && r != null) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                }
+                syncPictureHold(r);
+            });
+            return;
+        }
+        final String origUrl = activeDirectStreamUrl;
+        final PluginPlayerSession ps = PluginHostGuards.isPluginSource(sourceKind) ? pluginSession : null;
+        if (PluginHostGuards.isPluginSource(sourceKind) && ps != null) {
+            main.post(() -> {
+                checkShape = false;
+                offloadStereoState.beginReturningToLocal();
+                syncPictureHold(renderer);
+                ps.rebuildCommittedAsync(resumeMs, true, new PluginPlayerSession.LoadCallback() {
+                    @Override
+                    public void onLoaded(LoadedPluginMedia media) {
+                        swapPluginMedia(media, resumeMs);
+                    }
+
+                    @Override
+                    public void onFailed(Throwable error) {
+                        offloadStereoState.resetImmediate();
+                        postToPaletteWorker(() -> {
+                            XrRenderer xr = renderer;
+                            if (xr != null) applyPaletteStereoOnWorker(xr);
+                        });
+                    }
+
+                    @Override
+                    public void onDiscarded() {}
+                });
+            });
+        } else {
+            main.post(() -> {
+                checkShape = false;
+                offloadStereoState.beginReturningToLocal();
+                syncPictureHold(renderer);
+                ExoPlayer p = player;
+                if (p != null && origUrl != null && !origUrl.isEmpty()) {
+                    p.setMediaItem(new MediaItem.Builder().setUri(Uri.parse(origUrl)).build(), resumeMs);
+                    p.prepare();
+                    p.setPlayWhenReady(wantPlay);
+                } else {
+                    commitPendingOffloadStereoTransition();
+                }
+            });
+        }
+    }
+
+    // ---- The picture's shape: flat, 左右 / 上下, or round the viewer (ImmersiveFormat.kt) ----
+
     private void noteSourceShape(kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
         noteSourceShape(sourceShape.getVideo(), change);
     }
 
-    // As above, for what was looked up for one video (SourceShapeTracker.video): dropped when
-    // another has started since
     private void noteSourceShape(int forVideo,
                                  kotlin.jvm.functions.Function1<SourceShapeInputs, SourceShapeInputs> change) {
         SourceShapeDefaults d = sourceShape.update(forVideo, change);
@@ -1776,15 +3141,12 @@ public class LocalPlayerXR extends Activity
             return;
         }
         if (renderer == null) {
-            // What the session about to start starts with; once it is up the palette, which
-            // also has the viewer's choices made since, says (on its worker)
             activeSourceFormatUi = PaletteTrackManager.resolveInitialSourceFormat(
                     savedVideoSourceOverride, d.getFormat());
         }
         postToPaletteWorker(this::reseedSourceShapeOnWorker);
     }
 
-    // The container's own spatial metadata (MP4 sv3d / st3d, Matroska Projection / StereoMode)
     private void noteContainerShape(Format f) {
         final SourceShapeClue clue = SourceShape.fromContainer(f.projectionData, f.stereoMode);
         boolean turned = f.rotationDegrees == 90 || f.rotationDegrees == 270;
@@ -1806,6 +3168,9 @@ public class LocalPlayerXR extends Activity
         if (changed) {
             LimeLog.info("depth3d: the picture's shape is now " + activeSourceFormatUi
                     + (mode.isImmersive() ? " " + mode.getLayout() : ""));
+            if (!isCurrentSourceEligibleForRemoteOffload()) {
+                circuitBreakRemoteForNonAutoOnWorker();
+            }
             updateTransportBarAspect();
             syncDanmakuContextOnWorker();
             syncSubtitleContextOnWorker();
@@ -1819,7 +3184,6 @@ public class LocalPlayerXR extends Activity
         }
     }
 
-    // What the session starts with, before the palette's worker has said
     private ImmersiveMode startImmersiveMode() {
         StereoSourceFormat f = activeSourceFormatUi;
         ImmersiveLayout saved = savedVideoImmersiveLayout;
@@ -1830,7 +3194,6 @@ public class LocalPlayerXR extends Activity
         return SourceShape.fromNames(displayName, shapeFileName, shapeTitle);
     }
 
-    // A picked file's own name: a content:// address says only its id
     private String displayNameOf(Uri uri) {
         if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) {
             return null;
@@ -1847,12 +3210,6 @@ public class LocalPlayerXR extends Activity
         return null;
     }
 
-    /**
-     * As a video is ready: says 自动 put it round the viewer, and how to bring its middle to the
-     * front, the first time a run of the app does that with each projection
-     * ({@link ImmersiveNoticePolicy}). True while the picture is round, so the screen's own hint
-     * stays back.
-     */
     private boolean showImmersiveNotice(XrRenderer r) {
         StereoSourceFormat f = activeSourceFormatUi;
         if (!f.isImmersive()) {
@@ -1915,22 +3272,6 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.imm_comfort_dim_off));
     }
 
-    // A notice now, or once the session is up to show it
-    private void notice(String text, String more) {
-        XrRenderer r = renderer;
-        if (r != null && surfaceSet) {
-            r.showNotice(text, more);
-        } else {
-            pendingNotice = text;
-            pendingMore = more;
-        }
-    }
-
-    /**
-     * Whether a new picture starts the session again: another shape than the session's screen,
-     * or a flat one much bigger than the session's (shown at the session's size it would be
-     * soft). Round the viewer the session sizes its picture to the film itself. Once a launch.
-     */
     static boolean relaunchForSize(int newW, int newH, int sessW, int sessH,
                                    boolean round, boolean relaunched) {
         if (relaunched || newW <= 0 || newH <= 0 || sessW <= 0 || sessH <= 0) {
@@ -1943,16 +3284,54 @@ public class LocalPlayerXR extends Activity
         return !round && (long) newW * newH > SIZE_GROWTH_SLACK * ((long) sessW * sessH);
     }
 
+    // A notice now, or once the session is up to show it
+    private void notice(String text, String more) {
+        loadingNoticeActive = false;
+        XrRenderer r = renderer;
+        if (r != null && surfaceSet) {
+            r.showNotice(text, more);
+        } else {
+            pendingNotice = text;
+            pendingMore = more;
+        }
+    }
+
+    private void onBufferingNoticeDelayExpired() {
+        ExoPlayer p = player;
+        if (p != null && !isDestroyedOrFinishing()
+                && p.getPlaybackState() == Player.STATE_BUFFERING
+                && wantPlay && !errored) {
+            showLoadingNotice(getString(com.limelight.R.string.player_buffering), null);
+        }
+    }
+
+    private void showLoadingNotice(String text, String more) {
+        notice(text, more);
+        loadingNoticeActive = true;
+    }
+
+    private void cancelAndDismissLoadingNotice() {
+        main.removeCallbacks(showBufferingNoticeTask);
+        if (loadingNoticeActive) {
+            loadingNoticeActive = false;
+            pendingNotice = null;
+            pendingMore = null;
+            XrRenderer r = renderer;
+            if (r != null) {
+                r.dismissTransientNotice();
+            }
+        }
+    }
+
     // The session's screen has the shape it started with: a cast or plugin stream of another
     // shape gets a session of its own, at the same place in the video
-    // (or a flat one much bigger than it)
     private void relaunch() {
-        LimeLog.info("depth3d: the picture is another shape or much bigger, starting the session again");
+        LimeLog.info("depth3d: the picture is another shape, starting the session again");
         Intent nextIntent = new Intent(this, LocalPlayerXR.class)
                 .putExtras(getIntent())
                 .putExtra(EXTRA_RELAUNCHED, true)
-                .putExtra(EXTRA_START_MS, position())
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                .putExtra(EXTRA_START_MS, effectivePositionMs());
+        VrLaunchHelper.applyVrLaunchFlags(nextIntent);
         if (getIntent().getData() != null) {
             nextIntent.setData(getIntent().getData());
         }
@@ -2018,11 +3397,11 @@ public class LocalPlayerXR extends Activity
         }
         saveProgress();
         if (currentIsPlugin && pluginSession != null) {
-            pluginSession.reportStopFireAndForget(position(), duration());
+            pluginSession.reportStopFireAndForget(effectivePositionMs(), effectiveDurationMs());
         }
         // Switching between plugin and non-plugin mode requires rebuilding ExoPlayer's data source
         if (action == NewIntentAction.RELAUNCH) {
-            relaunch = new Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            relaunch = VrLaunchHelper.applyVrLaunchFlags(new Intent(intent));
             finish();
             return;
         }
@@ -2032,7 +3411,7 @@ public class LocalPlayerXR extends Activity
         long old = castId;
         long next = intent.getLongExtra(EXTRA_CAST_ID, 0);
         if (old != next) {
-            PlayerLink.detach(this, old, position(), duration(), true);
+            PlayerLink.detach(this, old, effectivePositionMs(), effectiveDurationMs(), true);
         }
         setIntent(intent);
         initPaletteForIntent(intent, false);
@@ -2040,7 +3419,6 @@ public class LocalPlayerXR extends Activity
         final Uri pickedUri = intent.getData();
         if (!incomingIsPlugin && next == 0 && pickedUri != null
                 && ContentResolver.SCHEME_CONTENT.equals(pickedUri.getScheme())) {
-            // A picked file's own name, as startSession reads it for the first: off the main thread
             final int shapeVideo = sourceShape.getVideo();
             postToPaletteWorker(() -> {
                 String displayName = displayNameOf(pickedUri);
@@ -2049,7 +3427,6 @@ public class LocalPlayerXR extends Activity
                 }
             });
         }
-        // The next file's picture waits for its tracks too, so a round one never shows flat
         pictureShapeKnown = false;
         XrRenderer holdXr = renderer;
         if (holdXr != null) {
@@ -2077,7 +3454,7 @@ public class LocalPlayerXR extends Activity
         checkShape = surfaceSet;
         XrRenderer r = renderer;
         if (r != null && surfaceSet) {
-            r.showNotice(getString(castId != 0
+            showLoadingNotice(getString(castId != 0
                     ? com.limelight.R.string.player_opening_cast
                     : com.limelight.R.string.player_opening), title());
         }
@@ -2177,23 +3554,303 @@ public class LocalPlayerXR extends Activity
     }
 
     private long position() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return Math.max(0L, cachedPositionMs > 0L ? cachedPositionMs : lastKnownPositionMs);
+        }
         ExoPlayer p = player;
-        return p != null ? Math.max(0, p.getCurrentPosition()) : 0;
+        long pos = p != null ? Math.max(0L, p.getCurrentPosition()) : 0L;
+        cachedPositionMs = pos;
+        return pos;
     }
 
     // 0 while not known, as for a live stream
     private long duration() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            long cd = cachedDurationMs;
+            return cd > 0L ? cd : Math.max(0L, fallbackDurationMs);
+        }
         ExoPlayer p = player;
         long d = p != null ? p.getDuration() : C.TIME_UNSET;
         if (d != C.TIME_UNSET && d > 0) {
+            cachedDurationMs = d;
             return d;
         }
-        return Math.max(0, fallbackDurationMs);
+        long fb = Math.max(0L, fallbackDurationMs);
+        cachedDurationMs = fb;
+        return fb;
+    }
+
+    /**
+     * Unified logical playback timeline position in ms.
+     * During an active remote MPEG-TS offload session, ExoPlayer's raw timeline starts at 0 ms,
+     * so subtitles, danmaku, TransportBar, watch history, Jellyfin progress, and `:9978` must
+     * all read `offloadBaseStartMs + rawPosition`.
+     */
+    private long effectivePositionMs() {
+        String sid = activeOffloadSessionId;
+        if (sid != null && !sid.isEmpty()) {
+            long base = Math.max(0L, offloadBaseStartMs);
+            if (offloadSeekInFlight) {
+                return base;
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                ExoPlayer p = player;
+                MediaItem cur = p != null ? p.getCurrentMediaItem() : null;
+                String expectedId = activeOffloadMediaId;
+                if (p == null || cur == null || expectedId == null
+                        || !expectedId.equals(cur.mediaId)
+                        || p.getPlaybackState() == Player.STATE_IDLE) {
+                    cachedPositionMs = 0L;
+                    return base;
+                }
+                long raw = Math.max(0L, position());
+                if (raw + 250L >= monotonicOffloadMaxRawMs) {
+                    raw = Math.max(raw, monotonicOffloadMaxRawMs);
+                }
+                monotonicOffloadMaxRawMs = raw;
+                return base + raw;
+            }
+            return base + Math.max(0L, position());
+        }
+        long latched = pendingSeekLatchTargetMs;
+        if (latched >= 0L) {
+            long nowMono = System.nanoTime() / 1_000_000L;
+            if (nowMono <= pendingSeekLatchUntilMonoMs) {
+                return latched;
+            }
+            pendingSeekLatchTargetMs = -1L;
+        }
+        return position();
+    }
+
+    /**
+     * Unified logical duration in ms, preserving the original film duration while streaming
+     * an infinite chunked MPEG-TS offload stream from the remote stereo server.
+     */
+    private long effectiveDurationMs() {
+        String sid = activeOffloadSessionId;
+        if (sid != null && !sid.isEmpty()) {
+            if (offloadSourceDurationMs > 0L) {
+                return offloadSourceDurationMs;
+            }
+            if (fallbackDurationMs > 0L) {
+                return fallbackDurationMs;
+            }
+        }
+        long d = duration();
+        return d > 0L ? d : Math.max(offloadSourceDurationMs, Math.max(0L, fallbackDurationMs));
+    }
+
+    private boolean isPlaybackSeekable(ExoPlayer p) {
+        if (p == null) {
+            return false;
+        }
+        String sid = activeOffloadSessionId;
+        if (sid != null && !sid.isEmpty()) {
+            return effectiveDurationMs() > 0L;
+        }
+        return p.isCurrentMediaItemSeekable();
+    }
+
+    /**
+     * Unified main-thread seek handler covering both local ExoPlayer media and active remote
+     * MPEG-TS offload sessions (via `/session/<id>/seek` with automatic `startSession` fallback).
+     */
+    private void seekPlaybackTo(long rawTargetMs, boolean isScrubEnd) {
+        ExoPlayer p = player;
+        if (p == null) {
+            return;
+        }
+        cancelPendingRecoveryOnMain();
+        recoveryCoordinator.onUserSeek();
+        long d = effectiveDurationMs();
+        long clamped = Math.max(0L, rawTargetMs);
+        if (d > 1000L) {
+            clamped = Math.min(d - 500L, clamped);
+        }
+        lastKnownPositionMs = clamped;
+        String sid = activeOffloadSessionId;
+        if (sid != null && !sid.isEmpty()) {
+            seekOffloadSessionOnMain(clamped, isScrubEnd);
+            return;
+        }
+        if (!ready) {
+            startMs = clamped;
+        } else {
+            pendingSeekLatchTargetMs = clamped;
+            pendingSeekLatchUntilMonoMs = (System.nanoTime() / 1_000_000L) + LOCAL_SEEK_SETTLE_LATCH_MS;
+            p.seekTo(clamped);
+        }
+        if (danmakuBridge != null) {
+            if (isScrubEnd) danmakuBridge.onScrubEnd(clamped);
+            else danmakuBridge.onUserSeek(clamped);
+        }
+        if (subtitleBridge != null) {
+            if (isScrubEnd) subtitleBridge.onScrubEnd(clamped);
+            else subtitleBridge.onUserSeek(clamped);
+        }
+        tickBar();
+    }
+
+    private void seekOffloadSessionOnMain(long targetMs, boolean isScrubEnd) {
+        final String sid = activeOffloadSessionId;
+        if (sid == null || sid.isEmpty()) {
+            return;
+        }
+        final long prevBaseStartMs = offloadBaseStartMs;
+        offloadBaseStartMs = targetMs;
+        offloadSeekInFlight = true;
+        cachedPositionMs = 0L;
+        if (danmakuBridge != null) {
+            if (isScrubEnd) danmakuBridge.onScrubEnd(targetMs);
+            else danmakuBridge.onUserSeek(targetMs);
+        }
+        if (subtitleBridge != null) {
+            if (isScrubEnd) subtitleBridge.onScrubEnd(targetMs);
+            else subtitleBridge.onUserSeek(targetMs);
+        }
+        tickBar();
+
+        final long gen = offloadReqGen.incrementAndGet();
+        final String normHost = PreferenceConfiguration.normalizeOffloadHost(activeOffloadHost);
+        final String normToken = activeOffloadToken;
+        final String normEngine = PreferenceConfiguration.normalizeRenderEngine(activeRenderEngine);
+        final String reqCodec = RemoteStereoClient.normalizeCodec(activeOffloadCodec);
+        final int reqAudioTrack = Math.max(0, activeOffloadAudioTrackIndex);
+        final String srcUrl = activeDirectStreamUrl;
+        final Map<String, String> srcHeaders = activeDirectStreamHeaders;
+        final PluginPlayerSession ps = PluginHostGuards.isPluginSource(sourceKind) ? pluginSession : null;
+        final PaletteController pc = palette;
+        final float mult = pc != null ? (pc.getEffectiveDepthMultTenths() / 10f) : 1.0f;
+        final float conv = pc != null ? (pc.getGlobal().getPopoutOffsetHundredths() / 100f) : 0.0f;
+        final boolean reqInpaint = pc != null && pc.getGlobal().getOffloadInpaint();
+        final String reqVsrMode = pc != null
+                ? pc.getGlobal().getOffloadVsrMode()
+                : PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE;
+        final String reqVfiMode = pc != null
+                ? pc.getGlobal().getOffloadVfiMode()
+                : PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE;
+        offloadParamConflater.clearPending();
+        offloadControlExecutor.execute(() -> {
+            if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                return;
+            }
+            OffloadStartResult res = (ps != null)
+                    ? ps.seekRemoteOffloadSession(
+                            normHost, sid, targetMs, normEngine, mult, conv,
+                            reqCodec, reqAudioTrack, reqInpaint, normToken, reqVsrMode, reqVfiMode)
+                    : RemoteStereoClient.seekSession(
+                            normHost, sid, targetMs, srcUrl, srcHeaders, normEngine, mult, conv,
+                            reqCodec, reqAudioTrack, reqInpaint, normToken, reqVsrMode, reqVfiMode);
+            if (!res.getOk() || res.getStreamUrl().isEmpty()) {
+                if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                    return;
+                }
+                if (RemoteStereoClient.ERR_DUAL_STREAM_NOT_SUPPORTED.equals(res.getError())) {
+                    main.post(() -> {
+                        if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                            return;
+                        }
+                        prepareOffloadFallbackToLocalStream(false);
+                        reloadOriginalStreamForFallback(targetMs);
+                        notice("远程渲染端版本过旧暂不支持音画分离流，已回退本地推理", null);
+                    });
+                    return;
+                }
+                offloadBaseStartMs = prevBaseStartMs;
+                offloadSeekInFlight = false;
+                main.post(() -> {
+                    long restoredPos = effectivePositionMs();
+                    if (danmakuBridge != null) {
+                        danmakuBridge.onUserSeek(restoredPos);
+                    }
+                    if (subtitleBridge != null) {
+                        subtitleBridge.onUserSeek(restoredPos);
+                    }
+                    notice("远程渲染跳转失败，请重试", null);
+                    tickBar();
+                });
+                return;
+            }
+            final String resolvedSid = res.getSessionId().isEmpty() ? sid : res.getSessionId();
+            boolean seekStillValid = (gen == offloadReqGen.get() && !isDestroyedOrFinishing());
+            if (!offloadSessionTracker.commitOrStopStale(normHost, resolvedSid, seekStillValid, normToken, res.getGeneration())) {
+                return;
+            }
+            activeOffloadServerGeneration = res.getGeneration();
+            activeOffloadCodec = RemoteStereoClient.normalizeCodec(res.getCodec());
+            activeOffloadAudioTrackIndex = Math.max(0, res.getAudioTrackIndex());
+            if (!res.getEngine().isEmpty()) {
+                activeRenderEngine = res.getEngine();
+            }
+            main.post(() -> {
+                if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                    return;
+                }
+                ExoPlayer p = player;
+                XrRenderer r = renderer;
+                if (p != null && r != null) {
+                    String mediaId = OffloadStereoTransitionState.offloadMediaId(gen);
+                    activeOffloadSessionId = resolvedSid;
+                    offloadBaseStartMs = targetMs;
+                    cachedPositionMs = 0L;
+                    prepareRemoteOffloadMediaSource(p, mediaId, res.getStreamUrl(), normToken);
+                    offloadSeekInFlight = false;
+                    armOffloadWatchdogOnMain(gen, targetMs, true);
+                    p.setPlayWhenReady(wantPlay);
+                    tickBar();
+                } else {
+                    offloadSeekInFlight = false;
+                }
+            });
+        });
+    }
+
+    /** Cancels any in-flight remote start/seek, stops the active remote session, and resets local clock/format. */
+    private void teardownOffloadSessionAsync(boolean resetStereoAuto) {
+        offloadReqGen.incrementAndGet();
+        offloadParamConflater.clearPending();
+        final ActiveOffloadSession detached = offloadSessionTracker.detachActive();
+        final String fallbackSid = activeOffloadSessionId;
+        final String fallbackHost = activeOffloadHost;
+        final String fallbackToken = activeOffloadToken;
+        final long fallbackGen = activeOffloadServerGeneration;
+        activeOffloadSessionId = null;
+        activeOffloadMediaId = null;
+        monotonicOffloadMaxRawMs = 0L;
+        activeOffloadServerGeneration = 0L;
+        activeOffloadCodec = RemoteStereoClient.DEFAULT_CODEC;
+        activeOffloadAudioTrackIndex = 0;
+        offloadHevcFallbackUsed = false;
+        offloadBaseStartMs = 0L;
+        offloadSourceDurationMs = 0L;
+        offloadSeekInFlight = false;
+        final String oldHost = detached != null ? detached.getHost() : fallbackHost;
+        final String oldSid = detached != null ? detached.getSessionId() : fallbackSid;
+        final String oldToken = detached != null ? detached.getAuthToken() : fallbackToken;
+        final long oldGen = detached != null ? detached.getGeneration() : fallbackGen;
+        if (oldSid != null && !oldSid.isEmpty()) {
+            offloadControlExecutor.execute(() -> RemoteStereoClient.stopSession(oldHost, oldSid, oldToken, oldGen));
+        }
+        if (resetStereoAuto) {
+            offloadStereoState.resetImmediate();
+            activeSourceFormatUi = StereoSourceFormat.AUTO;
+            XrRenderer r = renderer;
+            if (r != null) {
+                r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO);
+                syncPictureHold(r);
+            }
+        }
     }
 
     private boolean playing() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return cachedPlaying;
+        }
         ExoPlayer p = player;
-        return p != null && p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
+        boolean on = p != null && p.getPlayWhenReady() && p.getPlaybackState() != Player.STATE_ENDED;
+        cachedPlaying = on;
+        return on;
     }
 
     /**
@@ -2251,7 +3908,7 @@ public class LocalPlayerXR extends Activity
         } else {
             st = p.getPlayWhenReady() ? PlayerState.PLAYING : PlayerState.PAUSED;
         }
-        PlayerLink.report(castId, st, position(), duration());
+        PlayerLink.report(castId, st, effectivePositionMs(), effectiveDurationMs());
     }
 
     // ---- the phone, through PlayerLink, on the main thread ----
@@ -2270,24 +3927,7 @@ public class LocalPlayerXR extends Activity
 
     @Override
     public void castSeek(long ms) {
-        ExoPlayer p = player;
-        if (p == null) {
-            return;
-        }
-        long clamped = Math.max(0, ms);
-        lastKnownPositionMs = clamped;
-        if (!ready) {
-            startMs = clamped;
-        } else {
-            p.seekTo(clamped);
-        }
-        if (danmakuBridge != null) {
-            danmakuBridge.onUserSeek(clamped);
-        }
-        if (subtitleBridge != null) {
-            subtitleBridge.onUserSeek(clamped);
-        }
-        tickBar();
+        seekPlaybackTo(ms, false);
     }
 
     @Override
@@ -2305,21 +3945,31 @@ public class LocalPlayerXR extends Activity
         final float u = pointerU, v = pointerV;
         if (down) {
             main.post(() -> {
-                scrubCoordinator.onBarPressStart();
                 ExoPlayer p = player;
                 TransportBar b = bar;
-                if (p == null || b == null || errored || !p.isCurrentMediaItemSeekable()
-                        || docked()) {
+                if (p == null || b == null || errored || !isPlaybackSeekable(p)) {
                     return;
                 }
                 float x = b.texX(u, v);
-                boolean showAdj = handTrackingModeUi;
+                boolean showAdj = true;
+                boolean showEp = episodeQueue.getAllItems().size() > 1;
+                // Keep TransportBar minimal & pure: only [<], Play/Ep, pure track, and [调整];
+                // quality, speed, and danmaku controls live inside Palette.
+                boolean showDm = false;
+                boolean showSpd = false;
+                boolean showQual = false;
                 if (!Float.isNaN(x)
-                        && !TransportBar.onButton(x)
+                        && !TransportBar.onBackButton(x)
+                        && !TransportBar.onPlayPauseButton(x, showEp)
+                        && !TransportBar.onPrevEpisodeButton(x, showEp)
+                        && !TransportBar.onNextEpisodeButton(x, showEp)
                         && !TransportBar.onAdjustButton(x, showAdj)
-                        && !TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
-                    float f = TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
+                        && !TransportBar.onDanmakuButton(x, showAdj, showDm)
+                        && !TransportBar.onSpeedButton(x, showAdj, showDm, showSpd)
+                        && !TransportBar.onQualityButton(x, showAdj, showDm, showSpd, showQual)) {
+                    float f = TransportBar.trackFraction(x, showAdj, showDm, showEp, showSpd, showQual);
                     if (!Float.isNaN(f)) {
+                        hudVisibility.onBarScrubStart();
                         scrubCoordinator.startBarScrub(f, scrubListener);
                         tickBar();
                     }
@@ -2334,24 +3984,26 @@ public class LocalPlayerXR extends Activity
                 scrubCoordinator.releaseBar(Float.NaN, 0L, false, scrubListener);
                 return;
             }
-            pointerMovedMs = System.currentTimeMillis();
-            float x = b.texX(u, v);
-            boolean showAdj = handTrackingModeUi;
-            float releaseFrac = Float.isNaN(x)
-                    ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
+            float x = pointerOnScreen ? b.texX(u, v) : Float.NaN;
+            boolean stillOnBar = !Float.isNaN(x);
+            boolean showAdj = true;
+            boolean showEp = episodeQueue.getAllItems().size() > 1;
+            boolean showDm = false;
+            boolean showSpd = false;
+            boolean showQual = false;
+            float releaseFrac = stillOnBar
+                    ? TransportBar.trackFraction(x, showAdj, showDm, showEp, showSpd, showQual)
+                    : Float.NaN;
             TransportScrubCoordinator.ReleaseAction action = scrubCoordinator.releaseBar(
-                    releaseFrac, duration(), !errored && p.isCurrentMediaItemSeekable(),
-                    scrubListener);
+                    releaseFrac, effectiveDurationMs(), !errored && isPlaybackSeekable(p), scrubListener);
             if (action == TransportScrubCoordinator.ReleaseAction.SWALLOW_CANCELLED) {
-                return;
-            }
-            if (action == TransportScrubCoordinator.ReleaseAction.END_SCRUB) {
+                hudVisibility.onBarScrubEnd(stillOnBar);
                 tickBar();
                 return;
             }
-            if (docked()) {
-                // Round the viewer the bar is not drawn, its controls being on the palette's
-                // dock: a press into the picture is none of the bar's
+            if (action == TransportScrubCoordinator.ReleaseAction.END_SCRUB) {
+                hudVisibility.onBarScrubEnd(stillOnBar);
+                tickBar();
                 return;
             }
             if (errored) {
@@ -2363,7 +4015,65 @@ public class LocalPlayerXR extends Activity
                 return;
             }
             XrRenderer xr = renderer;
-            if (!Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj)) {
+            if (stillOnBar && TransportBar.onBackButton(x)) {
+                hudVisibility.onBarControlClicked(true);
+                if (xr != null) xr.playClickSound();
+                saveProgress();
+                finish();
+                return;
+            }
+            if (stillOnBar && TransportBar.onPrevEpisodeButton(x, showEp)) {
+                hudVisibility.onBarControlClicked(true);
+                PlaybackQueueItem prev = episodeQueue.stepPrevious();
+                if (prev != null) {
+                    if (xr != null) xr.playClickSound();
+                    switchToQueueItem(prev);
+                } else {
+                    notice("已经是第一集", null);
+                }
+                tickBar();
+                return;
+            }
+            if (stillOnBar && TransportBar.onNextEpisodeButton(x, showEp)) {
+                hudVisibility.onBarControlClicked(true);
+                PlaybackQueueItem next = episodeQueue.advanceToNext();
+                if (next != null) {
+                    if (xr != null) xr.playClickSound();
+                    switchToQueueItem(next);
+                } else {
+                    notice("已经是最后一集", null);
+                }
+                tickBar();
+                return;
+            }
+            if (stillOnBar && TransportBar.onQualityButton(x, showAdj, showDm, showSpd, showQual)) {
+                hudVisibility.onBarControlClicked(true);
+                if (qualitySwitcher != null && qualitySwitcher.hasOtherChoice()) {
+                    String next = qualitySwitcher.nextChoice();
+                    if (next != null) {
+                        String nextLbl = TransportBar.compactQualityLabel(resolveQualityLabelById(next));
+                        qualitySwitcher.request(next);
+                        if (xr != null) xr.playClickSound();
+                        notice("切换清晰度：" + nextLbl, null);
+                    }
+                } else {
+                    openQualityRow();
+                }
+                tickBar();
+                return;
+            }
+            if (stillOnBar && TransportBar.onSpeedButton(x, showAdj, showDm, showSpd)) {
+                hudVisibility.onBarControlClicked(true);
+                float nextSpeed = speedController.cycleQuickPreset();
+                applyPlaybackSpeed(nextSpeed);
+                if (xr != null) xr.playClickSound();
+                notice("倍速 " + speedController.formatLabel(), null);
+                tickBar();
+                return;
+            }
+            if (stillOnBar && TransportBar.onAdjustButton(x, showAdj)) {
+                hudVisibility.onBarControlClicked(true);
+                hudVisibility.onExplicitPanelOpened();
                 if (xr != null) {
                     xr.openPaletteFromBar();
                     xr.playClickSound();
@@ -2371,7 +4081,8 @@ public class LocalPlayerXR extends Activity
                 tickBar();
                 return;
             }
-            if (!Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi)) {
+            if (stillOnBar && TransportBar.onDanmakuButton(x, showAdj, showDm)) {
+                hudVisibility.onBarControlClicked(true);
                 toggleDanmakuFromUi();
                 if (xr != null) {
                     xr.playClickSound();
@@ -2379,26 +4090,47 @@ public class LocalPlayerXR extends Activity
                 tickBar();
                 return;
             }
-            float f = Float.isNaN(x) || TransportBar.onButton(x)
-                    ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
-            if (!Float.isNaN(f)) {
-                long d = duration();
-                if (d > 0 && p.isCurrentMediaItemSeekable()) {
-                    long targetMs = (long) (f * d);
-                    lastKnownPositionMs = targetMs;
-                    p.seekTo(targetMs);
-                    if (danmakuBridge != null) {
-                        danmakuBridge.onUserSeek(targetMs);
-                    }
-                    if (subtitleBridge != null) {
-                        subtitleBridge.onUserSeek(targetMs);
-                    }
-                }
-            } else {
-                setPlaying(!playing());
+            if (stillOnBar && TransportBar.onPlayPauseButton(x, showEp)) {
+                boolean nextPlaying = !playing();
+                setPlaying(nextPlaying);
+                hudVisibility.onPlayPauseChanged(nextPlaying);
+                tickBar();
+                return;
             }
+            float f = stillOnBar
+                    ? TransportBar.trackFraction(x, showAdj, showDm, showEp, showSpd, showQual)
+                    : Float.NaN;
+            if (!Float.isNaN(f)) {
+                hudVisibility.onBarControlClicked(true);
+                long d = effectiveDurationMs();
+                if (d > 0 && isPlaybackSeekable(p)) {
+                    long targetMs = (long) (f * d);
+                    seekPlaybackTo(targetMs, false);
+                }
+            }
+            // Note: blank-canvas tap wake/dismiss is exclusively owned by native screenInputStep
+            // (IN_LOCAL_WAKE_HUD -> onVrLocalWakeHud/onVrLocalDismissHud) with 350ms/deadzone gating.
+            // Releasing a bar control press off-bar cleanly cancels the press without toggling HUD.
             tickBar();
         });
+    }
+
+    private boolean isUserPausedState(ExoPlayer p) {
+        return p != null && ready && !errored && !p.getPlayWhenReady()
+                && p.getPlaybackState() != Player.STATE_ENDED;
+    }
+
+    private void onHudExpiryTimeout() {
+        tickBar();
+    }
+
+    private void scheduleExactHudExpiry(boolean isUserPaused, boolean isSuppressed, boolean immersiveDock) {
+        main.removeCallbacks(hudExpiryTask);
+        long delayMs = hudVisibility.nextExpiryDelayMs(
+                System.nanoTime() / 1_000_000L, isUserPaused, errored, isSuppressed, immersiveDock);
+        if (delayMs > 0L) {
+            main.postDelayed(hudExpiryTask, delayMs);
+        }
     }
 
     // Shown while paused, or for a while after the pointer moves; redrawn a
@@ -2414,19 +4146,62 @@ public class LocalPlayerXR extends Activity
         report();
         boolean on = playing();
         if (ready && !errored && !isRefreshInFlight()) {
-            long curPos = position();
+            long curPos = effectivePositionMs();
+            long curDur = effectiveDurationMs();
             if (curPos > 0) {
                 lastKnownPositionMs = curPos;
             }
+            recoveryCoordinator.onPlaybackProgressTick(curPos, on);
+            // Quest 3S 15-second watch-progress heartbeat flush
+            if (keepAliveController.shouldFlushWatchHeartbeat(on)) {
+                saveProgress();
+            }
+            // Quest 3S no-proximity-sensor 8s tabletop IMU stillness auto-pause
+            XrRenderer xrStill = renderer;
+            if (on && xrStill != null && xrStill.pollImuStillnessAutoPause()) {
+                setPlaying(false);
+                saveProgress();
+                xrStill.showNotice("头显静置已自动暂停", "已保存进度");
+            }
+            // Episode tail pre-buffer trigger for zero-black-screen transition (only when
+            // non-plugin, headers match the active http client, and not streaming a chunked offload TS).
+            if (on && castId == 0 && !PluginHostGuards.isPluginSource(sourceKind)
+                    && curDur > 0L && activeOffloadSessionId == null) {
+                PlaybackQueueItem upcoming = episodeQueue.pollPrebufferNext(curPos, curDur);
+                if (upcoming != null
+                        && upcoming.getUri() != null && !upcoming.getUri().isEmpty()
+                        && p.getCurrentMediaItemIndex() == p.getMediaItemCount() - 1
+                        && upcoming.getHeaders().equals(headers)) {
+                    MediaItem.Builder nextBuilder = new MediaItem.Builder().setUri(Uri.parse(upcoming.getUri()));
+                    if (upcoming.getMimeType() != null) {
+                        nextBuilder.setMimeType(upcoming.getMimeType());
+                    }
+                    p.addMediaItem(nextBuilder.build());
+                }
+            }
+            // Chapter / intro marker evaluation (skipOnce semantics)
+            if (on) {
+                IntroSkipEvent introEv = episodeQueue.evaluateIntroMarker(curPos);
+                if (introEv instanceof IntroSkipEvent.AutoSkipped) {
+                    long targetMs = ((IntroSkipEvent.AutoSkipped) introEv).getToMs();
+                    seekPlaybackTo(targetMs, false);
+                    notice("已自动跳过片头", null);
+                } else if (introEv instanceof IntroSkipEvent.OfferSkipButton && !introOfferToastShown) {
+                    introOfferToastShown = true;
+                    notice("正在播放片头", "可在手机遥控一键跳过");
+                }
+            }
         }
+        long barPos = effectivePositionMs();
+        long barDur = effectiveDurationMs();
         if (danmakuBridge != null) {
             danmakuBridge.onPlaybackUpdate(
-                    position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                    barPos, p.getPlaybackState(), p.getPlayWhenReady(), errored,
                     p.getPlaybackParameters().speed);
         }
         if (subtitleBridge != null) {
             subtitleBridge.onPlaybackUpdate(
-                    position(), p.getPlaybackState(), p.getPlayWhenReady(), errored,
+                    barPos, p.getPlaybackState(), p.getPlayWhenReady(), errored,
                     p.getPlaybackParameters().speed);
         }
         if (PluginHostGuards.isPluginSource(sourceKind) && pluginSession != null && ready && !errored) {
@@ -2434,34 +4209,45 @@ public class LocalPlayerXR extends Activity
                 refreshCoordinator.maybeTriggerProactiveRefresh();
             }
             if (on) {
-                pluginSession.reportPeriodicIfDueAsync(position(), duration());
+                pluginSession.reportPeriodicIfDueAsync(barPos, barDur);
             }
         }
         XrRenderer r = renderer;
         TransportBar b = bar;
-        // Round the viewer the bar's controls are only on the palette's dock (bar suppressed);
-        // in flat local playback both the screen-attached bar and the palette dock are active.
         boolean immersiveDock = r != null && r.isImmersiveDock();
         boolean paletteDock = r != null && r.isPaletteDock();
+        lastImmersiveDockUi = immersiveDock;
+        boolean isUserPaused = isUserPausedState(p);
+        boolean suppressed = screenAdjusting || dmZoneDragging;
+        long nowMonoMs = System.nanoTime() / 1_000_000L;
         if (r != null && b != null && scrubCoordinator.isBarScrubbing()) {
-            boolean showAdj = handTrackingModeUi;
-            float sx = b.texX(pointerU, pointerV);
+            boolean showAdj = true;
+            boolean showEp = episodeQueue.getAllItems().size() > 1;
+            boolean showDm = false;
+            boolean showSpd = false;
+            boolean showQual = false;
+            float sx = pointerOnScreen ? b.texX(pointerU, pointerV) : Float.NaN;
             if (!Float.isNaN(sx)) {
                 scrubCoordinator.updateBarScrub(
-                        TransportBar.trackFraction(sx, showAdj, danmakuSupportedUi));
+                        TransportBar.trackFraction(sx, showAdj, showDm, showEp, showSpd, showQual));
             }
         }
         if (r != null) {
+            if (immersiveDock && hudVisibility.shouldAutoFoldTempDock(nowMonoMs, errored, activePalettePinnedUi, false)) {
+                r.closePalette();
+            }
             tickDock(r, p, paletteDock, immersiveDock);
         }
         if (r != null && b != null) {
-            long since = System.currentTimeMillis() - pointerMovedMs;
-            boolean showAdj = handTrackingModeUi;
+            boolean showAdj = true;
+            boolean showEp = episodeQueue.getAllItems().size() > 1;
+            boolean showDm = false;
+            boolean showSpd = false;
+            boolean showQual = false;
             if (errored) {
-                // Held up: its retry and back are the way out (round the viewer the dock's)
                 r.setTransportVisible(true);
                 if (!immersiveDock) {
-                    float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
+                    float x = pointerOnScreen ? b.texX(pointerU, pointerV) : Float.NaN;
                     boolean primary = errorSwitchQuality || errorCanRetry;
                     boolean retryHot = primary && TransportBar.onErrorRetry(x);
                     boolean backHot = TransportBar.onErrorBack(x);
@@ -2473,28 +4259,41 @@ public class LocalPlayerXR extends Activity
                             retryHot,
                             backHot));
                 }
-            } else if (screenAdjusting || dmZoneDragging) {
+            } else if (suppressed) {
                 r.setTransportVisible(false);
             } else {
-                boolean show = !on || since < BAR_LINGER_MS;
+                boolean show = hudVisibility.isBarVisible(nowMonoMs, isUserPaused, false, false, immersiveDock);
                 r.setTransportVisible(show);
                 if (show && !immersiveDock) {
-                    float x = since < BAR_LINGER_MS ? b.texX(pointerU, pointerV) : Float.NaN;
-                    boolean onBtn = !Float.isNaN(x) && TransportBar.onButton(x);
+                    float x = pointerOnScreen ? b.texX(pointerU, pointerV) : Float.NaN;
+                    boolean onBack = !Float.isNaN(x) && TransportBar.onBackButton(x);
+                    boolean onBtn = !Float.isNaN(x) && TransportBar.onPlayPauseButton(x, showEp);
+                    boolean onPrev = !Float.isNaN(x) && TransportBar.onPrevEpisodeButton(x, showEp);
+                    boolean onNext = !Float.isNaN(x) && TransportBar.onNextEpisodeButton(x, showEp);
                     boolean onAdj = !Float.isNaN(x) && TransportBar.onAdjustButton(x, showAdj);
-                    boolean onDm = !Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, danmakuSupportedUi);
-                    float hover = Float.isNaN(x) || onBtn || onAdj || onDm
-                            ? Float.NaN : TransportBar.trackFraction(x, showAdj, danmakuSupportedUi);
-                    long dur = duration();
-                    long barPosMs = scrubCoordinator.effectivePositionMs(position(), dur);
+                    boolean onDm = !Float.isNaN(x) && TransportBar.onDanmakuButton(x, showAdj, showDm);
+                    boolean onSpd = !Float.isNaN(x) && TransportBar.onSpeedButton(x, showAdj, showDm, showSpd);
+                    boolean onQual = !Float.isNaN(x) && TransportBar.onQualityButton(x, showAdj, showDm, showSpd, showQual);
+                    float hover = Float.isNaN(x) || onBack || onBtn || onPrev || onNext || onAdj || onDm || onSpd || onQual
+                            ? Float.NaN
+                            : TransportBar.trackFraction(x, showAdj, showDm, showEp, showSpd, showQual);
+                    boolean hasPrev = episodeQueue.getCurrentIndex() > 0;
+                    boolean hasNext = episodeQueue.getCurrentIndex() + 1 < episodeQueue.getAllItems().size();
+                    float activeSpd = speedController.getActiveSpeed();
+                    boolean spdBoosted = Math.abs(activeSpd - 1.0f) > 0.04f;
+                    long displayPos = scrubCoordinator.effectivePositionMs(barPos, barDur);
                     r.postTransport(b.draw(
-                            on, (int) barPosMs, (int) dur, hover, onBtn, title(),
+                            on, (int) displayPos, (int) barDur, hover, onBtn, title(),
                             getString(R.string.vr_bar_adjust),
                             getString(R.string.vr_bar_danmaku),
-                            showAdj, danmakuSupportedUi, danmakuOnUi, paletteOpenUi, onAdj, onDm));
+                            showAdj, showDm, danmakuOnUi, paletteOpenUi, onAdj, onDm,
+                            showEp, hasPrev, hasNext, onPrev, onNext,
+                            showSpd, speedController.formatLabel(), spdBoosted, onSpd, onBack,
+                            showQual, resolveTransportQualityLabel(), isTransportQualityHighlighted(), onQual));
                 }
             }
         }
+        scheduleExactHudExpiry(isUserPaused, suppressed, immersiveDock);
         main.postDelayed(barTick, BAR_TICK_MS);
     }
 
@@ -2510,24 +4309,12 @@ public class LocalPlayerXR extends Activity
                 : com.limelight.R.string.action_retry);
     }
 
-    // Whether the bar's controls are on the palette's dock round the viewer (main thread)
-    private boolean docked() {
-        XrRenderer r = renderer;
-        return r != null && r.isImmersiveDock();
-    }
-
-    /**
-     * Each tick in local playback (both flat and immersive): draws the palette transport dock
-     * ({@link #drawDock}), and in immersive mode (where the screen-attached bar is suppressed)
-     * summons the palette on error and shows a pause notice when paused with the palette hidden.
-     */
     private void tickDock(XrRenderer r, ExoPlayer p, boolean paletteDock, boolean immersiveDock) {
         boolean pwr = p.getPlayWhenReady();
         if (!errored) {
             dockErrorSummoned = false;
         }
         if (!paletteDock) {
-            // A new dock (a new session, or swapchain unavailable) is drawn afresh
             dockPrimed = false;
             dockLastPlayWhenReady = pwr;
             if (scrubCoordinator.isDockScrubbing()) {
@@ -2550,14 +4337,7 @@ public class LocalPlayerXR extends Activity
         drawDock();
     }
 
-    /**
-     * Draws the dock and posts it, on the main thread: while the palette is up, once ahead so it
-     * is there the moment the palette comes, and afresh each time it opens. A sheet the same as
-     * the last one posted is not drawn again.
-     */
     private void drawDock() {
-        // Main thread, which is the one that sets it (under life), so it reads it as it stands:
-        // a redraw the render thread posted on its way out finds the dock gone
         if (destroyed) {
             return;
         }
@@ -2584,8 +4364,8 @@ public class LocalPlayerXR extends Activity
         float hy = TransportDock.pointY(point);
         boolean primary = errorSwitchQuality || errorCanRetry;
         int hot = TransportDock.hotAt(hx, hy, errored, primary);
-        long dur = duration();
-        boolean seekable = !errored && p.isCurrentMediaItemSeekable() && dur > 0;
+        long dur = effectiveDurationMs();
+        boolean seekable = !errored && isPlaybackSeekable(p) && dur > 0;
         if (scrubCoordinator.isDockScrubbing() && !Float.isNaN(hx)) {
             scrubCoordinator.updateDockScrub(TransportDock.scrubFraction(hx));
         }
@@ -2593,7 +4373,7 @@ public class LocalPlayerXR extends Activity
         float hover = !scrubCoordinator.isAnyScrubbing() && seekable && hot == TransportDock.HOT_TRACK
                 ? TransportDock.scrubFraction(hx) : Float.NaN;
         boolean on = playing();
-        long pos = position();
+        long pos = effectivePositionMs();
         String t = errored ? null : title();
         long key = errored ? 1 : 2;
         key = key * 31 + (on ? 1 : 0);
@@ -2621,12 +4401,6 @@ public class LocalPlayerXR extends Activity
         }
     }
 
-    /**
-     * Render thread, each palette frame: a press on the dock (its points the palette's above
-     * the top edge) to the main thread, a track press held as a drag until it lets go, and the
-     * pointer on it for the highlight. A frame with nothing new compares and returns: no
-     * allocation, no post, no volatile write.
-     */
     private void trackDockOnRenderThread(boolean open, float hoverX, float hoverY, int clickState) {
         XrRenderer rr = renderer;
         boolean on = open && rr != null && rr.isPaletteDock()
@@ -2634,7 +4408,6 @@ public class LocalPlayerXR extends Activity
         float x = on ? hoverX : Float.NaN;
         float y = on ? TransportDock.dockY(hoverY) : Float.NaN;
         if (rtDockScrub && clickState != 2) {
-            // Let go (or a pinch, a tap, which is never held): it lands where it was
             rtDockScrub = false;
             final float endX = rtDockLastX;
             main.post(() -> endDockScrub(endX));
@@ -2663,7 +4436,6 @@ public class LocalPlayerXR extends Activity
         }
     }
 
-    // A press on the dock, in its texels (main thread)
     private void onDockPress(float x, float y) {
         scrubCoordinator.onDockPressStart();
         ExoPlayer p = player;
@@ -2671,7 +4443,7 @@ public class LocalPlayerXR extends Activity
         if (p == null || r == null || !r.isPaletteDock()) {
             return;
         }
-        pointerMovedMs = System.currentTimeMillis();
+        hudVisibility.onDockButtonPressed();
         if (errored) {
             boolean primary = errorSwitchQuality || errorCanRetry;
             if (primary && TransportDock.onErrorRetry(x, y)) {
@@ -2679,6 +4451,7 @@ public class LocalPlayerXR extends Activity
                 onErrorPrimary();
             } else if (TransportDock.onErrorBack(x, y, primary)) {
                 dockFeedback(r, true);
+                saveProgress();
                 finish();
                 return;
             }
@@ -2686,27 +4459,32 @@ public class LocalPlayerXR extends Activity
             return;
         }
         int button = TransportDock.buttonAt(x, y);
+        if (button == TransportDock.HOT_EXIT) {
+            // Identical exit path to TransportBar.onBackButton so VR180/360 and flat dock both exit cleanly
+            dockFeedback(r, true);
+            saveProgress();
+            finish();
+            return;
+        }
         if (button == TransportDock.HOT_PLAY) {
             dockFeedback(r, true);
             setPlaying(!playing());
         } else if (button == TransportDock.HOT_BACK || button == TransportDock.HOT_FWD) {
             boolean moved = seekBy(button == TransportDock.HOT_BACK ? -SEEK_STEP_MS : SEEK_STEP_MS);
             dockFeedback(r, moved);
-        } else if (TransportDock.onTrackBand(x, y) && p.isCurrentMediaItemSeekable() && duration() > 0) {
-            // Held, it follows the pointer (drawDock); let go, it lands (endDockScrub)
+        } else if (TransportDock.onTrackBand(x, y) && isPlaybackSeekable(p) && effectiveDurationMs() > 0) {
             scrubCoordinator.startDockScrub(TransportDock.scrubFraction(x), scrubListener);
             r.triggerPaletteHaptic(XrShared.PALETTE_HAPTIC_TICK);
         }
         tickBar();
     }
 
-    // A drag of the dock's track let go at dock x (NaN: where it last was), or called off
     private void endDockScrub(float x) {
         ExoPlayer p = player;
         float releaseFrac = Float.isNaN(x) ? Float.NaN : TransportDock.scrubFraction(x);
-        boolean canCommit = p != null && !errored && p.isCurrentMediaItemSeekable();
+        boolean canCommit = p != null && !errored && isPlaybackSeekable(p);
         TransportScrubCoordinator.ReleaseAction action = scrubCoordinator.releaseDock(
-                releaseFrac, duration(), canCommit, scrubListener);
+                releaseFrac, effectiveDurationMs(), canCommit, scrubListener);
         if (action != TransportScrubCoordinator.ReleaseAction.END_SCRUB) {
             return;
         }
@@ -2722,31 +4500,18 @@ public class LocalPlayerXR extends Activity
         }
     }
 
-    /**
-     * Back or on by deltaMs, held a second short of the end, the danmaku and subtitles told;
-     * false where there is nothing to seek.
-     */
     private boolean seekBy(long deltaMs) {
         ExoPlayer p = player;
-        if (p == null || errored || !p.isCurrentMediaItemSeekable()) {
+        if (p == null || errored || !isPlaybackSeekable(p)) {
             return false;
         }
-        long to = position() + deltaMs;
-        long d = duration();
-        if (d > 1000) {
-            to = Math.min(d - 1000, to);
+        long to = effectivePositionMs() + deltaMs;
+        long d = effectiveDurationMs();
+        if (d > 1000L) {
+            to = Math.min(d - 1000L, to);
         }
-        long clamped = Math.max(0, to);
-        lastKnownPositionMs = clamped;
-        p.seekTo(clamped);
-        if (danmakuBridge != null) {
-            danmakuBridge.onUserSeek(clamped);
-        }
-        if (subtitleBridge != null) {
-            subtitleBridge.onUserSeek(clamped);
-        }
-        pointerMovedMs = System.currentTimeMillis();
-        tickBar();
+        long clamped = Math.max(0L, to);
+        seekPlaybackTo(clamped, false);
         return true;
     }
 
@@ -2755,25 +4520,19 @@ public class LocalPlayerXR extends Activity
         main.post(() -> {
             ExoPlayer p = player;
             XrRenderer r = renderer;
-            if (p == null || r == null || !p.isCurrentMediaItemSeekable()) {
+            if (p == null || r == null || !isPlaybackSeekable(p)) {
                 return;
             }
-            long to = position() - (long) clicks * SEEK_STEP_MS;
-            long d = duration();
-            if (d > 0) {
-                to = Math.min(d - 1000, to);
+            long deltaMs = -(long) clicks * SEEK_STEP_MS;
+            long to = effectivePositionMs() + deltaMs;
+            long d = effectiveDurationMs();
+            if (d > 1000L) {
+                to = Math.min(d - 1000L, to);
             }
-            long clamped = Math.max(0, to);
-            lastKnownPositionMs = clamped;
-            p.seekTo(clamped);
-            if (danmakuBridge != null) {
-                danmakuBridge.onUserSeek(clamped);
-            }
-            if (subtitleBridge != null) {
-                subtitleBridge.onUserSeek(clamped);
-            }
-            pointerMovedMs = System.currentTimeMillis();
-            tickBar();
+            long clamped = Math.max(0L, to);
+            int sec = Math.max(1, (int) (Math.abs(deltaMs) / 1000L));
+            notice(getString(deltaMs >= 0 ? R.string.seek_forward_sec : R.string.seek_backward_sec, sec), null);
+            seekPlaybackTo(clamped, false);
         });
     }
 
@@ -2782,15 +4541,15 @@ public class LocalPlayerXR extends Activity
         main.post(this::finish);
     }
 
-    // A trigger or pinch with a round picture and nothing up over it: the bar comes up for its
-    // linger, as a move of the pointer would bring it over a flat screen, and the ray with it
     @Override
     public void onVrLocalSummonControls() {
         main.post(() -> {
             if (player == null) {
                 return;
             }
-            pointerMovedMs = System.currentTimeMillis();
+            XrRenderer r = renderer;
+            boolean immDock = r != null && r.isImmersiveDock();
+            hudVisibility.onExplicitWake(immDock);
             tickBar();
         });
     }
@@ -2802,9 +4561,534 @@ public class LocalPlayerXR extends Activity
             if (p == null || errored) {
                 return;
             }
-            pointerMovedMs = System.currentTimeMillis();
-            setPlaying(!playing());
+            boolean nextPlaying = !playing();
+            setPlaying(nextPlaying);
+            hudVisibility.onPlayPauseChanged(nextPlaying);
             tickBar();
+        });
+    }
+
+    @Override
+    public void onVrLocalWakeHud() {
+        main.post(this::handleBlankCanvasTap);
+    }
+
+    @Override
+    public void onVrLocalDismissHud() {
+        main.post(this::handleBlankCanvasTap);
+    }
+
+    private void handleBlankCanvasTap() {
+        ExoPlayer p = player;
+        if (p == null) {
+            return;
+        }
+        XrRenderer r = renderer;
+        boolean immDock = r != null && r.isImmersiveDock();
+        TransportVisibilityController.BlankTapOutcome outcome =
+                hudVisibility.onBlankCanvasShortTap(immDock, isUserPausedState(p), errored);
+        if (outcome == TransportVisibilityController.BlankTapOutcome.FOLD_TEMP_DOCK && r != null) {
+            r.closePalette();
+        }
+        tickBar();
+    }
+
+    @Override
+    public void onVrLocalTogglePalette() {
+        main.post(() -> {
+            hudVisibility.onExplicitPanelOpened();
+            tickBar();
+        });
+    }
+
+    @Override
+    public void onVrLocalVolumeDelta(int deltaPct) {
+        if (deltaPct == 0) {
+            return;
+        }
+        main.post(() -> {
+            android.media.AudioManager am =
+                    (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) {
+                return;
+            }
+            int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+            int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+            int step = Math.max(1, Math.round(max * Math.abs(deltaPct) / 100f));
+            int next = Math.max(0, Math.min(max, cur + (deltaPct > 0 ? step : -step)));
+            am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, next, 0);
+            int pct = Math.round(next * 100f / max);
+            postToPaletteWorker(() -> {
+                if (palette != null) {
+                    palette.syncExternalVolumePct(pct);
+                    redrawPaletteIfAttachedOnWorker();
+                }
+            });
+            notice("音量 " + pct + "%", null);
+        });
+    }
+
+    @Override
+    public void onVrLocalSpeedBoostChanged(boolean active) {
+        main.post(() -> {
+            float spd = active ? speedController.beginHoldBoost() : speedController.endHoldBoost();
+            applyPlaybackSpeed(spd);
+            if (active) {
+                notice("2.0x 倍速快进", null);
+            }
+        });
+    }
+
+    @Override
+    public void onVrLocalRecenter() {
+        main.post(() -> {
+            notice("已回正视角", null);
+            postToPaletteWorker(() -> {
+                if (palette != null) palette.resetSurroundToAuto();
+            });
+        });
+    }
+
+    @Override
+    public void onVrLocalCycleSeat() {
+        main.post(() -> {
+            int nextSeat = (activeSeatPresetUi + 1) % 4;
+            activeSeatPresetUi = nextSeat;
+            XrRenderer r = renderer;
+            if (r != null) {
+                r.setCinemaSeatPreset(nextSeat);
+                r.setCeilingLyingLock(nextSeat == XrRenderer.SEAT_PRESET_RECLINE);
+            }
+            android.preference.PreferenceManager.getDefaultSharedPreferences(this).edit()
+                    .putInt(PreferenceConfiguration.VR_CINEMA_SEAT_PRESET_PREF_STRING, nextSeat)
+                    .apply();
+            postToPaletteWorker(() -> {
+                if (palette != null) {
+                    palette.syncExternalSeatPreset(nextSeat);
+                    XrRenderer xr = renderer;
+                    if (xr != null) redrawPaletteOnWorker(xr);
+                }
+            });
+            // Matches XrRenderer.SEAT_PRESET_CENTER=0, FRONT=1, BACK=2, RECLINE=3
+            String[] seatLabels = { "皇帝位", "前排沉浸", "后排全景", "躺平仰视" };
+            notice("影院座位：" + seatLabels[nextSeat], null);
+        });
+    }
+
+    @Override
+    public void onVrLocalDepthStep(int deltaTenths) {
+        if (deltaTenths == 0) return;
+        postToPaletteWorker(() -> {
+            if (palette == null) return;
+            PaletteActionResult res = palette.stepDepthMultiplier(deltaTenths);
+            XrRenderer r = renderer;
+            if (r != null) {
+                if (res.getStereoChanged()) {
+                    applyPaletteStereoOnWorker(r);
+                    pushOffloadParamsThrottledOnWorker(false);
+                }
+                if (res.getHapticKind() > XrShared.PALETTE_HAPTIC_NONE) {
+                    r.triggerPaletteHaptic(res.getHapticKind());
+                }
+                if (res.getToastMessage() != null) {
+                    r.showNotice(res.getToastMessage(), null);
+                }
+                redrawPaletteOnWorker(r);
+            }
+            if (res.getSaveGlobalSettings() && globalPaletteStore != null) {
+                PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+            }
+        });
+    }
+
+    @Override
+    public void onVrLocalEpisodeStep(int delta) {
+        if (delta == 0) return;
+        main.post(() -> {
+            PlaybackQueueItem target = delta > 0 ? episodeQueue.advanceToNext() : episodeQueue.stepPrevious();
+            if (target == null) {
+                notice(delta > 0 ? "已经是最后一集" : "已经是第一集", null);
+                return;
+            }
+            switchToQueueItem(target);
+        });
+    }
+
+    private void pushOffloadParamsThrottledOnWorker(boolean force) {
+        String sid = activeOffloadSessionId;
+        if (sid == null || sid.isEmpty() || palette == null) return;
+        final float mult = palette.getEffectiveDepthMultTenths() / 10f;
+        final float conv = palette.getGlobal().getPopoutOffsetHundredths() / 100f;
+        final String host = PreferenceConfiguration.normalizeOffloadHost(palette.getGlobal().getOffloadHost());
+        final String token = palette.getGlobal().getOffloadToken();
+        final String eng = palette.getGlobal().getRenderEngine();
+        final boolean inpaint = palette.getGlobal().getOffloadInpaint();
+        final String vsrMode = palette.getGlobal().getOffloadVsrMode();
+        final String vfiMode = palette.getGlobal().getOffloadVfiMode();
+        offloadParamConflater.submit(new OffloadParamSnapshot(host, sid, mult, conv, eng, inpaint, token, vsrMode, vfiMode));
+    }
+
+    private int resolveOffloadAudioTrackIndex(PaletteAudioTrack selected, List<PaletteAudioTrack> tracks) {
+        if (selected == null || tracks == null || tracks.isEmpty()) {
+            return Math.max(0, activeOffloadAudioTrackIndex);
+        }
+        List<String> ids = new ArrayList<>(tracks.size());
+        for (PaletteAudioTrack t : tracks) {
+            ids.add(t.getId());
+        }
+        return RemoteStereoClient.resolveContainerAudioIndex(
+                selected.getId(), ids, activeOffloadAudioTrackIndex);
+    }
+
+    private void ensureSyntheticOffloadAudioTracksOnWorker(int audioTrackCount, int activeIndex) {
+        if (palette == null || audioTrackCount <= 1 || palette.getAudioTracks().size() > 1) {
+            return;
+        }
+        List<PaletteAudioTrack> synthetic = new ArrayList<>(audioTrackCount);
+        for (int i = 0; i < audioTrackCount; i++) {
+            synthetic.add(new PaletteAudioTrack(
+                    "offload_aud_" + i,
+                    "音轨 " + (i + 1),
+                    -1,
+                    i,
+                    false));
+        }
+        String defId = synthetic.get(Math.max(0, Math.min(activeIndex, audioTrackCount - 1))).getId();
+        palette.setTracks(
+                palette.getSubtitleTracks(),
+                synthetic,
+                palette.getSelectedSubtitleTrack() != null ? palette.getSelectedSubtitleTrack().getId() : null,
+                defId,
+                false);
+        XrRenderer xr = renderer;
+        if (xr != null) {
+            redrawPaletteOnWorker(xr);
+        }
+    }
+
+    private void applyRenderEngineChangeOnWorker(String targetEngine, String host) {
+        final String normEngine = PreferenceConfiguration.normalizeRenderEngine(targetEngine);
+        final String normHost = PreferenceConfiguration.normalizeOffloadHost(host);
+        final String normToken = palette != null ? palette.getGlobal().getOffloadToken() : activeOffloadToken;
+        activeOffloadHost = normHost;
+        activeOffloadToken = normToken != null ? normToken.trim() : "";
+        if (!RemoteStereoClient.isRemoteEngine(normEngine)) {
+            offloadReqGen.incrementAndGet();
+            offloadParamConflater.clearPending();
+            final ActiveOffloadSession detached = offloadSessionTracker.detachActive();
+            final String oldSid = detached != null ? detached.getSessionId() : activeOffloadSessionId;
+            final String stopHost = detached != null ? detached.getHost() : normHost;
+            final String stopToken = detached != null ? detached.getAuthToken() : activeOffloadToken;
+            final long stopGen = detached != null ? detached.getGeneration() : activeOffloadServerGeneration;
+            final long resumeMs = effectivePositionMs();
+            activeOffloadSessionId = null;
+            activeOffloadServerGeneration = 0L;
+            activeOffloadCodec = RemoteStereoClient.DEFAULT_CODEC;
+            activeOffloadAudioTrackIndex = 0;
+            offloadHevcFallbackUsed = false;
+            offloadBaseStartMs = 0L;
+            offloadSeekInFlight = false;
+            activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+            if (oldSid != null && !oldSid.isEmpty()) {
+                offloadControlExecutor.execute(() -> RemoteStereoClient.stopSession(stopHost, oldSid, stopToken, stopGen));
+                final String origUrl = activeDirectStreamUrl;
+                final PluginPlayerSession ps = pluginSession;
+                if (PluginHostGuards.isPluginSource(sourceKind) && ps != null) {
+                    main.post(() -> {
+                        checkShape = false;
+                        // Hold STEREO_SRC_SBS while frozen remote Full-SBS frame stays on SurfaceTexture;
+                        // flip back to local format on the exact first rendered local frame!
+                        offloadStereoState.beginReturningToLocal();
+                        syncPictureHold(renderer);
+                        ps.rebuildCommittedAsync(resumeMs, true, new PluginPlayerSession.LoadCallback() {
+                            @Override
+                            public void onLoaded(LoadedPluginMedia media) {
+                                swapPluginMedia(media, resumeMs);
+                                notice("已切回头显本地 3D 推理", null);
+                            }
+
+                            @Override
+                            public void onFailed(Throwable error) {
+                                offloadStereoState.resetImmediate();
+                                XrRenderer r = renderer;
+                                if (r != null) {
+                                    r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO);
+                                    syncPictureHold(r);
+                                }
+                                notice("切回本地流失败：" + error.getMessage(), null);
+                            }
+
+                            @Override
+                            public void onDiscarded() {}
+                        });
+                    });
+                } else {
+                    main.post(() -> {
+                        checkShape = false;
+                        offloadStereoState.beginReturningToLocal();
+                        syncPictureHold(renderer);
+                        ExoPlayer p = player;
+                        if (p != null && origUrl != null && !origUrl.isEmpty()) {
+                            if (http != null) {
+                                http.setDefaultRequestProperties(activeDirectStreamHeaders);
+                            }
+                            recoveryCoordinator.onNewStreamLoadGeneration();
+                            p.setPlaybackParameters(new PlaybackParameters(speedController.getActiveSpeed()));
+                            p.setMediaItem(new MediaItem.Builder().setUri(Uri.parse(origUrl)).build(), resumeMs);
+                            p.prepare();
+                            p.setPlayWhenReady(true);
+                        } else {
+                            commitPendingOffloadStereoTransition();
+                        }
+                        notice("已切回头显本地 3D 推理", null);
+                    });
+                }
+            } else {
+                int[] flushed = offloadStereoState.abortEnteringOffload();
+                main.post(() -> {
+                    XrRenderer r = renderer;
+                    if (flushed != null && r != null) {
+                        DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                    }
+                    syncPictureHold(r);
+                });
+            }
+            return;
+        }
+
+        // Empty host guard: never send a dead HTTP request when no remote server address is configured.
+        if (normHost.isEmpty()) {
+            offloadReqGen.incrementAndGet();
+            int[] flushed = offloadStereoState.abortEnteringOffload();
+            activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+            if (palette != null) {
+                palette.setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL);
+                XrRenderer xr = renderer;
+                if (xr != null) redrawPaletteOnWorker(xr);
+            }
+            main.post(() -> {
+                XrRenderer r = renderer;
+                if (flushed != null && r != null) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                }
+                syncPictureHold(r);
+                notice(getString(R.string.remote_host_unconfigured), null);
+            });
+            return;
+        }
+
+        // If already streaming from remote GPU on the same host, switch model live with ZERO reconnect!
+        if (!isCurrentSourceEligibleForRemoteOffload()) {
+            offloadReqGen.incrementAndGet();
+            if (offloadStereoState.clearStartupHold()) {
+                syncPictureHold(renderer);
+            }
+            return;
+        }
+        final String existingSid = activeOffloadSessionId;
+        if (existingSid != null && !existingSid.isEmpty()) {
+            activeRenderEngine = normEngine;
+            pushOffloadParamsThrottledOnWorker(true);
+            main.post(() -> notice("已热切换渲染模型：" + RemoteStereoClient.engineDisplayLabel(normEngine), null));
+            return;
+        }
+
+        final int initialAudioTrack = palette != null
+                ? resolveOffloadAudioTrackIndex(palette.getSelectedAudioTrack(), palette.getAudioTracks())
+                : 0;
+        offloadHevcFallbackUsed = false;
+        final long curPos = effectivePositionMs();
+        final long currentStartMs = Math.max(0L, curPos > 0L ? curPos : startMs);
+        startOrRestartOffloadSessionOnWorker(
+                normEngine, normHost, RemoteStereoClient.DEFAULT_CODEC, initialAudioTrack,
+                currentStartMs, RemoteStereoClient.engineDisplayLabel(normEngine));
+    }
+
+    private void startOrRestartOffloadSessionOnWorker(
+            String targetEngine,
+            String targetHost,
+            String requestedCodec,
+            int requestedAudioTrackIndex,
+            long startAtMs,
+            String loadingSubLabel) {
+        if (!isCurrentSourceEligibleForRemoteOffload()) {
+            offloadReqGen.incrementAndGet();
+            return;
+        }
+        final String normEngine = PreferenceConfiguration.normalizeRenderEngine(targetEngine);
+        final String normHost = PreferenceConfiguration.normalizeOffloadHost(targetHost);
+        final String normToken = palette != null ? palette.getGlobal().getOffloadToken().trim() : activeOffloadToken;
+        if (normHost.isEmpty()) {
+            int[] flushed = offloadStereoState.abortEnteringOffload();
+            activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+            if (palette != null) {
+                palette.setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL);
+                XrRenderer xr = renderer;
+                if (xr != null) redrawPaletteOnWorker(xr);
+            }
+            main.post(() -> {
+                XrRenderer r = renderer;
+                if (flushed != null && r != null) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                }
+                syncPictureHold(r);
+                notice(getString(R.string.remote_host_unconfigured), null);
+            });
+            return;
+        }
+        final String normCodec = RemoteStereoClient.normalizeCodec(requestedCodec);
+        final int normAudioIdx = Math.max(0, requestedAudioTrackIndex);
+        final String srcUrl = activeDirectStreamUrl;
+        final Map<String, String> srcHeaders = activeDirectStreamHeaders;
+        final PluginPlayerSession ps = PluginHostGuards.isPluginSource(sourceKind) ? pluginSession : null;
+        final long knownDur = effectiveDurationMs();
+        if (knownDur > 0L) {
+            offloadSourceDurationMs = knownDur;
+        }
+        final long currentStartMs = Math.max(0L, startAtMs);
+        final float mult = palette != null ? (palette.getEffectiveDepthMultTenths() / 10f) : 1.0f;
+        final float conv = palette != null ? (palette.getGlobal().getPopoutOffsetHundredths() / 100f) : 0.0f;
+        final boolean reqInpaint = palette != null && palette.getGlobal().getOffloadInpaint();
+        final String reqVsrMode = palette != null
+                ? palette.getGlobal().getOffloadVsrMode()
+                : PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE;
+        final String reqVfiMode = palette != null
+                ? palette.getGlobal().getOffloadVfiMode()
+                : PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE;
+        if (ps == null && (srcUrl == null || srcUrl.isEmpty())) {
+            int[] flushed = offloadStereoState.abortEnteringOffload();
+            main.post(() -> {
+                XrRenderer r = renderer;
+                if (flushed != null && r != null) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                }
+                syncPictureHold(r);
+                notice("远程渲染端仅支持网络/直链视频，已保持本地推理", null);
+            });
+            if (palette != null) {
+                palette.setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL);
+            }
+            return;
+        }
+        activeOffloadHost = normHost;
+        activeOffloadToken = normToken;
+        final long gen = offloadReqGen.incrementAndGet();
+        offloadParamConflater.clearPending();
+        offloadStereoState.beginConnectingOffload();
+        main.post(() -> showLoadingNotice("正在连接远程渲染端…", loadingSubLabel));
+        offloadControlExecutor.execute(() -> {
+            if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                return;
+            }
+            final boolean hadPreviousSession = offloadSessionTracker.stopActiveNow();
+            if (hadPreviousSession) {
+                offloadBaseStartMs = currentStartMs;
+                offloadSeekInFlight = true;
+            }
+            OffloadStartResult res = (ps != null)
+                    ? ps.startRemoteOffloadSession(
+                            normHost, currentStartMs, normEngine, mult, conv,
+                            normCodec, normAudioIdx, reqInpaint, normToken, reqVsrMode, reqVfiMode)
+                    : RemoteStereoClient.startSession(
+                            normHost, srcUrl, srcHeaders, currentStartMs, normEngine, mult, conv,
+                            normCodec, normAudioIdx, reqInpaint, normToken, reqVsrMode, reqVfiMode);
+            if (!res.getOk() || res.getStreamUrl().isEmpty()) {
+                if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                    return;
+                }
+                final String errCode = res.getError() != null ? res.getError() : "";
+                final String reason;
+                if ("non_direct_http_stream".equals(errCode)) {
+                    reason = getString(R.string.remote_stereo_non_direct);
+                } else if (RemoteStereoClient.ERR_DUAL_STREAM_NOT_SUPPORTED.equals(errCode)) {
+                    reason = getString(R.string.remote_stereo_non_direct);
+                } else if ("auth_required".equals(errCode)) {
+                    reason = getString(R.string.remote_stereo_auth_required);
+                } else if ("peer_denied".equals(errCode) || "lan_restricted".equals(errCode)) {
+                    reason = getString(R.string.remote_stereo_peer_denied);
+                } else if (errCode.startsWith("egress_blocked")) {
+                    reason = getString(R.string.remote_stereo_egress_blocked);
+                } else {
+                    reason = getString(R.string.remote_stereo_unavailable);
+                }
+                if (hadPreviousSession) {
+                    activeOffloadSessionId = null;
+                    activeOffloadMediaId = null;
+                    monotonicOffloadMaxRawMs = 0L;
+                    activeRenderEngine = PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL;
+                    offloadBaseStartMs = 0L;
+                    offloadSeekInFlight = false;
+                }
+                main.post(() -> {
+                    cancelAndDismissLoadingNotice();
+                    notice(reason, normHost);
+                    if (hadPreviousSession) {
+                        checkShape = false;
+                        offloadStereoState.beginReturningToLocal();
+                        syncPictureHold(renderer);
+                        reloadOriginalStreamForFallback(currentStartMs);
+                    } else {
+                        int[] flushed = offloadStereoState.abortEnteringOffload();
+                        XrRenderer r = renderer;
+                        if (flushed != null && r != null) {
+                            DepthPlaybackSignals.dispatchVideoSizeChanged(r, flushed[0], flushed[1]);
+                        }
+                        syncPictureHold(r);
+                    }
+                    postToPaletteWorker(() -> {
+                        if (palette != null) {
+                            palette.setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL);
+                            XrRenderer xr = renderer;
+                            if (xr != null) redrawPaletteOnWorker(xr);
+                        }
+                    });
+                });
+                return;
+            }
+            boolean startStillValid = (gen == offloadReqGen.get() && !isDestroyedOrFinishing());
+            if (!offloadSessionTracker.commitOrStopStale(normHost, res.getSessionId(), startStillValid, normToken, res.getGeneration())) {
+                return;
+            }
+            final String resolvedEngine = !res.getEngine().isEmpty() ? res.getEngine() : normEngine;
+            final String resolvedSid = res.getSessionId();
+            activeOffloadServerGeneration = res.getGeneration();
+            activeRenderEngine = resolvedEngine;
+            activeOffloadCodec = RemoteStereoClient.normalizeCodec(res.getCodec());
+            activeOffloadAudioTrackIndex = Math.max(0, res.getAudioTrackIndex());
+            if (res.getDurationMs() > 0L && offloadSourceDurationMs <= 0L) {
+                offloadSourceDurationMs = res.getDurationMs();
+            }
+            final int serverAudioTracks = res.getAudioTracks();
+            final int resolvedAudioIdx = activeOffloadAudioTrackIndex;
+            if (serverAudioTracks > 1) {
+                postToPaletteWorker(() -> ensureSyntheticOffloadAudioTracksOnWorker(serverAudioTracks, resolvedAudioIdx));
+            }
+            main.post(() -> {
+                if (gen != offloadReqGen.get() || isDestroyedOrFinishing()) {
+                    return;
+                }
+                ExoPlayer p = player;
+                XrRenderer r = renderer;
+                if (p != null && r != null && !destroyed) {
+                    cancelAndDismissLoadingNotice();
+                    checkShape = false;
+                    String mediaId = OffloadStereoTransitionState.offloadMediaId(gen);
+                    activeOffloadSessionId = resolvedSid;
+                    offloadBaseStartMs = currentStartMs;
+                    cachedPositionMs = 0L;
+                    prepareRemoteOffloadMediaSource(p, mediaId, res.getStreamUrl(), normToken);
+                    offloadSeekInFlight = false;
+                    armOffloadWatchdogOnMain(gen, currentStartMs, hadPreviousSession);
+                    p.setPlayWhenReady(true);
+                    notice("已切换远程渲染：" + RemoteStereoClient.engineDisplayLabel(resolvedEngine)
+                            + " (" + activeOffloadCodec.toUpperCase(Locale.US) + ")", null);
+                    tickBar();
+                } else {
+                    offloadSeekInFlight = false;
+                    offloadStereoState.abortEnteringOffload();
+                    syncPictureHold(r);
+                }
+            });
         });
     }
 
@@ -2814,9 +5098,20 @@ public class LocalPlayerXR extends Activity
             return;
         }
         main.post(() -> {
-            if (renderer != null) {
-                seekBy((long) deltaSec * 1000L);
+            ExoPlayer p = player;
+            XrRenderer r = renderer;
+            if (p == null || r == null || errored || !isPlaybackSeekable(p)) {
+                return;
             }
+            long to = effectivePositionMs() + (long) deltaSec * 1000L;
+            long d = effectiveDurationMs();
+            if (d > 1000L) {
+                to = Math.min(d - 1000L, to);
+            }
+            long clamped = Math.max(0L, to);
+            int absSec = Math.abs(deltaSec);
+            notice(getString(deltaSec >= 0 ? R.string.seek_forward_sec : R.string.seek_backward_sec, absSec), null);
+            seekPlaybackTo(clamped, false);
         });
     }
 
@@ -2837,8 +5132,6 @@ public class LocalPlayerXR extends Activity
 
     @Override
     public void onVrScreenDimensionsSaved(float fovDeg, float distM, float nominalWidthM) {
-        // Through the palette mailbox, ahead of this frame's palette input: a press that landed
-        // a glide edits the screen where it came to rest
         if (paletteWorkerClosed) {
             return;
         }
@@ -3078,6 +5371,13 @@ public class LocalPlayerXR extends Activity
             handTrackingModeUi = handTrackingMode;
             main.post(this::tickBar);
         }
+        activePalettePinnedUi = pinned;
+        boolean hoveredOnDockOrPalette = open && hoverX >= 0f && hoverX <= TransportDock.TEX_W
+                && hoverY >= -TransportDock.TEX_H;
+        boolean dockScrubNow = rtDockScrub || scrubCoordinator.isDockScrubbing();
+        if (open) {
+            main.post(() -> hudVisibility.onDockPointerState(hoveredOnDockOrPalette, dockScrubNow));
+        }
         trackDockOnRenderThread(open, hoverX, hoverY, clickState);
         if (paletteWorkerClosed) {
             return;
@@ -3169,10 +5469,8 @@ public class LocalPlayerXR extends Activity
             return;
         }
         boolean wasOpen = paletteOpenUi;
-        // The 显示 panel may have switched the controller model since: the 「手模式」 row reads
-        // what is drawn now, before this drain's input acts on it
+        StereoSourceFormat prevSourceFormat = palette.getEffectiveSourceFormat();
         syncControllerLookOnWorker(r);
-        // The screen adjust's save goes in before the input it came with (see the mailbox)
         PaletteActionResult res = PaletteMailboxKt.applyDrainedPaletteInput(palette, paletteDrained);
         if (paletteDrained.screenDimsSaved) {
             syncDanmakuContextOnWorker();
@@ -3194,26 +5492,59 @@ public class LocalPlayerXR extends Activity
         redrawPaletteOnWorker(r);
 
         boolean editedNow = res.getStereoChanged() || res.getSourceFormatChanged()
+                || res.getProxy4kChanged() || res.getRenderEngineChanged()
+                || res.getOffloadParamsChanged()
                 || res.getScreenChanged() || res.getEnvironmentChanged()
+                || res.getSeatPresetChanged() || res.getRecenterRequested()
+                || res.getAspectRatioChanged() || res.getVolumeChanged()
+                || res.getPlaybackSpeedChanged() || res.getSingleLoopChanged()
                 || res.getDanmakuChanged() || res.getSubtitleStyleChanged()
                 || res.getSubtitleTrackChanged() || res.getAudioTrackChanged()
                 || res.getImmersiveComfortChanged() || res.getHandModeChanged();
         if (editedNow) {
             r.markPaletteEdited();
+            main.post(hudVisibility::onPanelSettingsInteracted);
+        }
+        if (wasOpen && !paletteOpenUi) {
+            rtDockHoverX = Float.NaN;
+            rtDockHoverY = Float.NaN;
+            dockHover = TransportDock.NO_POINT;
+            main.post(() -> {
+                hudVisibility.onPanelClosed();
+                tickBar();
+            });
         }
         if (res.getImmersiveComfortChanged()) {
-            // Under the slider: the picture moves as it does
             applyImmersiveComfortOnWorker(r);
         }
 
+        if (res.getSourceFormatChanged()) {
+            StereoSourceFormat curFmt = palette.getEffectiveSourceFormat();
+            if (curFmt != StereoSourceFormat.AUTO) {
+                circuitBreakRemoteForNonAutoOnWorker();
+            } else if (prevSourceFormat != StereoSourceFormat.AUTO
+                    && RemoteStereoClient.isRemoteEngine(palette.getGlobal().getRenderEngine())) {
+                GlobalPaletteSettings g = palette.getGlobal();
+                applyRenderEngineChangeOnWorker(g.getRenderEngine(), g.getOffloadHost());
+            }
+        }
         if (res.getStereoChanged() || res.getSourceFormatChanged()) {
             applyPaletteStereoOnWorker(r);
+            if (res.getStereoChanged() && isCurrentSourceEligibleForRemoteOffload()) {
+                pushOffloadParamsThrottledOnWorker(false);
+            }
             if (res.getSourceFormatChanged()) {
                 updateTransportBarAspect();
             }
         }
+        if (res.getRenderEngineChanged()) {
+            GlobalPaletteSettings g = palette.getGlobal();
+            applyRenderEngineChangeOnWorker(g.getRenderEngine(), g.getOffloadHost());
+        }
+        if (res.getOffloadParamsChanged() && isCurrentSourceEligibleForRemoteOffload()) {
+            pushOffloadParamsThrottledOnWorker(true);
+        }
         if (res.getScreenGiantChanged()) {
-            // The 巨幕 preset moves the screen as well as sizing it
             GlobalPaletteSettings g = palette.getGlobal();
             r.setLocalScreenGiant(g.getScreenGiant(),
                     g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
@@ -3225,9 +5556,48 @@ public class LocalPlayerXR extends Activity
                     palette.getScreenNominalWidthM());
         }
         if (res.getEnvironmentChanged() && globalPaletteStore != null) {
-            PaletteEnvironment env = palette.getGlobal().getEnvironment();
-            int envCell = PaletteStore.envCellFor(globalPaletteStore, env);
+            GlobalPaletteSettings g = palette.getGlobal();
+            PaletteEnvironment env = g.getEnvironment();
+            int envCell = PaletteStore.envCellFor(globalPaletteStore, env, g.getRoomEnvId());
             r.setLocalEnvironment(envCell, env == PaletteEnvironment.DIM);
+        }
+        if (res.getSeatPresetChanged()) {
+            int seat = palette.getGlobal().getSeatPreset();
+            activeSeatPresetUi = seat;
+            r.setCinemaSeatPreset(seat);
+            r.setCeilingLyingLock(seat == XrRenderer.SEAT_PRESET_RECLINE);
+        }
+        if (res.getRecenterRequested()) {
+            r.recenterScreen();
+        }
+        if (res.getAspectRatioChanged()) {
+            ScreenAspectMode aspectMode = palette.getAspectRatioMode();
+            activeAspectModeUi = aspectMode;
+            r.setAspectRatioOverride(aspectMode.getOverrideWOverH());
+            updateTransportBarAspect();
+            syncDanmakuContextOnWorker();
+            syncSubtitleContextOnWorker();
+        }
+        if (res.getVolumeChanged()) {
+            final int volPct = palette.getVolumePct();
+            main.post(() -> applyMusicVolumePct(volPct));
+        }
+        if (res.getPlaybackSpeedChanged()) {
+            final float nextSpd = palette.getPlaybackSpeed();
+            main.post(() -> {
+                speedController.setSpeed(nextSpd);
+                applyPlaybackSpeed(nextSpd);
+            });
+        }
+        if (res.getSingleLoopChanged()) {
+            final boolean loopOn = palette.getSingleLoop();
+            singleLoopUi = loopOn;
+            main.post(() -> {
+                ExoPlayer p = player;
+                if (p != null) {
+                    p.setRepeatMode(episodeQueue.recommendedRepeatMode(loopOn));
+                }
+            });
         }
         if (res.getDanmakuRetryRequested()) {
             DanmakuSessionManager dm = danmakuManager;
@@ -3307,7 +5677,17 @@ public class LocalPlayerXR extends Activity
         final boolean applySub = res.getSubtitleTrackChanged();
         final boolean applyAud = res.getAudioTrackChanged();
         final boolean barRefresh = (wasOpen != paletteOpenUi) || res.getDanmakuChanged();
-        if (applySub || applyAud) {
+        if (applyAud && activeOffloadSessionId != null && !activeOffloadSessionId.isEmpty()) {
+            PaletteAudioTrack selAud = palette.getSelectedAudioTrack();
+            int nextAudioIdx = resolveOffloadAudioTrackIndex(selAud, palette.getAudioTracks());
+            if (nextAudioIdx != activeOffloadAudioTrackIndex) {
+                long resumePos = Math.max(0L, effectivePositionMs());
+                startOrRestartOffloadSessionOnWorker(
+                        activeRenderEngine, activeOffloadHost, activeOffloadCodec, nextAudioIdx,
+                        resumePos, selAud != null ? selAud.getLabel() : ("音轨 " + (nextAudioIdx + 1)));
+            }
+        }
+        if (applySub || (applyAud && (activeOffloadSessionId == null || activeOffloadSessionId.isEmpty()))) {
             // Never an unsupported track: the palette steps past those, saying so
             PaletteAudioTrack selAud = palette.getSelectedAudioTrack();
             final TrackSelectorPlan plan = PaletteTrackManager.planSelection(
@@ -3380,31 +5760,8 @@ public class LocalPlayerXR extends Activity
         TransportBar b = bar;
         int w = sessionW, h = sessionH;
         if (b != null && w > 0 && h > 0) {
-            b.setDisplayAspect(PaletteController.effectiveVideoAspect(w, h, activeSourceFormatUi));
+            b.setDisplayAspect(PaletteController.effectiveVideoAspect(w, h, activeSourceFormatUi, activeAspectModeUi));
         }
-    }
-
-    /** Takes how the renderer draws the controllers into the palette's 「手模式」 row. */
-    private void syncControllerLookOnWorker(XrRenderer r) {
-        int look = r.getControllerLookState();
-        if (look >= 0 && palette != null) {
-            palette.syncControllerLook((look & XrRenderer.CONTROLLER_LOOK_MODEL_ON) != 0,
-                    (look & XrRenderer.CONTROLLER_LOOK_HANDS) != 0);
-        }
-    }
-
-    /**
-     * 「手模式」 was switched: hands or the controller, the model on either way, drawn at once and
-     * kept for the next session and the settings' 手柄外观.
-     */
-    private void applyHandModeOnWorker(XrRenderer r) {
-        boolean hands = palette.getControllerHands();
-        r.setControllerHandMode(hands);
-        if (globalPaletteStore != null) {
-            com.limelight.local.stream.StreamSettingsMapper.setControllerHandMode(globalPaletteStore, hands);
-        }
-        com.limelight.FileLog.event("hand mode " + (hands ? "on" : "off")
-                + " saved: controller model on, drawn as " + (hands ? "hands" : "the controller"));
     }
 
     private PaletteStrings buildPaletteStrings() {
@@ -3567,6 +5924,33 @@ public class LocalPlayerXR extends Activity
                 getString(R.string.vr_palette_hand_mode_model_off_hint));
     }
 
+    private void syncControllerLookOnWorker(XrRenderer r) {
+        int look = r.getControllerLookState();
+        if (look >= 0 && palette != null) {
+            palette.syncControllerLook((look & XrRenderer.CONTROLLER_LOOK_MODEL_ON) != 0,
+                    (look & XrRenderer.CONTROLLER_LOOK_HANDS) != 0);
+        }
+    }
+
+    private void applyHandModeOnWorker(XrRenderer r) {
+        boolean hands = palette.getControllerHands();
+        r.setControllerHandMode(hands);
+        if (globalPaletteStore != null) {
+            com.limelight.local.stream.StreamSettingsMapper.setControllerHandMode(globalPaletteStore, hands);
+        }
+        com.limelight.FileLog.event("hand mode " + (hands ? "on" : "off")
+                + " saved: controller model on, drawn as " + (hands ? "hands" : "the controller"));
+    }
+
+    private void applyImmersiveComfortOnWorker(XrRenderer r) {
+        if (palette == null) {
+            return;
+        }
+        ImmersiveComfortSettings k = palette.getGlobal().getImmersiveComfort();
+        r.setImmersiveComfort(k.getUiDistM(), k.getParallaxDeg(), k.getVerticalDeg(),
+                k.getPitchDeg(), k.getRollDeg(), k.getDimPct());
+    }
+
     private TrackLabelStrings buildTrackLabelStrings() {
         return new TrackLabelStrings(
                 getString(R.string.vr_track_subtitle_ordinal),
@@ -3598,8 +5982,6 @@ public class LocalPlayerXR extends Activity
                 ? video.getStrength() : global.getDefaultStrength();
         savedVideoSourceOverride = video.getSourceFormat();
         savedVideoImmersiveLayout = video.getImmersiveLayout();
-        // What the launch says of the picture: the wall's hint (a library badge, a plugin item's
-        // stereo tag) and the names. The session's probe, the plugin and the tracks add to it.
         Uri shapeUri = intent != null ? intent.getData() : null;
         shapeFileName = shapeUri != null && !ContentResolver.SCHEME_CONTENT.equals(shapeUri.getScheme())
                 ? shapeUri.getLastPathSegment() : null;
@@ -3615,6 +5997,7 @@ public class LocalPlayerXR extends Activity
         initialVideoHasExplicitStereoOn = video.getStrength() != null
                 && video.getStrength() != DepthStrength.OFF;
         activeSourceFormatUi = effSource;
+        activeSeatPresetUi = global.getSeatPreset();
         danmakuSupportedUi = danmakuSupported;
         danmakuOnUi = global.getDanmakuOn();
         paletteOnRightHandUi = global.getPaletteOnRightHand();
@@ -3641,7 +6024,6 @@ public class LocalPlayerXR extends Activity
                     depthModelUnavailableUi, danmakuGlUnavailableUi);
             palette.setImmersiveStrings(immersiveStrings);
             palette.seedSourceShape(sourceShape.current());
-            // 「手模式」 starts from the saved look, then follows the renderer each drain
             if (globalPaletteStore != null) {
                 android.content.SharedPreferences sp = globalPaletteStore.asSharedPreferences();
                 palette.syncControllerLook(PreferenceConfiguration.controllerModelOn(sp),
@@ -3659,6 +6041,11 @@ public class LocalPlayerXR extends Activity
             palette.setLocalSidecarPermissionNeeded(localSidecarPermissionNeededUi);
             palette.setCanOpenAllFilesSettings(canOpenAllFilesSettingsUi);
             palette.setQualityRowEnabled(qualityRow);
+            palette.syncExternalVolumePct(readMusicVolumePct());
+            palette.syncExternalPlaybackSpeed(speedController.getActiveSpeed());
+            palette.syncExternalSingleLoop(singleLoopUi);
+            palette.syncExternalAspectRatio(activeAspectModeUi);
+            palette.setDecodedResolution(sessionW, sessionH);
             if (paletteRenderer != null) {
                 paletteRenderer.invalidate();
             }
@@ -3974,7 +6361,7 @@ public class LocalPlayerXR extends Activity
         int w = sessionW > 0 ? sessionW : 1920;
         int h = sessionH > 0 ? sessionH : 1080;
         StereoSourceFormat fmt = palette.getEffectiveSourceFormat();
-        float aspect = PaletteController.effectiveVideoAspect(w, h, fmt);
+        float aspect = PaletteController.effectiveVideoAspect(w, h, fmt, palette.getAspectRatioMode());
         // C4/R9: Pass both physicalRefFovDeg and actual FOV/distance so below-screen subtitles
         // keep width <= screen width while honoring the >= 0.6x chosen angular size floor beyond ~6 m.
         float subRefFov = ScreenReadout.physicalRefFovDeg(g.getScreenFovDeg(), g.getScreenDistM());
@@ -4064,42 +6451,72 @@ public class LocalPlayerXR extends Activity
         dm.setOutlineAndPreview(outlineMode, onDanmakuTab);
     }
 
+    private void commitPendingOffloadStereoTransition() {
+        ExoPlayer p = player;
+        MediaItem curItem = p != null ? p.getCurrentMediaItem() : null;
+        int pbState = p != null ? p.getPlaybackState() : Player.STATE_IDLE;
+        applyOffloadCommitResult(offloadStereoState.onRenderedFirstFrame(
+                curItem != null ? curItem.mediaId : null, pbState));
+    }
+
+    private void applyOffloadCommitResult(OffloadStereoTransitionState.CommitResult res) {
+        if (res.getAction() == OffloadStereoTransitionState.CommitAction.NONE) {
+            return;
+        }
+        final int deferredW = res.getDeferredWidth();
+        final int deferredH = res.getDeferredHeight();
+        XrRenderer r = renderer;
+        if (res.getAction() == OffloadStereoTransitionState.CommitAction.COMMITTED_TO_OFFLOAD_SBS) {
+            if (r != null) {
+                r.setImmersiveMode(XrShared.IMMERSIVE_PROJ_FLAT, XrShared.IMMERSIVE_LAYOUT_MONO);
+                r.setStereoSourceFormat(XrShared.STEREO_SRC_SBS);
+                r.setStereoStrength(true, 0f, 0.5f, 0f);
+                if (deferredW > 0 && deferredH > 0) {
+                    DepthPlaybackSignals.dispatchVideoSizeChanged(r, deferredW, deferredH);
+                }
+                syncPictureHold(r);
+            }
+        } else if (res.getAction() == OffloadStereoTransitionState.CommitAction.COMMITTED_TO_LOCAL) {
+            postToPaletteWorker(() -> {
+                XrRenderer xr = renderer;
+                if (xr != null) {
+                    applyPaletteStereoOnWorker(xr);
+                    if (deferredW > 0 && deferredH > 0) {
+                        DepthPlaybackSignals.dispatchVideoSizeChanged(xr, deferredW, deferredH);
+                    }
+                    syncPictureHold(xr);
+                }
+            });
+        }
+    }
+
     private void applyPaletteStereoOnWorker(XrRenderer r) {
         if (palette == null) {
             return;
         }
+        // Hold flat 3840x1080 Full-SBS ONLY when a remote stereo frame is actually on the SurfaceTexture
+        // (never during session setup before the first remote stereo frame renders!).
+        if (offloadStereoState.shouldApplyOffloadSbs()) {
+            r.setImmersiveMode(XrShared.IMMERSIVE_PROJ_FLAT, XrShared.IMMERSIVE_LAYOUT_MONO);
+            r.setStereoSourceFormat(XrShared.STEREO_SRC_SBS);
+            r.setStereoStrength(true, 0f, 0.5f, 0f);
+            return;
+        }
         StereoRenderParams params = palette.computeStereoParams(activeDepthModel);
-        // A round 片源 leaves the screen's stereo pass as for 2D, with the depth off
         r.setStereoSourceFormat(params.getSourceFormat().getFlatNativeCode());
         r.setStereoStrength(params.getOn(), params.getSeparation(),
                 params.getConvergence(), params.getDepthLocal());
         ImmersiveMode mode = palette.immersiveMode();
-        // 显示方式: the headset's sphere or ours, before the mode it is for
         r.setImmersiveOwnPass(palette.getGlobal().getImmersiveOwnPass());
         applyImmersiveComfortOnWorker(r);
         r.setImmersiveMode(mode.getProjection(), mode.getLayout().getNativeCode());
-        if (pictureShapeKnown) {
-            // After the mode, so the picture never shows the old way first
+        if (pictureShapeKnown && !offloadStereoState.isStartupHoldActive()) {
             r.setPictureHold(false);
         }
-        // No danmaku round the viewer: none fetched, parsed or laid out either
         DanmakuSessionManager dm = danmakuManager;
         if (dm != null) {
             dm.setImmersiveSuspended(mode.isImmersive());
         }
-    }
-
-    /**
-     * The 舒适 tab's values (ImmersiveComfort.kt) to the renderer, taken from its next frame and
-     * kept there for a session that starts later.
-     */
-    private void applyImmersiveComfortOnWorker(XrRenderer r) {
-        if (palette == null) {
-            return;
-        }
-        ImmersiveComfortSettings k = palette.getGlobal().getImmersiveComfort();
-        r.setImmersiveComfort(k.getUiDistM(), k.getParallaxDeg(), k.getVerticalDeg(),
-                k.getPitchDeg(), k.getRollDeg(), k.getDimPct());
     }
 
     private void redrawPaletteOnWorker(XrRenderer r) {
@@ -4201,11 +6618,21 @@ public class LocalPlayerXR extends Activity
             }
             BuiltTrackSnapshot merged = PaletteTrackManager.mergeWithExternalSubtitles(
                     embeddedSnap, extSnap, palette.getGlobal().getSubtitleDefaultLang(), labels);
+            List<PaletteAudioTrack> effectiveAudios = merged.getAudios();
+            String effectiveDefaultAudId = merged.getNaturalDefaultAudId();
+            if (activeOffloadSessionId != null && !activeOffloadSessionId.isEmpty()
+                    && palette.getAudioTracks().size() > 1
+                    && merged.getAudios().size() <= 1) {
+                // Keep multi-audio source track list intact while remote offload streams single-track MPEG-TS.
+                effectiveAudios = palette.getAudioTracks();
+                PaletteAudioTrack curSel = palette.getSelectedAudioTrack();
+                effectiveDefaultAudId = curSel != null ? curSel.getId() : effectiveAudios.get(0).getId();
+            }
             palette.setTracks(
                     merged.getSubtitles(),
-                    merged.getAudios(),
+                    effectiveAudios,
                     merged.getNaturalDefaultSubId(),
-                    merged.getNaturalDefaultAudId(),
+                    effectiveDefaultAudId,
                     false);
             VideoPaletteOverrides v = palette.getVideo();
             PaletteSubtitleTrack selSub = palette.getSelectedSubtitleTrack();
@@ -4268,17 +6695,44 @@ public class LocalPlayerXR extends Activity
         ts.setParameters(builder);
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean pointerMovePosted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final Runnable pointerMoveTask = () -> {
+        pointerMovePosted.set(false);
+        if (!pointerOnScreen) {
+            return;
+        }
+        float u = pointerU;
+        float v = pointerV;
+        TransportBar b = bar;
+        boolean onBarHotZone = b != null && !Float.isNaN(b.texX(u, v));
+        TransportVisibilityController.BarState prevState = hudVisibility.currentBarState();
+        hudVisibility.onFlatPointerMove(u, v, onBarHotZone);
+        if (hudVisibility.currentBarState() != prevState) {
+            tickBar();
+        }
+    };
+
     @Override
     public void onVrPointerMove(float u, float v) {
-        // Every frame while the ray is on the picture; only a real move
-        // brings the strip up, not the hand's own tremor
-        if (Math.abs(u - lastU) > 0.004f || Math.abs(v - lastV) > 0.004f) {
-            lastU = u;
-            lastV = v;
-            pointerMovedMs = System.currentTimeMillis();
-        }
         pointerU = u;
         pointerV = v;
+        pointerOnScreen = true;
+        if (pointerMovePosted.compareAndSet(false, true)) {
+            main.post(pointerMoveTask);
+        }
+    }
+
+    @Override
+    public void onVrPointerLeave() {
+        pointerOnScreen = false;
+        pointerU = -1f;
+        pointerV = -1f;
+        pointerMovePosted.set(false);
+        main.post(() -> {
+            hudVisibility.onFlatPointerLeave();
+            tickBar();
+        });
     }
 
     @Override public void onVrMouseMove(int dx, int dy) { }
@@ -4312,8 +6766,9 @@ public class LocalPlayerXR extends Activity
         main.post(() -> {
             if (playing()) {
                 setPlaying(false);
-                tickBar();
             }
+            saveProgress();
+            tickBar();
         });
     }
 
@@ -4333,8 +6788,8 @@ public class LocalPlayerXR extends Activity
                 source,
                 item,
                 in.getStringExtra(EXTRA_TITLE),
-                position(),
-                duration(),
+                effectivePositionMs(),
+                effectiveDurationMs(),
                 in.getStringExtra(EXTRA_PARENT_ID),
                 videoHeight);
     }
@@ -4342,8 +6797,28 @@ public class LocalPlayerXR extends Activity
     // ---- lifecycle ----
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        main.removeCallbacks(sleepGraceExpireTask);
+        if (keepAliveController.onActivityResumed()) {
+            ExoPlayer p = player;
+            if (p != null) {
+                p.setVolume(savedVolumeBeforeSleep > 0f ? savedVolumeBeforeSleep : 1.0f);
+            }
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        PhoneRemoteBridge.setPlayerForeground(phoneRemoteHandler, true);
+        main.removeCallbacks(sleepGraceExpireTask);
+        if (keepAliveController.onActivityResumed()) {
+            ExoPlayer p = player;
+            if (p != null) {
+                p.setVolume(savedVolumeBeforeSleep > 0f ? savedVolumeBeforeSleep : 1.0f);
+            }
+        }
         if (awaitingAllFilesSettingsReturn) {
             awaitingAllFilesSettingsReturn = false;
             reprobeLocalSidecarsIfAllFilesGranted();
@@ -4383,26 +6858,624 @@ public class LocalPlayerXR extends Activity
             if (nonPluginSrcId == null || nonPluginSrcId.isEmpty()) {
                 nonPluginSrcId = sourceKind != null ? sourceKind.name().toLowerCase(Locale.US) : "local";
             }
-            dm.bindSidecarXmlSource(uri, headers, position(), danmakuMergeDuplicatesUi, nonPluginSrcId);
+            dm.bindSidecarXmlSource(uri, headers, effectivePositionMs(), danmakuMergeDuplicatesUi, nonPluginSrcId);
         }
+    }
+
+    @Override
+    protected void onPause() {
+        PhoneRemoteBridge.setPlayerForeground(phoneRemoteHandler, false);
+        super.onPause();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        // Before the first focus a boundary prompt can stop us without the
-        // user having left; after it, a stop means they did (unless returning from All Files Access settings, F3)
+        // Quest 3S sleep grace: never tear down the XR session immediately on power-button sleep.
+        // Hold session alive with muted pause grace (60s-5m) and flush progress + palette immediately.
         saveProgress();
+        keepAliveController.markProgressFlushed();
         postToPaletteWorker(() -> handleSaveDirectiveOnWorker(paletteSaveDebouncer.onForceFlush()));
-        XrRenderer r = renderer;
-        if (!awaitingAllFilesSettingsReturn && r != null && r.hasBeenFocused()) {
-            finish();
+        if (!awaitingAllFilesSettingsReturn) {
+            boolean wasPlaying = playing();
+            ExoPlayer p = player;
+            if (p != null) {
+                savedVolumeBeforeSleep = p.getVolume();
+                p.setVolume(0f);
+                if (wasPlaying) {
+                    setPlaying(false);
+                }
+            }
+            long graceMs = keepAliveController.onActivityStopped(wasPlaying);
+            main.removeCallbacks(sleepGraceExpireTask);
+            main.postDelayed(sleepGraceExpireTask, graceMs);
         }
     }
+
+    private final PhoneRemoteHandler phoneRemoteHandler = new PhoneRemoteHandler() {
+        @Override
+        public RemotePlaybackState currentState() {
+            if (!isCurrentPlaybackAllowedForRemote()) {
+                return new RemotePlaybackState();
+            }
+            List<RemoteTrackOption> aud = new ArrayList<>();
+            List<RemoteTrackOption> sub = new ArrayList<>();
+            String activeAud = "";
+            String activeSub = "";
+            String envName = "THEATER";
+            String stereoName = activeSourceFormatUi != null ? activeSourceFormatUi.name() : "AUTO";
+            PaletteController pc = palette;
+            if (pc != null) {
+                for (PaletteAudioTrack t : pc.getAudioTracks()) {
+                    aud.add(new RemoteTrackOption(t.getId(), t.getLabel()));
+                }
+                for (PaletteSubtitleTrack t : pc.getSubtitleTracks()) {
+                    sub.add(new RemoteTrackOption(t.getId(), t.getLabel()));
+                }
+                PaletteAudioTrack selA = pc.getSelectedAudioTrack();
+                if (selA != null) activeAud = selA.getId();
+                PaletteSubtitleTrack selS = pc.getSelectedSubtitleTrack();
+                if (selS != null) activeSub = selS.getId();
+                envName = pc.getGlobal().getEnvironment().name();
+            }
+            List<RemoteEpisodeOption> eps = new ArrayList<>();
+            List<PlaybackQueueItem> q = episodeQueue.getAllItems();
+            for (int i = 0; i < q.size(); i++) {
+                eps.add(new RemoteEpisodeOption(i, q.get(i).getTitle()));
+            }
+            List<RemoteQualityOption> remoteQuals = new ArrayList<>();
+            String activeQualId = "";
+            PluginQualitySwitcher<PreparedQualitySwitch> qs = qualitySwitcher;
+            if (qs != null) {
+                for (PaletteQualityOption o : qs.getOptions()) {
+                    remoteQuals.add(new RemoteQualityOption(o.getId(), o.getLabel(), o.getLockedReason()));
+                }
+                if (qs.getCommittedId() != null) {
+                    activeQualId = qs.getCommittedId();
+                }
+            }
+            String resBadge = TransportBar.formatResolutionSpec(sessionW, sessionH, activeSourceFormatUi);
+            if (resBadge.isEmpty() && !activeQualId.isEmpty()) {
+                resBadge = resolveQualityLabelById(activeQualId);
+            }
+            long btDelay = bluetoothLatencyStore != null ? bluetoothLatencyStore.getCurrent().getLagMs() : 0L;
+            return new RemotePlaybackState(
+                    title() != null ? title() : "",
+                    playing(),
+                    effectivePositionMs(),
+                    effectiveDurationMs(),
+                    speedController.getActiveSpeed(),
+                    activeSeatPresetUi,
+                    envName,
+                    stereoName,
+                    btDelay,
+                    activeAud,
+                    activeSub,
+                    aud,
+                    sub,
+                    eps,
+                    episodeQueue.getCurrentIndex(),
+                    remoteQuals,
+                    activeQualId,
+                    resBadge,
+                    activeAspectModeUi.getWireId(),
+                    singleLoopUi);
+        }
+
+        @Override
+        public RemoteActionResult onCommand(PhoneRemoteCommand command) {
+            if (!isCurrentPlaybackAllowedForRemote()) {
+                return new RemoteActionResult(false, "不可用");
+            }
+            if (command instanceof PhoneRemoteCommand.SeekDelta) {
+                int sec = ((PhoneRemoteCommand.SeekDelta) command).getDeltaSec();
+                onVrLocalSeek(sec);
+                return new RemoteActionResult(true, "seek " + sec + "s");
+            }
+            if (command instanceof PhoneRemoteCommand.SeekFraction) {
+                float frac = ((PhoneRemoteCommand.SeekFraction) command).getFraction();
+                main.post(() -> {
+                    long d = effectiveDurationMs();
+                    if (d > 0L) castSeek((long) (d * frac));
+                });
+                return new RemoteActionResult(true, "seek");
+            }
+            if (command instanceof PhoneRemoteCommand.PassthroughDimDelta) {
+                int steps = ((PhoneRemoteCommand.PassthroughDimDelta) command).getSteps();
+                passthroughDimAlphaUi = Math.max(0f, Math.min(1f, passthroughDimAlphaUi + steps * 0.08f));
+                XrRenderer r = renderer;
+                if (r != null) {
+                    r.setPassthroughDimAlpha(passthroughDimAlphaUi);
+                }
+                return new RemoteActionResult(true, "dim=" + Math.round(passthroughDimAlphaUi * 100) + "%");
+            }
+            if (command instanceof PhoneRemoteCommand.VolumeDelta) {
+                int steps = ((PhoneRemoteCommand.VolumeDelta) command).getSteps();
+                android.media.AudioManager am =
+                        (android.media.AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int max = Math.max(1, am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
+                    int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                    int next = Math.max(0, Math.min(max, cur + steps));
+                    am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, next, 0);
+                    final int pct = Math.round(next * 100f / max);
+                    postToPaletteWorker(() -> {
+                        if (palette != null) {
+                            palette.syncExternalVolumePct(pct);
+                            redrawPaletteIfAttachedOnWorker();
+                        }
+                    });
+                }
+                return new RemoteActionResult(true, "volume");
+            }
+            if (command instanceof PhoneRemoteCommand.WakeHud) {
+                main.post(() -> {
+                    XrRenderer r = renderer;
+                    boolean immDock = r != null && r.isImmersiveDock();
+                    hudVisibility.onExplicitWake(immDock);
+                    if (immDock && r != null && !paletteOpenUi) {
+                        r.summonPalette();
+                    }
+                    tickBar();
+                });
+                return new RemoteActionResult(true, "hud");
+            }
+            if (command instanceof PhoneRemoteCommand.TogglePlay) {
+                onVrLocalPlayPause();
+                return new RemoteActionResult(true, "toggle_play");
+            }
+            if (command instanceof PhoneRemoteCommand.HoldSpeedStart) {
+                float spd = speedController.beginHoldBoost();
+                main.post(() -> {
+                    applyPlaybackSpeed(spd);
+                    notice("2.0x 临时倍速", null);
+                });
+                return new RemoteActionResult(true, "2.0x");
+            }
+            if (command instanceof PhoneRemoteCommand.HoldSpeedEnd) {
+                float spd = speedController.endHoldBoost();
+                main.post(() -> applyPlaybackSpeed(spd));
+                return new RemoteActionResult(true, speedController.formatLabel());
+            }
+            if (command instanceof PhoneRemoteCommand.SetSpeed) {
+                float spd = speedController.setSpeed(((PhoneRemoteCommand.SetSpeed) command).getSpeed());
+                main.post(() -> {
+                    applyPlaybackSpeed(spd);
+                    notice("倍速 " + speedController.formatLabel(), null);
+                });
+                return new RemoteActionResult(true, speedController.formatLabel());
+            }
+            if (command instanceof PhoneRemoteCommand.SetSeat) {
+                int seat = ((PhoneRemoteCommand.SetSeat) command).getPreset();
+                activeSeatPresetUi = seat;
+                XrRenderer r = renderer;
+                if (r != null) {
+                    r.setCinemaSeatPreset(seat);
+                    r.setCeilingLyingLock(seat == XrRenderer.SEAT_PRESET_RECLINE);
+                }
+                android.preference.PreferenceManager.getDefaultSharedPreferences(LocalPlayerXR.this).edit()
+                        .putInt(PreferenceConfiguration.VR_CINEMA_SEAT_PRESET_PREF_STRING, seat)
+                        .apply();
+                postToPaletteWorker(() -> {
+                    if (palette != null) {
+                        palette.syncExternalSeatPreset(seat);
+                        XrRenderer xr = renderer;
+                        if (xr != null) redrawPaletteOnWorker(xr);
+                    }
+                });
+                return new RemoteActionResult(true, "seat=" + seat);
+            }
+            if (command instanceof PhoneRemoteCommand.SetEnvironment) {
+                String env = ((PhoneRemoteCommand.SetEnvironment) command).getEnv();
+                postToPaletteWorker(() -> {
+                    XrRenderer r = renderer;
+                    if (r == null || globalPaletteStore == null) return;
+                    int cell;
+                    boolean dim = false;
+                    PaletteEnvironment palEnv;
+                    int roomEnvId = palette != null
+                            ? palette.getGlobal().getRoomEnvId()
+                            : PreferenceConfiguration.VR_ENV_GRAND_CINEMA;
+                    if ("PASSTHROUGH".equals(env)) {
+                        cell = XrShared.ENV_CELL_PASSTHROUGH;
+                        palEnv = PaletteEnvironment.PASSTHROUGH;
+                    } else if ("DIM".equals(env)) {
+                        cell = XrShared.ENV_CELL_PASSTHROUGH;
+                        dim = true;
+                        palEnv = PaletteEnvironment.DIM;
+                    } else if ("STARLAKE".equals(env)) {
+                        cell = XrShared.ENV_CELL_MOONLIT_LAKE;
+                        palEnv = PaletteEnvironment.THEATER;
+                        roomEnvId = PreferenceConfiguration.VR_ENV_MOONLIT_LAKE;
+                    } else if ("SYNTHWAVE".equals(env)) {
+                        cell = XrShared.ENV_CELL_SYNTHWAVE;
+                        palEnv = PaletteEnvironment.THEATER;
+                        roomEnvId = PreferenceConfiguration.VR_ENV_SYNTHWAVE;
+                    } else if ("VOID".equals(env)) {
+                        cell = XrShared.ENV_CELL_VOID;
+                        palEnv = PaletteEnvironment.VOID;
+                    } else if ("GIANT".equals(env)) {
+                        cell = XrShared.ENV_CELL_GRAND_CINEMA;
+                        palEnv = PaletteEnvironment.THEATER;
+                        roomEnvId = PreferenceConfiguration.VR_ENV_GRAND_CINEMA;
+                    } else {
+                        cell = XrShared.ENV_CELL_HOME_THEATER;
+                        palEnv = PaletteEnvironment.THEATER;
+                        roomEnvId = PreferenceConfiguration.VR_ENV_HOME_THEATER;
+                    }
+                    r.setLocalEnvironment(cell, dim);
+                    if ("GIANT".equals(env)) {
+                        r.setLocalScreenDimensions(72f, 3.5f, 0.35f);
+                    }
+                    if (palette != null) {
+                        palette.applyRemoteEnvironment(palEnv, roomEnvId);
+                        PaletteStore.saveGlobal(globalPaletteStore, palette.getGlobal());
+                        syncDanmakuContextOnWorker();
+                        redrawPaletteOnWorker(r);
+                    }
+                });
+                return new RemoteActionResult(true, "env=" + env);
+            }
+            if (command instanceof PhoneRemoteCommand.SetStereoMode) {
+                String mode = ((PhoneRemoteCommand.SetStereoMode) command).getMode();
+                postToPaletteWorker(() -> {
+                    XrRenderer r = renderer;
+                    if (r == null) return;
+                    if (isOffloadActiveOrFraming()) {
+                        // Remote GPU streams pre-warped Full-SBS: never clobber to AUTO/OU.
+                        applyPaletteStereoOnWorker(r);
+                        if ("OFF".equals(mode) || "OU".equals(mode)) {
+                            main.post(() -> notice("远程串流固定 SBS 立体", "请先切回本地推理再改 2D/OU"));
+                        }
+                        return;
+                    }
+                    if (palette != null && palette.getImmersiveActive()) {
+                        applyPaletteStereoOnWorker(r);
+                        return;
+                    }
+                    if ("OFF".equals(mode)) {
+                        r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO);
+                        r.setStereoStrength(false, 0f, 0f, 0f);
+                    } else if ("SBS".equals(mode)) {
+                        activeSourceFormatUi = StereoSourceFormat.SBS;
+                        r.setStereoSourceFormat(XrShared.STEREO_SRC_SBS);
+                    } else if ("OU".equals(mode)) {
+                        activeSourceFormatUi = StereoSourceFormat.OU;
+                        r.setStereoSourceFormat(XrShared.STEREO_SRC_OU);
+                    } else {
+                        activeSourceFormatUi = StereoSourceFormat.AUTO;
+                        applyPaletteStereoOnWorker(r);
+                    }
+                });
+                return new RemoteActionResult(true, "stereo=" + mode);
+            }
+            if (command instanceof PhoneRemoteCommand.AdjustBtDelay) {
+                long delta = ((PhoneRemoteCommand.AdjustBtDelay) command).getDeltaMs();
+                if (bluetoothLatencyStore != null) {
+                    BluetoothLatencyStore.ActiveAudioLatency updated =
+                            bluetoothLatencyStore.adjustCurrentLagMs(delta);
+                    applyBluetoothAudioLagMs(updated.getLagMs());
+                    notice("蓝牙口型延迟 " + updated.getLagMs() + " ms", updated.getDevice().getDisplayName());
+                    return new RemoteActionResult(true, updated.getLagMs() + " ms");
+                }
+                return new RemoteActionResult(false, "audio latency store unavailable");
+            }
+            if (command instanceof PhoneRemoteCommand.Recenter) {
+                XrRenderer r = renderer;
+                if (r != null) {
+                    activeSeatPresetUi = XrRenderer.SEAT_PRESET_CENTER;
+                    r.setCinemaSeatPreset(XrRenderer.SEAT_PRESET_CENTER);
+                    r.setCeilingLyingLock(false);
+                    r.setLocalScreenDimensions(44f, 3.0f, 0f);
+                    r.recenterScreen();
+                }
+                postToPaletteWorker(() -> {
+                    if (palette != null) palette.resetSurroundToAuto();
+                });
+                return new RemoteActionResult(true, "recentered");
+            }
+            if (command instanceof PhoneRemoteCommand.SetCeilingLock) {
+                boolean locked = ((PhoneRemoteCommand.SetCeilingLock) command).getLocked();
+                XrRenderer r = renderer;
+                if (r != null) r.setCeilingLyingLock(locked);
+                return new RemoteActionResult(true, "ceiling_lock=" + locked);
+            }
+            if (command instanceof PhoneRemoteCommand.EpisodeNext) {
+                PlaybackQueueItem next = episodeQueue.advanceToNext();
+                if (next == null) return new RemoteActionResult(false, "已经是最后一集");
+                main.post(() -> switchToQueueItem(next));
+                return new RemoteActionResult(true, next.getTitle());
+            }
+            if (command instanceof PhoneRemoteCommand.EpisodePrev) {
+                PlaybackQueueItem prev = episodeQueue.stepPrevious();
+                if (prev == null) return new RemoteActionResult(false, "已经是第一集");
+                main.post(() -> switchToQueueItem(prev));
+                return new RemoteActionResult(true, prev.getTitle());
+            }
+            if (command instanceof PhoneRemoteCommand.EpisodeSelect) {
+                PlaybackQueueItem sel = episodeQueue.selectIndex(((PhoneRemoteCommand.EpisodeSelect) command).getIndex());
+                if (sel == null) return new RemoteActionResult(false, "无效集数");
+                main.post(() -> switchToQueueItem(sel));
+                return new RemoteActionResult(true, sel.getTitle());
+            }
+            if (command instanceof PhoneRemoteCommand.SkipIntro) {
+                long cur = effectivePositionMs();
+                Long target = episodeQueue.triggerManualIntroSkip(cur);
+                long seekToMs = target != null ? target : (cur + 85_000L);
+                main.post(() -> {
+                    castSeek(seekToMs);
+                    notice("已跳过片头", null);
+                });
+                return new RemoteActionResult(true, "skipped");
+            }
+            if (command instanceof PhoneRemoteCommand.SelectSubtitleTrack) {
+                String tid = ((PhoneRemoteCommand.SelectSubtitleTrack) command).getTrackId();
+                SubtitleSessionManager sm = subtitleManager;
+                if (sm != null) {
+                    boolean isExt = tid != null && (tid.startsWith("sidecar|") || tid.startsWith("xunlei|") || tid.startsWith("remote|"));
+                    sm.selectTrack(tid, isExt, false);
+                }
+                return new RemoteActionResult(true, "subtitle");
+            }
+            if (command instanceof PhoneRemoteCommand.SelectAudioTrack) {
+                String aid = ((PhoneRemoteCommand.SelectAudioTrack) command).getTrackId();
+                if (activeOffloadSessionId != null && !activeOffloadSessionId.isEmpty()) {
+                    postToPaletteWorker(() -> {
+                        PaletteController pc = palette;
+                        if (pc == null) return;
+                        for (PaletteAudioTrack t : pc.getAudioTracks()) {
+                            if (t.getId().equals(aid) && !t.isUnsupported()) {
+                                int nextIdx = resolveOffloadAudioTrackIndex(t, pc.getAudioTracks());
+                                long resumePos = Math.max(0L, effectivePositionMs());
+                                startOrRestartOffloadSessionOnWorker(
+                                        activeRenderEngine, activeOffloadHost, activeOffloadCodec, nextIdx,
+                                        resumePos, t.getLabel());
+                                break;
+                            }
+                        }
+                    });
+                    return new RemoteActionResult(true, "audio");
+                }
+                main.post(() -> {
+                    PaletteController pc = palette;
+                    if (pc == null) return;
+                    for (PaletteAudioTrack t : pc.getAudioTracks()) {
+                        if (t.getId().equals(aid) && !t.isUnsupported()) {
+                            DefaultTrackSelector ts = trackSelector;
+                            if (ts != null && t.getGroupIndex() >= 0 && t.getGroupIndex() < latestTracks.getGroups().size()) {
+                                Tracks.Group g = latestTracks.getGroups().get(t.getGroupIndex());
+                                if (t.getTrackIndex() >= 0 && t.getTrackIndex() < g.length) {
+                                    ts.setParameters(ts.buildUponParameters()
+                                            .setOverrideForType(new TrackSelectionOverride(
+                                                    g.getMediaTrackGroup(), t.getTrackIndex())));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+                return new RemoteActionResult(true, "audio");
+            }
+            if (command instanceof PhoneRemoteCommand.SelectQuality) {
+                final String qid = ((PhoneRemoteCommand.SelectQuality) command).getQualityId();
+                PluginQualitySwitcher<PreparedQualitySwitch> qs = qualitySwitcher;
+                if (qs == null) {
+                    return new RemoteActionResult(false, "当前片源不支持多清晰度切换");
+                }
+                main.post(() -> {
+                    PluginQualitySwitcher<PreparedQualitySwitch> curQs = qualitySwitcher;
+                    if (curQs != null) {
+                        curQs.request(qid);
+                    }
+                });
+                return new RemoteActionResult(true, "已请求切换清晰度：" + resolveQualityLabelById(qid));
+            }
+            if (command instanceof PhoneRemoteCommand.SetAspectRatio) {
+                ScreenAspectMode mode = ScreenAspectMode.fromWireId(
+                        ((PhoneRemoteCommand.SetAspectRatio) command).getMode());
+                applyAspectRatioMode(mode);
+                String modeLabel = mode == ScreenAspectMode.AUTO ? "自适应" : mode.getWireId();
+                notice("画面比例：" + modeLabel, null);
+                return new RemoteActionResult(true, "aspect=" + mode.getWireId());
+            }
+            if (command instanceof PhoneRemoteCommand.SetSingleLoop) {
+                boolean enabled = ((PhoneRemoteCommand.SetSingleLoop) command).getEnabled();
+                applySingleLoop(enabled);
+                notice(enabled ? "已开启单集循环" : "已切回列表连播", null);
+                return new RemoteActionResult(true, enabled ? "单集循环" : "列表连播");
+            }
+            return new RemoteActionResult(false, "unsupported command");
+        }
+
+        @Override
+        public RemoteActionResult onPush(PhonePushPayload payload) {
+            if (payload instanceof PhonePushPayload.DirectStream) {
+                PhonePushPayload.DirectStream ds = (PhonePushPayload.DirectStream) payload;
+                if (!PrivacyLaunchGate.isPlaybackAllowedNow(
+                        LocalPlayerXR.this, null, null, ds.getTarget().getStreamUri())) {
+                    return new RemoteActionResult(false, "未找到指定播放源");
+                }
+                for (com.limelight.local.strm.StrmTarget entry : ds.getPlaylist()) {
+                    if (!PrivacyLaunchGate.isPlaybackAllowedNow(
+                            LocalPlayerXR.this, null, null, entry.getStreamUri())) {
+                        return new RemoteActionResult(false, "未找到指定播放源");
+                    }
+                }
+                Intent pushIntent = new Intent(LocalPlayerXR.this, LocalPlayerXR.class)
+                        .setData(Uri.parse(ds.getTarget().getStreamUri()))
+                        .putExtra(EXTRA_TITLE, ds.getTarget().getTitle() != null
+                                ? ds.getTarget().getTitle()
+                                : ds.getTarget().getStreamUri().substring(ds.getTarget().getStreamUri().lastIndexOf('/') + 1));
+                if (ds.getTarget().getMimeType() != null) {
+                    pushIntent.putExtra(EXTRA_MIME, ds.getTarget().getMimeType());
+                }
+                if (!ds.getTarget().getRequestHeaders().isEmpty()) {
+                    Bundle hb = new Bundle();
+                    for (Map.Entry<String, String> e : ds.getTarget().getRequestHeaders().entrySet()) {
+                        hb.putString(e.getKey(), e.getValue());
+                    }
+                    pushIntent.putExtra(EXTRA_HEADERS, hb);
+                }
+                if (ds.getPlaylist().size() > 1) {
+                    ArrayList<String> uris = new ArrayList<>();
+                    ArrayList<String> titles = new ArrayList<>();
+                    for (com.limelight.local.strm.StrmTarget item : ds.getPlaylist()) {
+                        uris.add(item.getStreamUri());
+                        titles.add(item.getTitle() != null ? item.getTitle() : item.getStreamUri());
+                    }
+                    pushIntent.putStringArrayListExtra(EXTRA_QUEUE_URIS, uris);
+                    pushIntent.putStringArrayListExtra(EXTRA_QUEUE_TITLES, titles);
+                    pushIntent.putExtra(EXTRA_QUEUE_INDEX, 0);
+                }
+                main.post(() -> onNewIntent(pushIntent));
+                return new RemoteActionResult(true, "已在当前影厅切播");
+            }
+            return new RemoteActionResult(false, "请从片库页推送 B 站 BV 号以自动路由至插件");
+        }
+
+        @Override
+        public RemoteActionResult onUploadSubtitle(String filename, byte[] content) {
+            if (!isCurrentPlaybackAllowedForRemote()) {
+                return new RemoteActionResult(false, "不可用");
+            }
+            SubtitleSessionManager sm = subtitleManager;
+            if (sm == null) {
+                return new RemoteActionResult(false, "字幕引擎未就绪");
+            }
+            boolean ok = sm.injectUploadedSubtitle(filename, content);
+            if (ok) {
+                notice("已加载手机上传字幕", filename);
+            }
+            return new RemoteActionResult(ok, ok ? "字幕已生效" : "字幕格式解析失败");
+        }
+
+        @Override
+        public void onLiveSettingsSynced(RemoteSettingsSyncPayload payload) {
+            if (!isCurrentPlaybackAllowedForRemote()) {
+                return;
+            }
+            postToPaletteWorker(() -> {
+                XrRenderer r = renderer;
+                GlobalPaletteSettings g = payload.getGlobal();
+                String prevEngine = palette != null ? palette.getGlobal().getRenderEngine() : activeRenderEngine;
+                String prevHost = palette != null ? palette.getGlobal().getOffloadHost() : activeOffloadHost;
+                if (palette != null) {
+                    palette.applyExternalGlobalSettings(g);
+                    Long subOffsetMs = payload.getSubtitleOffsetMs();
+                    if (subOffsetMs != null) {
+                        palette.applyExternalSubtitleOffsetMs(subOffsetMs);
+                        if (videoPaletteStore != null && currentVideoKey != null) {
+                            PaletteStore.saveVideoOverrides(videoPaletteStore, currentVideoKey, palette.getVideo());
+                        }
+                    }
+                }
+                if (r != null) {
+                    boolean immersive = palette != null && palette.getImmersiveActive();
+                    r.setStereoIpdOffsetMm(payload.getIpdOffsetMm());
+                    r.setLocalLighting(payload.getAmbilight(), payload.getAmbilightLevel(), payload.getRoomLight());
+                    if (!immersive) {
+                        float nominalWidthM = palette != null ? palette.getScreenNominalWidthM() : 0f;
+                        r.setLocalScreenDimensions(
+                                g.getScreenFovDeg(), g.getScreenDistM(), g.getScreenCurvaturePct() / 100f,
+                                nominalWidthM);
+                    }
+                    int envCell;
+                    int eid = payload.getEnvironmentId();
+                    if (eid == PreferenceConfiguration.VR_ENV_PASSTHROUGH) {
+                        envCell = XrShared.ENV_CELL_PASSTHROUGH;
+                    } else if (eid == PreferenceConfiguration.VR_ENV_VOID) {
+                        envCell = XrShared.ENV_CELL_VOID;
+                    } else if (eid == PreferenceConfiguration.VR_ENV_HOME_THEATER) {
+                        envCell = XrShared.ENV_CELL_HOME_THEATER;
+                    } else if (eid == PreferenceConfiguration.VR_ENV_MOONLIT_LAKE) {
+                        envCell = XrShared.ENV_CELL_MOONLIT_LAKE;
+                    } else if (eid == PreferenceConfiguration.VR_ENV_SYNTHWAVE) {
+                        envCell = XrShared.ENV_CELL_SYNTHWAVE;
+                    } else {
+                        envCell = XrShared.ENV_CELL_GRAND_CINEMA;
+                    }
+                    r.setLocalEnvironment(envCell, payload.getPassthroughDim());
+                    activeSeatPresetUi = payload.getSeatPreset();
+                    r.setCinemaSeatPreset(payload.getSeatPreset());
+                    r.setCeilingLyingLock(payload.getSeatPreset() == XrRenderer.SEAT_PRESET_RECLINE);
+
+                    if (isOffloadActiveOrFraming() || immersive) {
+                        // Never overwrite active remote 3840x1080 SBS stream or VR180/360 immersive mode
+                        // with flat STEREO_SRC_* overrides.
+                        applyPaletteStereoOnWorker(r);
+                    } else {
+                        String sf = payload.getStereoFormat();
+                        if ("OFF".equals(sf)) {
+                            r.setStereoSourceFormat(XrShared.STEREO_SRC_AUTO);
+                            r.setStereoStrength(false, 0f, 0f, 0f);
+                        } else if ("SBS".equals(sf)) {
+                            r.setStereoSourceFormat(XrShared.STEREO_SRC_SBS);
+                        } else if ("OU".equals(sf)) {
+                            r.setStereoSourceFormat(XrShared.STEREO_SRC_OU);
+                        } else {
+                            applyPaletteStereoOnWorker(r);
+                        }
+                    }
+                    boolean engineChanged = !g.getRenderEngine().equals(prevEngine);
+                    boolean hostChanged = !PreferenceConfiguration.normalizeOffloadHost(g.getOffloadHost())
+                            .equals(PreferenceConfiguration.normalizeOffloadHost(prevHost));
+                    activeOffloadToken = g.getOffloadToken().trim();
+                    if (engineChanged) {
+                        if (!RemoteStereoClient.isRemoteEngine(g.getRenderEngine())
+                                || isCurrentSourceEligibleForRemoteOffload()) {
+                            applyRenderEngineChangeOnWorker(g.getRenderEngine(), g.getOffloadHost());
+                        }
+                    } else if (hostChanged && RemoteStereoClient.isRemoteEngine(g.getRenderEngine())
+                            && isCurrentSourceEligibleForRemoteOffload()) {
+                        offloadHevcFallbackUsed = false;
+                        long resumePos = Math.max(0L, effectivePositionMs());
+                        startOrRestartOffloadSessionOnWorker(
+                                g.getRenderEngine(), g.getOffloadHost(), RemoteStereoClient.DEFAULT_CODEC,
+                                activeOffloadAudioTrackIndex, resumePos, "切换远程主机");
+                    } else if (isCurrentSourceEligibleForRemoteOffload()) {
+                        pushOffloadParamsThrottledOnWorker(true);
+                    }
+                    syncDanmakuContextOnWorker();
+                    syncSubtitleContextOnWorker();
+                    redrawPaletteOnWorker(r);
+                }
+                Long btDelay = payload.getBtDelayMs();
+                if (btDelay != null) {
+                    applyBluetoothAudioLagMs(btDelay);
+                }
+            });
+        }
+    };
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        offloadReqGen.incrementAndGet();
+        offloadParamConflater.close();
+        final ActiveOffloadSession detached = offloadSessionTracker.detachActive();
+        final String stopSid = detached != null ? detached.getSessionId() : activeOffloadSessionId;
+        final String stopHost = detached != null ? detached.getHost() : activeOffloadHost;
+        final String stopToken = detached != null ? detached.getAuthToken() : activeOffloadToken;
+        final long stopGen = detached != null ? detached.getGeneration() : activeOffloadServerGeneration;
+        final long finalPos = effectivePositionMs();
+        final long finalDur = effectiveDurationMs();
+        activeOffloadSessionId = null;
+        activeOffloadMediaId = null;
+        monotonicOffloadMaxRawMs = 0L;
+        activeOffloadServerGeneration = 0L;
+        offloadBaseStartMs = 0L;
+        offloadSourceDurationMs = 0L;
+        offloadSeekInFlight = false;
+        if (stopSid != null && !stopSid.isEmpty()) {
+            new Thread(() -> RemoteStereoClient.stopSession(stopHost, stopSid, stopToken, stopGen),
+                    "dreama-remote-stereo-destroy").start();
+        }
+        offloadControlExecutor.shutdownNow();
+        PhoneRemoteBridge.releasePlayer(phoneRemoteHandler);
+        closeQuietly(privacyWatchHandle);
+        privacyWatchHandle = null;
+        closeQuietly(bluetoothMonitorHandle);
+        bluetoothMonitorHandle = null;
         LibraryScanner.releasePlaybackHold(libraryPlaybackToken);
         XrRenderer r;
         synchronized (life) {
@@ -4424,7 +7497,7 @@ public class LocalPlayerXR extends Activity
         main.removeCallbacksAndMessages(null);
 
         ExoPlayer p = player;
-        long pos = position(), dur = duration();
+        long pos = finalPos, dur = finalDur;
         if (qualitySwitcher != null) {
             qualitySwitcher.release();
             qualitySwitcher = null;
@@ -4462,8 +7535,6 @@ public class LocalPlayerXR extends Activity
             r.prepareForStop();
             r.cleanup();
         }
-        // A dock redraw the render thread posted after the queue was emptied above, before it
-        // stopped (drawDock would find the activity destroyed and do nothing in any case)
         main.removeCallbacks(dockRedrawTask);
 
         // Close and clear danmaku & subtitle managers and their bridges so nothing holds XrRenderer
@@ -4513,7 +7584,7 @@ public class LocalPlayerXR extends Activity
             palette = null;
         }
 
-        // Now renderThread and paletteThread are stopped; safe to release & drop TransportBar
+        // Now renderThread and paletteThread are stopped; safe to release & drop TransportBar & TransportDock
         TransportBar b = bar;
         bar = null;
         if (b != null) {

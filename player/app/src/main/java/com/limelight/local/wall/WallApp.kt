@@ -30,6 +30,7 @@ import com.limelight.local.library.LibraryFilterSpec
 import com.limelight.local.library.LibraryTab
 import com.limelight.local.media.FilterSelection
 import com.limelight.local.media.Item
+import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.ReachabilityProbe
@@ -47,6 +48,8 @@ import com.limelight.local.privacy.PrivacySnapshot
 import com.limelight.local.privacy.SourcePrivacy
 import com.limelight.local.stream.AndroidStringLookup
 import com.limelight.local.stream.RetryAction
+import com.limelight.local.remote.RemoteConsoleDiscovery
+import com.limelight.local.remote.RemoteOpenTarget
 import com.limelight.local.stream.StreamFlowState
 import com.limelight.local.stream.StreamingComputer
 import com.limelight.local.stream.StringLookup
@@ -62,6 +65,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
+private val EMPTY_REMOTE_TARGET_FLOW: StateFlow<RemoteOpenTarget?> = MutableStateFlow(null)
+
 /** What the wall needs from the Activity: everything that leaves Compose. */
 interface WallActions {
     val hostActivity: Activity
@@ -72,10 +77,7 @@ interface WallActions {
         parentId: String? = null,
         queueItems: List<Pair<String, PlaybackInfo>> = emptyList(),
         queueIndex: Int = 0,
-    ) {
-        launchPlayer(info, sourceId, itemId, parentId)
-    }
-    fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String? = null)
+    )
     fun launchPluginPlayer(
         instanceId: String,
         sourceId: String,
@@ -106,6 +108,10 @@ interface WallActions {
     /** Starts a player intent that waited for the 隐私密码, as the app's own. */
     fun startPendingPlayback(pending: android.os.Bundle) {}
     fun consumePendingPlayback() {}
+    val pendingRemoteTarget: StateFlow<RemoteOpenTarget?>
+        get() = EMPTY_REMOTE_TARGET_FLOW
+    fun consumePendingRemoteTarget() {}
+    fun remoteConsoleDiscovery(): RemoteConsoleDiscovery = RemoteConsoleDiscovery(running = false)
 }
 
 /** Pending structured search launch payload (detail chip jump or source quick search). */
@@ -182,6 +188,8 @@ class WallNav(
     var webDavSheet by mutableStateOf<String?>(null)
         private set
     var pluginLogsSheet by mutableStateOf<Pair<String, String>?>(null)
+        private set
+    var remoteConsoleSheetOpen by mutableStateOf(false)
         private set
     var refreshSignal by mutableIntStateOf(0)
         private set
@@ -334,6 +342,16 @@ class WallNav(
         val v = pendingSearchLaunch
         pendingSearchLaunch = null
         return v
+    }
+
+    fun remoteConsoleDiscovery(): RemoteConsoleDiscovery = actions.remoteConsoleDiscovery()
+
+    fun openRemoteConsole() {
+        remoteConsoleSheetOpen = true
+    }
+
+    fun closeRemoteConsole() {
+        remoteConsoleSheetOpen = false
     }
 
     fun openSettingsMetadata() {
@@ -678,7 +696,8 @@ class WallNav(
      */
     fun onPrivacyChanged(privacy: PrivacySnapshot, dropped: Set<String>, closed: Set<String>) {
         if (dropped.isEmpty() && closed.isEmpty()) return
-        if (privacy.isLockedNow(WebDavSource.ID) || privacy.isResetPending(WebDavSource.ID)) webDavSheet = null
+        val anyWebDavClosed = closed.any { it == WebDavSource.ID || it.startsWith("webdav") }
+        if (anyWebDavClosed) webDavSheet = null
         // The logs sheet is per plugin and can name what an instance of it holds
         if (closed.any { it.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX) }) pluginLogsSheet = null
         privacyPrompt?.let { prompt ->
@@ -727,6 +746,7 @@ class WallNav(
     fun onRelocked() {
         webDavSheet = null
         pluginLogsSheet = null
+        remoteConsoleSheetOpen = false
         fixMatchUndoToast = null
         privacyPrompt = null
         model.searchAggregator.resetToIdle()
@@ -736,7 +756,7 @@ class WallNav(
     /** After 忘记密码: the pages of the sources it removed go. */
     fun onSourcesRemoved(sourceIds: Set<String>) {
         if (sourceIds.isEmpty()) return
-        if (WebDavSource.ID in sourceIds) webDavSheet = null
+        if (sourceIds.any { it == WebDavSource.ID || it.startsWith("webdav") }) webDavSheet = null
         dropPages { page -> page == Page.Search || privacySourceIdsOf(page).any { it in sourceIds } }
     }
 
@@ -761,6 +781,10 @@ class WallNav(
     fun back(): Boolean {
         if (privacyPrompt != null) {
             closePrivacyPrompt()
+            return true
+        }
+        if (remoteConsoleSheetOpen) {
+            remoteConsoleSheetOpen = false
             return true
         }
         if (pluginLogsSheet != null) {
@@ -1030,6 +1054,60 @@ fun WallApp(
         }
     }
 
+    val remoteTarget by actions.pendingRemoteTarget.collectAsState()
+    LaunchedEffect(remoteTarget) {
+        val target = remoteTarget ?: return@LaunchedEffect
+        actions.consumePendingRemoteTarget()
+        when (target) {
+            is RemoteOpenTarget.LibraryTitle -> nav.openLibraryTitle(target.titleKey)
+            is RemoteOpenTarget.SourceItemDetail -> {
+                val src = model.source(target.sourceId)
+                if (src != null) {
+                    nav.detail(
+                        src,
+                        Item(
+                            id = target.itemId,
+                            kind = ItemKind.MOVIE,
+                            title = target.title.orEmpty(),
+                        ),
+                    )
+                }
+            }
+            is RemoteOpenTarget.SourceBrowse -> {
+                nav.open(
+                    Page.Grid(
+                        sourceId = target.sourceId,
+                        categoryId = target.categoryId,
+                        title = target.title?.takeIf { it.isNotBlank() }
+                            ?: model.sourceDisplayName(target.sourceId),
+                        count = null,
+                        initialQuery = target.query,
+                        initialSort = target.sort,
+                        initialSelections = target.filters,
+                    ),
+                )
+            }
+            is RemoteOpenTarget.GlobalSearch -> {
+                nav.openSearchWith(
+                    query = target.query,
+                    targetSourceId = target.targetSourceId,
+                    sort = target.sort,
+                    filters = target.filters,
+                )
+            }
+            is RemoteOpenTarget.PlaySourceItem -> {
+                nav.playLibraryFile(
+                    sourceId = target.sourceId,
+                    itemId = target.itemId,
+                    fallbackTitle = target.title,
+                    startMs = target.startMs,
+                    parentId = target.parentId,
+                    siblingQueue = target.siblingQueue,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(model) {
         var previousVersions: Map<String, Long> = emptyMap()
         model.sourceConfigVersions.collect { versions ->
@@ -1087,7 +1165,8 @@ fun WallApp(
     val flowState by model.streaming.flow.collectAsState()
     BackHandler(
         enabled = nav.stack.size > 1 || nav.top != Page.Tabs(Tab.Home) || nav.privacyPrompt != null ||
-            nav.webDavSheet != null || nav.pluginLogsSheet != null || flowState !is StreamFlowState.Idle,
+            nav.webDavSheet != null || nav.pluginLogsSheet != null ||
+            nav.remoteConsoleSheetOpen || flowState !is StreamFlowState.Idle,
     ) {
         nav.back()
     }
@@ -1134,6 +1213,12 @@ fun WallApp(
                 )
             }
             nav.privacyPrompt?.let { PrivacyPromptHost(model, nav, it) }
+            if (nav.remoteConsoleSheetOpen) {
+                RemoteConsoleQrDialog(
+                    discovery = nav.remoteConsoleDiscovery(),
+                    onDismiss = { nav.closeRemoteConsole() },
+                )
+            }
             nav.fixMatchUndoToast?.let { toast ->
                 FixMatchUndoBanner(
                     toast = toast,

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -412,7 +413,10 @@ fun SmbFormScreen(model: WallModel, nav: WallNav, page: Page.SmbForm) {
             else -> {
                 val guest = fieldValues[SmbFormLogic.KEY_GUEST].equals("true", ignoreCase = true)
                 LazyColumn(
-                    Modifier.offset(64.dp, 120.dp).width(920.dp).height(572.dp),
+                    Modifier
+                        .fillMaxHeight()
+                        .padding(start = 64.dp, top = 120.dp, bottom = 24.dp)
+                        .width(920.dp),
                     contentPadding = PaddingValues(bottom = 48.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
@@ -568,7 +572,9 @@ private fun SmbSharePicker(
         errorText?.let { err -> Box(Modifier.padding(top = 16.dp)) { Notice(err, danger = true) } }
     }
     LazyColumn(
-        Modifier.offset(40.dp, 220.dp).width(1200.dp).height(480.dp),
+        Modifier
+            .fillMaxSize()
+            .padding(start = 40.dp, end = 40.dp, top = 220.dp),
         contentPadding = PaddingValues(bottom = 48.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

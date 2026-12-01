@@ -193,7 +193,7 @@ static int initEgl(XrCtx* ctx) {
 
 // Room for every extension this renderer knows how to ask for, with a little
 // to spare
-#define MAX_ENABLED_EXTS 20
+#define MAX_ENABLED_EXTS 28
 
 // Adds an extension to the list handed to xrCreateInstance, within the list's
 // own bound rather than past it
@@ -326,6 +326,9 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
         if (!strcmp(exts[i].extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) ctx->perfSettingsSupported = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME)) ctx->colorScaleSupported = 1;
         if (!strcmp(exts[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME)) ctx->convertTimespecSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME)) ctx->fbPassthroughSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_FB_FOVEATION_EXTENSION_NAME)) ctx->fbFoveationSupported = 1;
+        if (!strcmp(exts[i].extensionName, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME)) ctx->fbSwapchainUpdateStateSupported = 1;
     }
     free(exts);
 
@@ -405,6 +408,18 @@ static int initXrInstance(JNIEnv* env, XrCtx* ctx, jobject appContext) {
     }
     if (ctx->convertTimespecSupported) {
         enableExt(enabledExts, &enabledCount, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    }
+    if (ctx->fbPassthroughSupported) {
+        enableExt(enabledExts, &enabledCount, XR_FB_PASSTHROUGH_EXTENSION_NAME);
+    }
+    if (ctx->fbFoveationSupported && ctx->fbSwapchainUpdateStateSupported) {
+        enableExt(enabledExts, &enabledCount, XR_FB_FOVEATION_EXTENSION_NAME);
+        enableExt(enabledExts, &enabledCount, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
+        enableExt(enabledExts, &enabledCount, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+        enableExt(enabledExts, &enabledCount, XR_FB_SWAPCHAIN_UPDATE_STATE_OPENGL_ES_EXTENSION_NAME);
+    }
+    else {
+        ctx->fbFoveationSupported = 0;
     }
     if (startFailKnob("instance")) {
         enableExt(enabledExts, &enabledCount, "XR_MOONLIGHT_no_such_extension");
@@ -628,10 +643,129 @@ static int initXrSession(XrCtx* ctx) {
         ctx->stageSpace = XR_NULL_HANDLE;
     }
 
+    if (ctx->fbPassthroughSupported) {
+        xrGetInstanceProcAddr(ctx->instance, "xrCreatePassthroughFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnCreatePassthroughFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrDestroyPassthroughFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnDestroyPassthroughFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrPassthroughStartFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnPassthroughStartFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrPassthroughPauseFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnPassthroughPauseFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrCreatePassthroughLayerFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnCreatePassthroughLayerFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrDestroyPassthroughLayerFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnDestroyPassthroughLayerFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrPassthroughLayerPauseFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnPassthroughLayerPauseFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrPassthroughLayerResumeFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnPassthroughLayerResumeFB);
+        if (ctx->pfnCreatePassthroughFB && ctx->pfnDestroyPassthroughFB
+                && ctx->pfnPassthroughStartFB && ctx->pfnPassthroughPauseFB
+                && ctx->pfnCreatePassthroughLayerFB && ctx->pfnDestroyPassthroughLayerFB
+                && ctx->pfnPassthroughLayerPauseFB && ctx->pfnPassthroughLayerResumeFB) {
+            XrPassthroughCreateInfoFB ptInfo = { XR_TYPE_PASSTHROUGH_CREATE_INFO_FB };
+            ptInfo.flags = 0;
+            if (checkXr(ctx->pfnCreatePassthroughFB(ctx->session, &ptInfo, &ctx->fbPassthrough),
+                        "xrCreatePassthroughFB")) {
+                XrPassthroughLayerCreateInfoFB layerInfo = { XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB };
+                layerInfo.passthrough = ctx->fbPassthrough;
+                layerInfo.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+                layerInfo.flags = 0;
+                if (checkXr(ctx->pfnCreatePassthroughLayerFB(ctx->session, &layerInfo,
+                                                             &ctx->fbPassthroughLayer),
+                            "xrCreatePassthroughLayerFB")) {
+                    LOGEV("XR_FB_passthrough initialized (paused until passthrough active)");
+                }
+                else {
+                    ctx->pfnDestroyPassthroughFB(ctx->fbPassthrough);
+                    ctx->fbPassthrough = XR_NULL_HANDLE;
+                    ctx->fbPassthroughSupported = 0;
+                }
+            }
+            else {
+                ctx->fbPassthroughSupported = 0;
+            }
+        }
+        else {
+            ctx->fbPassthroughSupported = 0;
+        }
+    }
+
+    if (ctx->fbFoveationSupported) {
+        xrGetInstanceProcAddr(ctx->instance, "xrCreateFoveationProfileFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnCreateFoveationProfileFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrDestroyFoveationProfileFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnDestroyFoveationProfileFB);
+        xrGetInstanceProcAddr(ctx->instance, "xrUpdateSwapchainFB",
+                              (PFN_xrVoidFunction*)&ctx->pfnUpdateSwapchainFB);
+        if (ctx->pfnCreateFoveationProfileFB && ctx->pfnDestroyFoveationProfileFB
+                && ctx->pfnUpdateSwapchainFB) {
+            XrFoveationLevelProfileCreateInfoFB levelInfo = {
+                XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB
+            };
+            levelInfo.level = XR_FOVEATION_LEVEL_HIGH_FB;
+            levelInfo.verticalOffset = 0.0f;
+            levelInfo.dynamic = XR_FOVEATION_DYNAMIC_DISABLED_FB;
+            XrFoveationProfileCreateInfoFB profInfo = { XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB };
+            profInfo.next = &levelInfo;
+            if (XR_SUCCEEDED(ctx->pfnCreateFoveationProfileFB(ctx->session, &profInfo,
+                                                              &ctx->fbFoveationProfile))) {
+                LOGEV("XR_FB_foveation profile ready (HIGH fixed foveation for rooms)");
+            }
+            else {
+                ctx->fbFoveationSupported = 0;
+            }
+        }
+        else {
+            ctx->fbFoveationSupported = 0;
+        }
+    }
+
     readStartKnobs(ctx);
     startDisplay(ctx);
     startPerfLevels(ctx);
     return 1;
+}
+
+void syncFbPassthroughState(XrCtx* ctx, int wantActive) {
+    if (ctx == NULL || !ctx->fbPassthroughSupported
+            || ctx->fbPassthrough == XR_NULL_HANDLE
+            || ctx->fbPassthroughLayer == XR_NULL_HANDLE) {
+        return;
+    }
+    int target = wantActive ? 1 : 0;
+    if (target == ctx->fbPassthroughActive) {
+        return;
+    }
+    if (target) {
+        if (checkXr(ctx->pfnPassthroughStartFB(ctx->fbPassthrough), "xrPassthroughStartFB")
+                && checkXr(ctx->pfnPassthroughLayerResumeFB(ctx->fbPassthroughLayer),
+                           "xrPassthroughLayerResumeFB")) {
+            ctx->fbPassthroughActive = 1;
+            LOGEV("XR_FB_passthrough resumed");
+        }
+    }
+    else {
+        ctx->pfnPassthroughLayerPauseFB(ctx->fbPassthroughLayer);
+        ctx->pfnPassthroughPauseFB(ctx->fbPassthrough);
+        ctx->fbPassthroughActive = 0;
+        LOGEV("XR_FB_passthrough paused");
+    }
+}
+
+void applyRoomSwapchainFoveation(XrCtx* ctx, XrSwapchain chain) {
+    if (ctx == NULL || !ctx->fbFoveationSupported || chain == XR_NULL_HANDLE
+            || ctx->fbFoveationProfile == XR_NULL_HANDLE
+            || ctx->pfnUpdateSwapchainFB == NULL) {
+        return;
+    }
+    XrSwapchainStateFoveationFB state = { XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
+    state.profile = ctx->fbFoveationProfile;
+    if (XR_SUCCEEDED(ctx->pfnUpdateSwapchainFB(chain,
+                                               (const XrSwapchainStateBaseHeaderFB*)&state))) {
+        LOGEV("applied XR_FB_foveation HIGH to room swapchain");
+    }
 }
 
 static int initSwapchain(XrCtx* ctx) {
@@ -964,6 +1098,18 @@ static void destroyCtxInternal(JNIEnv* env, XrCtx* ctx, int depthStillRunning) {
     destroyArtSwapchain(ctx, &ctx->splashSwapchain, &ctx->splashImages);
     destroyArtSwapchain(ctx, &ctx->toastSwapchain, &ctx->toastImages);
     freeArtSheets(ctx);
+    if (ctx->fbPassthroughLayer != XR_NULL_HANDLE && ctx->pfnDestroyPassthroughLayerFB != NULL) {
+        ctx->pfnDestroyPassthroughLayerFB(ctx->fbPassthroughLayer);
+        ctx->fbPassthroughLayer = XR_NULL_HANDLE;
+    }
+    if (ctx->fbPassthrough != XR_NULL_HANDLE && ctx->pfnDestroyPassthroughFB != NULL) {
+        ctx->pfnDestroyPassthroughFB(ctx->fbPassthrough);
+        ctx->fbPassthrough = XR_NULL_HANDLE;
+    }
+    if (ctx->fbFoveationProfile != XR_NULL_HANDLE && ctx->pfnDestroyFoveationProfileFB != NULL) {
+        ctx->pfnDestroyFoveationProfileFB(ctx->fbFoveationProfile);
+        ctx->fbFoveationProfile = XR_NULL_HANDLE;
+    }
     if (ctx->stageSpace != XR_NULL_HANDLE) {
         xrDestroySpace(ctx->stageSpace);
     }
@@ -1247,6 +1393,9 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->envResTier = envResTier;
     ctx->videoWidth = width;
     ctx->videoHeight = height;
+    atomic_init(&ctx->proxy4kFusionEnabled, 1);
+    atomic_init(&ctx->aspectRatioOverrideMilli, 0);
+    atomic_init(&ctx->apiRecenterRequested, 0);
     atomic_init(&ctx->sourceVideoWidth, width);
     atomic_init(&ctx->sourceVideoHeight, height);
     // The display is asked for a rate to match
@@ -1502,6 +1651,28 @@ Java_com_limelight_binding_video_XrRenderer_nativeInit(JNIEnv* env, jobject thiz
     ctx->ambiCrop[1] = 0.0f;
     ctx->ambiCrop[2] = 1.0f;
     ctx->ambiCrop[3] = 1.0f;
+    atomic_init(&ctx->videoHdrTransfer, XR_VIDEO_TRANSFER_SDR);
+    storeAtomicFloat(&ctx->stereoIpdOffsetMmBits, 0.0f, memory_order_relaxed);
+    atomic_init(&ctx->cinemaSeatPreset, CINEMA_SEAT_CENTER);
+    ctx->roomBuiltSeatPreset = CINEMA_SEAT_CENTER;
+    ctx->roomPlacedSeat = CINEMA_SEAT_CENTER;
+    houseLightsInit(&ctx->houseLights, 1);
+    atomic_init(&ctx->houseLightsPlaying, 1);
+    atomic_init(&ctx->roomDirty, 1);
+    storeAtomicFloat(&ctx->passthroughDimAlphaBits, 0.0f, memory_order_relaxed);
+    ctx->passthroughDimAlpha = 0.0f;
+    atomic_init(&ctx->ceilingLyingLock, 0);
+    imuStillInit(&ctx->imuStill);
+    atomic_init(&ctx->imuStillAutoPausePending, 0);
+    layerSettingsGovInit(&ctx->layerGov);
+    screenGripArbInit(&ctx->gripArb);
+    for (int h = 0; h < HAND_COUNT; h++) {
+        fistTapReset(&ctx->fistTap[h]);
+        oneEuroInit3D(&ctx->oneEuroPinchPos[h], ONE_EURO_DEFAULT_MIN_CUTOFF,
+                      ONE_EURO_DEFAULT_BETA, ONE_EURO_DEFAULT_D_CUTOFF);
+    }
+    oneEuroInit2D(&ctx->oneEuroHit, ONE_EURO_DEFAULT_MIN_CUTOFF,
+                  ONE_EURO_DEFAULT_BETA, ONE_EURO_DEFAULT_D_CUTOFF);
     // No environment logged yet, and cell 0 is a real choice
     ctx->loggedChoice = -1;
     // The whole grid is live until the art arrives with the real count
@@ -1870,6 +2041,106 @@ Java_com_limelight_binding_video_XrRenderer_nativeGetCylinderSupported(JNIEnv* e
                                                                        jlong handle) {
     XrCtx* ctx = (XrCtx*)(intptr_t)handle;
     return (ctx != NULL && ctx->cylinderSupported) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetVideoHdrTransfer(JNIEnv* env, jobject thiz,
+                                                                      jlong handle, jint mode) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    int clamped = (mode == XR_VIDEO_TRANSFER_PQ || mode == XR_VIDEO_TRANSFER_HLG)
+            ? mode : XR_VIDEO_TRANSFER_SDR;
+    atomic_store_explicit(&ctx->videoHdrTransfer, clamped, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSet4kProxyFusion(JNIEnv* env, jobject thiz,
+                                                                   jlong handle,
+                                                                   jboolean enabled) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    atomic_store_explicit(&ctx->proxy4kFusionEnabled, enabled ? 1 : 0, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetAspectRatioOverride(JNIEnv* env, jobject thiz,
+                                                                         jlong handle,
+                                                                         jfloat aspectWOverH) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    int milli = 0;
+    if (isfinite(aspectWOverH) && aspectWOverH >= 0.5f && aspectWOverH <= 4.0f) {
+        milli = (int)(aspectWOverH * 1000.0f + 0.5f);
+    }
+    atomic_store_explicit(&ctx->aspectRatioOverrideMilli, milli, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeRequestRecenter(JNIEnv* env, jobject thiz,
+                                                                  jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    atomic_store_explicit(&ctx->apiRecenterRequested, 1, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetStereoIpdOffsetMm(JNIEnv* env, jobject thiz,
+                                                                       jlong handle,
+                                                                       jfloat offsetMm) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    float v = offsetMm;
+    if (!isfinite(v)) v = 0.0f;
+    if (v < -3.0f) v = -3.0f;
+    if (v > 3.0f) v = 3.0f;
+    storeAtomicFloat(&ctx->stereoIpdOffsetMmBits, v, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetPassthroughDimAlpha(JNIEnv* env, jobject thiz,
+                                                                         jlong handle,
+                                                                         jfloat alpha) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    float a = alpha;
+    if (!isfinite(a) || a < 0.0f) a = 0.0f;
+    if (a > 1.0f) a = 1.0f;
+    storeAtomicFloat(&ctx->passthroughDimAlphaBits, a, memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetCeilingLyingLock(JNIEnv* env, jobject thiz,
+                                                                      jlong handle,
+                                                                      jboolean locked) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    atomic_store_explicit(&ctx->ceilingLyingLock, locked ? 1 : 0, memory_order_relaxed);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativePollImuStillnessAutoPause(JNIEnv* env,
+                                                                            jobject thiz,
+                                                                            jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    int fired = atomic_exchange_explicit(&ctx->imuStillAutoPausePending, 0, memory_order_acq_rel);
+    return fired ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

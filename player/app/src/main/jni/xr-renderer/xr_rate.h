@@ -24,7 +24,7 @@
 // The frame loop's own frame times are judged a window at a time. A rate is
 // only stepped down after this many windows in a row over its period, so one
 // slow moment, a scene cut or a room loading, never costs the session its rate.
-#define RATE_WINDOW_NS 2000000000L
+#define RATE_WINDOW_NS INT64_C(2000000000)
 #define RATE_OVER_WINDOWS 3
 // Windows thrown away after the rate, the 3D or the focus changes: the change
 // itself costs a frame or two, and that is not what is being measured

@@ -128,6 +128,8 @@
 #define DOCK_PLAY_X 24
 #define DOCK_BACK_X 168
 #define DOCK_FWD_X 312
+#define DOCK_EXIT_X 904
+#define DOCK_EXIT_W 96
 // The seek track along the bottom line, and the band round it a press on
 // takes hold of to drag (while Java says the picture can be sought)
 #define DOCK_TRACK_X0 64
@@ -470,7 +472,17 @@
 // and immersive local playback whenever the dock swapchain is available; 0 for PC streaming or
 // when the dock swapchain failed)
 #define IN_PALETTE_DOCK (IN_IMMERSIVE_DOCK + 1)
-#define IN_SLOTS    (IN_PALETTE_DOCK + 1)
+// Ergonomic local playback controls: canvas tap wakes/dismisses HUD, stick Y volume +/-5%,
+// long-hold A / Right-Stick Right 2.0x speed boost, L3 recenter, R3 seat cycle,
+// idle Left-Stick Y 3D depth multiplier (+/-0.1x), idle Left-Stick X episode/chapter step.
+#define IN_LOCAL_WAKE_HUD (IN_PALETTE_DOCK + 1)
+#define IN_LOCAL_VOLUME_DELTA (IN_LOCAL_WAKE_HUD + 1)
+#define IN_LOCAL_SPEED_BOOST (IN_LOCAL_VOLUME_DELTA + 1)
+#define IN_LOCAL_RECENTER (IN_LOCAL_SPEED_BOOST + 1)
+#define IN_LOCAL_CYCLE_SEAT (IN_LOCAL_RECENTER + 1)
+#define IN_LOCAL_DEPTH_STEP (IN_LOCAL_CYCLE_SEAT + 1)
+#define IN_LOCAL_EPISODE_STEP (IN_LOCAL_DEPTH_STEP + 1)
+#define IN_SLOTS    (IN_LOCAL_EPISODE_STEP + 1)
 
 #define STICK_BADGE_TEX_SIZE 256
 #define STICK_BADGE_LIMIT_FAR 1
@@ -561,18 +573,33 @@
 // xr_room.c is built from and the preferences take their defaults from, so a
 // room is retuned in one place. Glow and resizable are 1 or 0. The light level
 // starts at ROOM_LIGHT_DEFAULT in every room.
-#define ROOM_THEATER_BRIGHTNESS 37
+#define ROOM_THEATER_BRIGHTNESS 48
 #define ROOM_THEATER_SCREEN 80
 #define ROOM_THEATER_GLOW 1
 #define ROOM_THEATER_RESIZABLE 1
-#define ROOM_GRAND_CINEMA_BRIGHTNESS 21
+#define ROOM_GRAND_CINEMA_BRIGHTNESS 42
 #define ROOM_GRAND_CINEMA_SCREEN 100
 #define ROOM_GRAND_CINEMA_GLOW 0
-#define ROOM_GRAND_CINEMA_RESIZABLE 0
+#define ROOM_GRAND_CINEMA_RESIZABLE 1
 #define ROOM_SYNTHWAVE_BRIGHTNESS 53
 #define ROOM_SYNTHWAVE_SCREEN 100
 #define ROOM_SYNTHWAVE_GLOW 1
 #define ROOM_SYNTHWAVE_RESIZABLE 1
+#define ROOM_MOONLIT_LAKE_BRIGHTNESS 38
+#define ROOM_MOONLIT_LAKE_SCREEN 100
+#define ROOM_MOONLIT_LAKE_GLOW 0
+#define ROOM_MOONLIT_LAKE_RESIZABLE 1
+
+// Cinema seat presets (matching XrRenderer.SEAT_PRESET_*)
+#define CINEMA_SEAT_PRESET_CENTER 0
+#define CINEMA_SEAT_PRESET_FRONT 1
+#define CINEMA_SEAT_PRESET_BACK 2
+#define CINEMA_SEAT_PRESET_RECLINE 3
+
+// Ingestion HDR transfer modes (matching XrRenderer.VIDEO_TRANSFER_*)
+#define VIDEO_HDR_TRANSFER_SDR 0
+#define VIDEO_HDR_TRANSFER_PQ 1
+#define VIDEO_HDR_TRANSFER_HLG 2
 
 // The picture grade, in the whole units its preferences hold, one set for
 // every room and session. Brightness is hundredths of full scale added after
@@ -620,7 +647,7 @@
 // quad, with the hover and selection marks as separate outline quads so
 // pointing around the grid never costs an upload. One band: a header strip
 // carrying its name, then a row of cells under it.
-#define PICKER_COLS 5
+#define PICKER_COLS 6
 #define PICKER_ROWS 1
 #define PICKER_CELLS (PICKER_COLS * PICKER_ROWS)
 #define PICKER_HEADER_PX 40
@@ -638,7 +665,8 @@
 #define ENV_CELL_HOME_THEATER 2
 #define ENV_CELL_GRAND_CINEMA 3
 #define ENV_CELL_SYNTHWAVE 4
-#define ENV_CELL_COUNT 5
+#define ENV_CELL_MOONLIT_LAKE 5
+#define ENV_CELL_COUNT 6
 
 // The buttons under the bar are all drawn at this size
 #define BUTTON_TEX 128
@@ -770,6 +798,11 @@
 // Steps along that track, so a dragged value lands exactly on one of the
 // tenths of a percent the preference is stored in
 #define COG_SEP_STEPS 15
+// Depth multiplier scale (0.0x..5.0x in 0.1x steps) for remote stereo offload
+// and palette UI; local warp clamps effective separation to COG_SEP_MAX.
+#define DEPTH_MULT_UNIT_SEP 0.005f
+#define DEPTH_MULT_MAX_TENTHS 50
+#define DEPTH_MULT_DEFAULT_TENTHS 10
 
 // Picture tab rows are the four PICTURE_ values in their order, each a track
 // with a tick at the picture as streamed, over the reset button. Live in

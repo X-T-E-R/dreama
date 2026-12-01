@@ -80,8 +80,8 @@ int splashWedges(const Splash* splash, int64_t now);
 // same thing as the one up replaces it at once, being the newer word on it,
 // and one about something else waits until the one up has had NOTICE_MIN_NS.
 // A few can wait their turn; past that the oldest waiting is dropped.
-#define NOTICE_SHOW_NS 4000000000LL
-#define NOTICE_MIN_NS 1500000000LL
+#define NOTICE_SHOW_NS 1250000000LL
+#define NOTICE_MIN_NS 150000000LL
 #define NOTICE_QUEUE 4
 
 typedef struct {

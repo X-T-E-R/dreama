@@ -527,7 +527,7 @@ int initXrInput(XrCtx* ctx) {
          ctx->menuBound ? "bound" : "not bound, so gamepad mode has no Start or switch",
          ctx->hapticBound ? "bound" : "not bound, so gamepad mode has no rumble");
     LOGEV("hand lock: three pinches on one hand, the third within %ld ms of the first, the "
-          "third held back from the host", TRIPLE_PINCH_WINDOW_NS / 1000000L);
+          "third held back from the host", (long)(TRIPLE_PINCH_WINDOW_NS / INT64_C(1000000)));
     return 1;
 }
 
@@ -840,11 +840,35 @@ static void readJoints(XrCtx* ctx, int hand, const FrameXform* xform, const XrPo
     ctx->tipGap[hand] = sqrtf(dx * dx + dy * dy + dz * dz);
     ctx->tipsValid[hand] = 1;
 
-    // Where the pinch happened, which is what a drag follows
-    ctx->pinchPoint[hand].x = (thumb->pose.position.x + index->pose.position.x) * 0.5f;
-    ctx->pinchPoint[hand].y = (thumb->pose.position.y + index->pose.position.y) * 0.5f;
-    ctx->pinchPoint[hand].z = (thumb->pose.position.z + index->pose.position.z) * 0.5f;
+    // Where the pinch happened, stabilized via 1-Euro Filter
+    Vec3 rawPinch = {
+        (thumb->pose.position.x + index->pose.position.x) * 0.5f,
+        (thumb->pose.position.y + index->pose.position.y) * 0.5f,
+        (thumb->pose.position.z + index->pose.position.z) * 0.5f
+    };
+    ctx->pinchPoint[hand] = oneEuroFilter3D(&ctx->oneEuroPinchPos[hand], rawPinch, 1.0f / 72.0f);
     ctx->pinchPointValid[hand] = 1;
+
+    // Dark-room closed-fist index-thumb tap micro-gesture (pause toggle)
+    if (ctx->localMedia && ctx->palmValid[hand]) {
+        const XrHandJointLocationEXT* midTip = &joints[XR_HAND_JOINT_MIDDLE_TIP_EXT];
+        const XrHandJointLocationEXT* ringTip = &joints[XR_HAND_JOINT_RING_TIP_EXT];
+        const XrHandJointLocationEXT* littleTip = &joints[XR_HAND_JOINT_LITTLE_TIP_EXT];
+        int fistJointsOk = (midTip->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
+                && (ringTip->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
+                && (littleTip->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
+        if (fistJointsOk) {
+            Vec3 pp = { palm->pose.position.x, palm->pose.position.y, palm->pose.position.z };
+            Vec3 dm = vecSub((Vec3){ midTip->pose.position.x, midTip->pose.position.y, midTip->pose.position.z }, pp);
+            Vec3 dr = vecSub((Vec3){ ringTip->pose.position.x, ringTip->pose.position.y, ringTip->pose.position.z }, pp);
+            Vec3 dl = vecSub((Vec3){ littleTip->pose.position.x, littleTip->pose.position.y, littleTip->pose.position.z }, pp);
+            if (fistTapStep(&ctx->fistTap[hand], 1,
+                            sqrtf(vecDot(dm, dm)), sqrtf(vecDot(dr, dr)), sqrtf(vecDot(dl, dl)),
+                            ctx->tipGap[hand], nowNs())) {
+                ctx->fistTapPausePending = 1;
+            }
+        }
+    }
 }
 
 // The sliders place the screen, the grab moves it from there. Moving either
@@ -3462,14 +3486,31 @@ static void sendPointer(XrCtx* ctx, InputFrame* f, int hit) {
     if (f->hand != ctx->lastHand || f->now - ctx->lastHitNs > POINTER_RESET_NS) {
         ctx->filterU.valid = 0;
         ctx->filterV.valid = 0;
+        oneEuroReset2D(&ctx->oneEuroHit);
     }
     ctx->lastHand = f->hand;
     ctx->lastHitNs = f->now;
 
-    float u = euroFilter(&ctx->filterU, f->hitU[f->hand], f->dt, ctx->pointerMinCutoff,
-                         ctx->pointerBeta);
-    float v = euroFilter(&ctx->filterV, f->hitV[f->hand], f->dt, ctx->pointerMinCutoff,
-                         ctx->pointerBeta);
+    float u = 0.0f;
+    float v = 0.0f;
+    if (ctx->localMedia) {
+        oneEuroFilter2D(&ctx->oneEuroHit, f->hitU[f->hand], f->hitV[f->hand], f->dt, &u, &v);
+        if (ctx->transportVisible && ctx->videoWidth > 0 && ctx->videoHeight > 0) {
+            float aspect = (float)ctx->videoHeight / (float)ctx->videoWidth;
+            float margin = TRANSPORT_MARGIN_FRAC;
+            float barW = 1.0f - 2.0f * margin;
+            float barH = barW * ((float)TRANSPORT_HEIGHT / (float)TRANSPORT_WIDTH) * aspect;
+            float barBottom = 1.0f - margin * aspect + screenClampTransportYieldVFrac(ctx->transportYieldVFrac);
+            float barTop = barBottom - barH;
+            oneEuroMagneticSnap(u, v, margin, barTop, barW, barH, 0.015f, barH * 0.25f, &u, &v);
+        }
+    }
+    else {
+        u = euroFilter(&ctx->filterU, f->hitU[f->hand], f->dt, ctx->pointerMinCutoff,
+                       ctx->pointerBeta);
+        v = euroFilter(&ctx->filterV, f->hitV[f->hand], f->dt, ctx->pointerMinCutoff,
+                       ctx->pointerBeta);
+    }
     if (ctx->headAimActive) {
         // The head is turning the host's mouse, so a position from the ray
         // would fight it. The ray moves the cursor by how far its point moved
@@ -4546,6 +4587,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     // the head and the system's recentre turns it, so the adjust stands down
     // as it does in a room
     in.inRoom = (roomEffective(ctx) > 0 || immersiveActive(ctx)) ? 1 : 0;
+    in.allowRoomAdjust = (!isRemote && !immersiveActive(ctx)) ? 1 : 0;
 
     int modalOpen = ctx->pickerOpen || ctx->cogOpen || ctx->exitConfirmOpen
             || ctx->reportOpen || ctx->hintOpen;
@@ -4598,6 +4640,7 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
     };
     int lClick = isCtrl[HAND_LEFT] ? actionBool(ctx, ctx->toggleAction, HAND_LEFT) : 0;
     int rClick = isCtrl[HAND_RIGHT] ? actionBool(ctx, ctx->toggleAction, HAND_RIGHT) : 0;
+    in.lStickClick = isRemote ? 0 : lClick;
     paletteGlueMirrorSticks(&ctx->palette, isCtrl,
                             f->stick[HAND_LEFT].x, f->stick[HAND_LEFT].y, lClick,
                             f->stick[HAND_RIGHT].x, f->stick[HAND_RIGHT].y, rClick,
@@ -4621,9 +4664,13 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         in.btnB = ctx->dmZoneOut.consumeB ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_RIGHT);
     }
     if (ctx->profileKind[HAND_LEFT] == PROFILE_CONTROLLER) {
+        in.btnX = isRemote ? 0 : actionBool(ctx, ctx->rightClickAction, HAND_LEFT);
         in.btnY = isRemote ? 0 : actionBool(ctx, ctx->middleClickAction, HAND_LEFT);
         in.btnMenu = actionBool(ctx, ctx->menuAction, HAND_LEFT);
     }
+    in.hudVisible = ctx->transportVisible ? 1 : 0;
+    in.antiMisclickCanvasTap = isRemote ? 0 : 1;
+    in.speedBoostEnabled = isRemote ? 0 : 1;
 
     int aimHand = (f->hand >= 0 && f->hand < SRC_COUNT) ? f->hand : opH;
     Vec3 fwdLocal = { 0.0f, 0.0f, -1.0f };
@@ -4747,7 +4794,16 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         // The distance the stick put it at (the detent's 1.2 m, not the origin's 1.2 m plus
         // however far the head was off it), for as long as the screen stays there
         screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, res.distM);
-        float curve = roomHangsPicture(ctx) ? 0.0f : effectiveCurvature(ctx);
+        float curve = effectiveCurvature(ctx);
+        if (roomEffective(ctx) > 0 && !immersiveActive(ctx)) {
+            ctx->roomScreenUserOverride = 1;
+            if (!roomIsOpenStyle(roomEffective(ctx)) && curve > 0.45f) {
+                curve = 0.45f;
+            }
+        }
+        else if (roomHangsPicture(ctx)) {
+            curve = 0.0f;
+        }
         screenPlacementForLocal(res.fovDeg, res.distM, curve, ctx->cylinderSupported,
                                 &ctx->screenWidth, &ctx->screenRadius);
         f->screenPose = ctx->screenPose;
@@ -4764,13 +4820,113 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         }
     }
 
-    // Grip-on-screen sphere drag (preserves distance from snapshotted viewer head)
-    if (res.sphereDragActive && (ctx->grabMode == GRAB_NONE || ctx->grabMode == GRAB_SPHERE)) {
-        int gh = ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT : HAND_LEFT;
+    int immOn = immersiveActive(ctx);
+    ScreenGripArbIn arbIn;
+    memset(&arbIn, 0, sizeof(arbIn));
+    arbIn.nowNs = f->now;
+    arbIn.gripDown[0] = ctx->grabDown[HAND_LEFT];
+    arbIn.gripDown[1] = ctx->grabDown[HAND_RIGHT];
+    arbIn.aimValid[0] = f->aimValid[HAND_LEFT];
+    arbIn.aimValid[1] = f->aimValid[HAND_RIGHT];
+    arbIn.isHandTracking = in.isHandTracking;
+    arbIn.externalGrabActive = in.externalGrabActive || isRemote;
+    arbIn.modalOpen = modalOpen;
+    arbIn.immersiveActive = immOn;
+    arbIn.uiCaptured = (ctx->screenCtrl.adjustActive || ctx->screenCtrl.adjustGliding
+                        || ctx->palette.dragging || ctx->paletteSliderDragging
+                        || ctx->dmZoneDrag.active) ? 1 : 0;
+    arbIn.paletteOpen = in.paletteOpen;
+    arbIn.paletteHit = (f->hover == HOVER_PALETTE || f->hover == HOVER_PALETTE_DEADZONE) ? 1 : 0;
+    arbIn.screenHit = (f->hover == HOVER_SCREEN || f->hover == HOVER_CORNER) ? 1 : 0;
+
+    ScreenGripArbOut arbOut;
+    screenGripArbStep(&ctx->gripArb, &arbIn, &arbOut);
+
+    if (arbOut.clearGrab) {
+        if (ctx->dualGripScaleActive) {
+            ctx->dualGripScaleActive = 0;
+            ctx->poseDirty = 1;
+        }
+        if (ctx->gripPullActive) {
+            ctx->gripPullActive = 0;
+        }
+    }
+
+    if (arbOut.doubleClickReset) {
+        ctx->dualGripScaleActive = 0;
+        ctx->gripPullActive = 0;
+        if (roomEffective(ctx) > 0) {
+            ctx->roomScreenUserOverride = 0;
+            applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, opH, f->now);
+        }
+        else {
+            float defDist = SCREEN_DIST_DEFAULT_M;
+            float defFov = 62.0f;
+            float curve = effectiveCurvature(ctx);
+            Vec3 dir = vecSub(sp, head);
+            dir = vecDot(dir, dir) > 1e-4f ? vecNorm(dir) : fwdLocal;
+            ctx->screenPose.position.x = head.x + dir.x * defDist;
+            ctx->screenPose.position.y = head.y + dir.y * defDist;
+            ctx->screenPose.position.z = head.z + dir.z * defDist;
+            ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+            screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, defDist);
+            screenPlacementForLocal(defFov, defDist, curve, ctx->cylinderSupported,
+                                    &ctx->screenWidth, &ctx->screenRadius);
+            ctx->poseDirty = 1;
+            f->screenPose = ctx->screenPose;
+            f->width = ctx->screenWidth;
+            f->height = ctx->screenWidth * videoHOverW;
+            f->radius = ctx->screenRadius;
+            f->bar = barFrame(ctx);
+            applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, opH, f->now);
+        }
+    }
+
+    if (arbOut.dualScaleActive) {
+        Vec3 pL = { f->aimPoses[HAND_LEFT].position.x, f->aimPoses[HAND_LEFT].position.y,
+                    f->aimPoses[HAND_LEFT].position.z };
+        Vec3 pR = { f->aimPoses[HAND_RIGHT].position.x, f->aimPoses[HAND_RIGHT].position.y,
+                    f->aimPoses[HAND_RIGHT].position.z };
+        Vec3 dLR = vecSub(pL, pR);
+        float curSep = sqrtf(vecDot(dLR, dLR));
+        if (!ctx->dualGripScaleActive) {
+            ctx->dualGripScaleActive = 1;
+            ctx->gripPullActive = 0;
+            ctx->dualGripStartSep = curSep > 0.08f ? curSep : 0.08f;
+            ctx->dualGripStartDist = screenClampRoomDist(screenDistanceFrom(ctx->screenPose, head));
+            ctx->dualGripStartFov = screenClampWideFov(
+                    screenFovFromPlacement(ctx->screenWidth, ctx->dualGripStartDist,
+                                           ctx->screenRadius, f->curved));
+            if (ctx->grabMode == GRAB_SPHERE) {
+                screenLevelRelease(&ctx->screenLevel, ctx->screenPose, head);
+                ctx->grabMode = GRAB_NONE;
+            }
+        }
+        float newFov = screenDualGripScaleFov(ctx->dualGripStartFov, ctx->dualGripStartSep, curSep);
+        float curve = effectiveCurvature(ctx);
+        if (roomEffective(ctx) > 0) {
+            ctx->roomScreenUserOverride = 1;
+            if (!roomIsOpenStyle(roomEffective(ctx)) && curve > 0.45f) {
+                curve = 0.45f;
+            }
+        }
+        screenPlacementForLocal(newFov, ctx->dualGripStartDist, curve, ctx->cylinderSupported,
+                                &ctx->screenWidth, &ctx->screenRadius);
+        ctx->poseDirty = 1;
+        f->screenPose = ctx->screenPose;
+        f->width = ctx->screenWidth;
+        f->height = ctx->screenWidth * videoHOverW;
+        f->radius = ctx->screenRadius;
+        f->bar = barFrame(ctx);
+    }
+
+    // Grip-on-screen sphere drag + physical hand Z push/pull
+    if (!arbOut.dualScaleActive && res.sphereDragActive
+            && (ctx->grabMode == GRAB_NONE || ctx->grabMode == GRAB_SPHERE)) {
+        int gh = (arbOut.singlePullActive && arbOut.singlePullHand >= 0)
+                ? arbOut.singlePullHand
+                : (ctx->grabDown[HAND_RIGHT] ? HAND_RIGHT : HAND_LEFT);
         if (ctx->grabMode == GRAB_SPHERE && !f->aimValid[ctx->grabHand]) {
-            // The aim dropped out mid drag: the screen stays where it is but keeps squaring up
-            // to the head (and held off it) while the ease clock runs, so nothing jumps when
-            // the aim comes back
             if (ctx->screenLevel.active && !ctx->screenLevel.released) {
                 ctx->screenPose = screenLevelHoldPose(&ctx->screenLevel, ctx->screenPose, head,
                                                       ctx->lastInputNs);
@@ -4782,6 +4938,10 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
             }
         }
         else if (f->aimValid[gh]) {
+            Vec3 handP = { f->aimPoses[gh].position.x, f->aimPoses[gh].position.y,
+                           f->aimPoses[gh].position.z };
+            Vec3 dHandHead = vecSub(handP, head);
+            float curHandDist = sqrtf(vecDot(dHandHead, dHandHead));
             if (ctx->grabMode != GRAB_SPHERE) {
                 ctx->grabMode = GRAB_SPHERE;
                 ctx->grabHand = gh;
@@ -4790,10 +4950,18 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                 ctx->grabHeadPos = head;
                 ctx->grabPitch = screenPitch(ctx);
                 ctx->grabRoll = screenRoll(ctx);
+                if (!isRemote) {
+                    ctx->gripPullActive = 1;
+                    ctx->gripPullHand = gh;
+                    ctx->gripPullStartHandDist = curHandDist;
+                    ctx->gripPullStartScreenDist = screenClampRoomDist(
+                            screenDistanceFrom(ctx->screenPose, head));
+                    ctx->gripPullStartFov = screenClampWideFov(
+                            screenFovFromPlacement(ctx->screenWidth, ctx->gripPullStartScreenDist,
+                                                   ctx->screenRadius, f->curved));
+                }
                 startScreenLevel(ctx);
             }
-            // The screen orbits the head it was grabbed from and squares up
-            // to the head where it is now
             if (ctx->screenLevel.active && !ctx->screenLevel.released) {
                 ctx->screenPose = screenSphereDragLevel(&ctx->screenLevel, ctx->grabScreen,
                                                         ctx->grabAim, f->aimPoses[ctx->grabHand],
@@ -4806,12 +4974,39 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
                                                    f->aimPoses[ctx->grabHand], ctx->grabHeadPos,
                                                    ctx->grabPitch, ctx->grabRoll);
             }
+            if (!isRemote && ctx->gripPullActive
+                    && fabsf(curHandDist - ctx->gripPullStartHandDist) > 0.015f) {
+                float newDist = screenGripPullDistEx(ctx->gripPullStartScreenDist,
+                                                     ctx->gripPullStartHandDist, curHandDist,
+                                                     0.0f, f->dt, roomEffective(ctx) > 0 ? 1 : 0);
+                Vec3 dir = vecSub((Vec3){ ctx->screenPose.position.x, ctx->screenPose.position.y,
+                                          ctx->screenPose.position.z }, head);
+                dir = vecDot(dir, dir) > 1e-4f ? vecNorm(dir) : fwdLocal;
+                ctx->screenPose.position.x = head.x + dir.x * newDist;
+                ctx->screenPose.position.y = head.y + dir.y * newDist;
+                ctx->screenPose.position.z = head.z + dir.z * newDist;
+                float curve = effectiveCurvature(ctx);
+                if (roomEffective(ctx) > 0 && !roomIsOpenStyle(roomEffective(ctx)) && curve > 0.45f) {
+                    curve = 0.45f;
+                }
+                screenPlacementForLocal(ctx->gripPullStartFov, newDist, curve,
+                                        ctx->cylinderSupported, &ctx->screenWidth,
+                                        &ctx->screenRadius);
+                screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, newDist);
+                f->width = ctx->screenWidth;
+                f->height = ctx->screenWidth * videoHOverW;
+                f->radius = ctx->screenRadius;
+            }
+            if (!isRemote && roomEffective(ctx) > 0) {
+                ctx->roomScreenUserOverride = 1;
+            }
             ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
             f->screenPose = ctx->screenPose;
             f->bar = barFrame(ctx);
         }
     }
     else if (ctx->grabMode == GRAB_SPHERE) {
+        ctx->gripPullActive = 0;
         grabMoveFinished(ctx);
         screenLevelRelease(&ctx->screenLevel, ctx->screenPose, head);
         ctx->grabMode = GRAB_NONE;
@@ -4859,11 +5054,90 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         f->out[IN_EXIT] = 1.0f;
     }
 
-    if (!isRemote && res.playPause) {
+    int fistPauseFired = !isRemote ? ctx->fistTapPausePending : 0;
+    ctx->fistTapPausePending = 0;
+    if (!isRemote && (res.playPause || fistPauseFired)) {
         f->out[IN_LOCAL_PLAY_PAUSE] = 1.0f;
+    }
+    if (!isRemote) {
+        if (res.wakeHud) {
+            f->out[IN_LOCAL_WAKE_HUD] = 1.0f;
+        }
+        else if (res.dismissHud) {
+            f->out[IN_LOCAL_WAKE_HUD] = 2.0f;
+        }
+        if (res.volumeDeltaPct != 0) {
+            f->out[IN_LOCAL_VOLUME_DELTA] = (float)res.volumeDeltaPct;
+        }
+        f->out[IN_LOCAL_SPEED_BOOST] = res.speedBoost2x ? 1.0f : 0.0f;
     }
     if (!isRemote && res.seekDeltaSec != 0) {
         f->out[IN_LOCAL_SEEK_SEC] = (float)res.seekDeltaSec;
+    }
+    int apiRecenter = atomic_exchange_explicit(&ctx->apiRecenterRequested, 0, memory_order_relaxed);
+    if (!isRemote && (res.recenterRequested || apiRecenter)) {
+        if (!immOn) {
+            if (screenInputStopGlide(&ctx->screenCtrl)) {
+                ctx->adjustSnap.valid = 0;
+            }
+            float curDist = screenClampRoomDist(screenDistanceFrom(ctx->screenPose, head));
+            Vec3 gazeFwd = f->headValid ? quatRotate(f->headPose.orientation, fwdLocal) : fwdLocal;
+            if (roomEffective(ctx) > 0) {
+                ctx->roomScreenUserOverride = 0;
+            }
+            else {
+                ctx->screenPose.position.x = head.x + gazeFwd.x * curDist;
+                ctx->screenPose.position.y = head.y + gazeFwd.y * curDist;
+                ctx->screenPose.position.z = head.z + gazeFwd.z * curDist;
+                ctx->screenPose.orientation = screenOrientFaceViewer(
+                        (Vec3){ ctx->screenPose.position.x, ctx->screenPose.position.y,
+                                ctx->screenPose.position.z }, head, 0.0f);
+                ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+                screenSetDistStamp(&ctx->screenSetDist, ctx->screenPose, curDist);
+                ctx->poseDirty = 1;
+                f->screenPose = ctx->screenPose;
+                f->bar = barFrame(ctx);
+            }
+        }
+        applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, HAND_LEFT, f->now);
+        f->out[IN_LOCAL_RECENTER] = 1.0f;
+    }
+    if (!isRemote && res.cycleSeatRequested) {
+        applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, HAND_RIGHT, f->now);
+        f->out[IN_LOCAL_CYCLE_SEAT] = 1.0f;
+    }
+    if (!isRemote && res.depthStep != 0) {
+        applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, HAND_LEFT, f->now);
+        f->out[IN_LOCAL_DEPTH_STEP] = (float)res.depthStep;
+    }
+    if (!isRemote && res.episodeStep != 0) {
+        applyUiHaptic(ctx, SCREEN_HAPTIC_DETENT, HAND_LEFT, f->now);
+        f->out[IN_LOCAL_EPISODE_STEP] = (float)res.episodeStep;
+    }
+    if (!isRemote && res.summonPalette) {
+        if (immOn) {
+            if (ctx->palette.open || barUp) {
+                f->out[IN_LOCAL_WAKE_HUD] = 2.0f;
+            }
+            else {
+                paletteSummon(&ctx->palette, f->headPose, handTracking, f->now);
+                f->out[IN_LOCAL_SUMMON] = 1.0f;
+                ctx->paletteSliderDragging = 0;
+                ctx->paletteSliderHand = -1;
+                ctx->paletteDragHand = -1;
+                applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, opH, f->now);
+                paletteToggled = 1;
+            }
+        }
+        else {
+            paletteToggleSteadyFront(&ctx->palette, f->headPose, handTracking, f->now);
+            f->out[IN_LOCAL_MENU] = 1.0f;
+            ctx->paletteSliderDragging = 0;
+            ctx->paletteSliderHand = -1;
+            ctx->paletteDragHand = -1;
+            applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, opH, f->now);
+            paletteToggled = 1;
+        }
     }
     if (!isRemote && res.yToggleDanmaku) {
         f->out[IN_LOCAL_Y_DANMAKU] = 1.0f;
@@ -4891,30 +5165,40 @@ static void updateLocalMediaInput(XrCtx* ctx, InputFrame* f, XrPosef gripPose, i
         LOGEV("depth3d: palette visibility toggled %s by long-press menu", nowOn ? "on" : "off");
     }
     if (res.menuTogglePalette) {
-        int handVis = paletteIsHandLogicallyShown(&ctx->palette);
-        int unhid = 0;
-        int untrackedToast = 0;
-        paletteHandleMenuShortPress(&ctx->palette, f->headPose, gripPose,
-                                    (gripValid && gripTracked) ? 1 : 0,
-                                    handVis, handTracking, f->now,
-                                    &unhid, &untrackedToast);
-        if (unhid) {
-            // Silent persist of enabled=true (2 = persist without showing long-press toggle toast)
-            ctx->paletteRaiseToggledOut = 2;
-        }
-        if (untrackedToast) {
-            ctx->paletteUntrackedToastOut = 1;
-        }
-        else {
+        if (!isRemote && !ctx->palette.raiseToShowEnabled) {
+            paletteToggleSteadyFront(&ctx->palette, f->headPose, handTracking, f->now);
             ctx->paletteSliderDragging = 0;
             ctx->paletteSliderHand = -1;
             ctx->paletteDragHand = -1;
-            applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+            applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, opH, f->now);
             paletteToggled = 1;
             f->out[IN_LOCAL_MENU] = 1.0f;
         }
-        LOGEV("depth3d: palette menu short-press (open=%d, pinned=%d, unhid=%d, untracked=%d)",
-              ctx->palette.open, ctx->palette.pinned, unhid, untrackedToast);
+        else {
+            int handVis = paletteIsHandLogicallyShown(&ctx->palette);
+            int unhid = 0;
+            int untrackedToast = 0;
+            paletteHandleMenuShortPress(&ctx->palette, f->headPose, gripPose,
+                                        (gripValid && gripTracked) ? 1 : 0,
+                                        handVis, handTracking, f->now,
+                                        &unhid, &untrackedToast);
+            if (unhid) {
+                ctx->paletteRaiseToggledOut = 2;
+            }
+            if (untrackedToast) {
+                ctx->paletteUntrackedToastOut = 1;
+            }
+            else {
+                ctx->paletteSliderDragging = 0;
+                ctx->paletteSliderHand = -1;
+                ctx->paletteDragHand = -1;
+                applyPaletteHaptic(ctx, PALETTE_HAPTIC_TICK, paletteOpHand(&ctx->palette), f->now);
+                paletteToggled = 1;
+                f->out[IN_LOCAL_MENU] = 1.0f;
+            }
+            LOGEV("depth3d: palette menu short-press (open=%d, pinned=%d, unhid=%d, untracked=%d)",
+                  ctx->palette.open, ctx->palette.pinned, unhid, untrackedToast);
+        }
     }
 
     ctx->paletteRowStepOut += res.paletteRowStep;
@@ -5544,8 +5828,17 @@ Java_com_limelight_binding_video_XrRenderer_nativeUpdateInput(JNIEnv* env, jobje
     f.xform.ok = headOk && (head.locationFlags & placed) == placed;
     f.xform.head = head.pose;
     if (f.xform.ok) {
+        int lyingLocked = atomic_load_explicit(&ctx->ceilingLyingLock, memory_order_relaxed);
+        screenApplyCeilingLyingLock(&head.pose, lyingLocked,
+                                    &ctx->ceilingLockedYawRad, &ctx->ceilingYawLatched);
+        f.xform.head = head.pose;
         ctx->headWorldPose = head.pose;
         ctx->headWorldPoseValid = 1;
+        int isPlaying = ctx->localMedia
+                && !atomic_load_explicit(&ctx->depthPlaybackPaused, memory_order_relaxed);
+        if (imuStillStep(&ctx->imuStill, head.pose, 1, isPlaying, f.now)) {
+            atomic_store_explicit(&ctx->imuStillAutoPausePending, 1, memory_order_release);
+        }
     }
     if (headOk && (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
         ctx->headWorldOri = head.pose.orientation;

@@ -287,7 +287,8 @@ enum class VrEnvironmentPreset(val envId: Int) {
     VOID(PreferenceConfiguration.VR_ENV_VOID),
     HOME_THEATER(PreferenceConfiguration.VR_ENV_HOME_THEATER),
     GRAND_CINEMA(PreferenceConfiguration.VR_ENV_GRAND_CINEMA),
-    SYNTHWAVE(PreferenceConfiguration.VR_ENV_SYNTHWAVE);
+    SYNTHWAVE(PreferenceConfiguration.VR_ENV_SYNTHWAVE),
+    MOONLIT_LAKE(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE);
 
     companion object {
         fun fromEnvId(id: Int): VrEnvironmentPreset =

@@ -131,12 +131,12 @@ class ImmersiveComfortTest {
         assertEquals(0, c.activePage)
         assertEquals(RowControlKind.SLIDER, c.rowKind(tabScreen, 0, 0))
         assertEquals(RowControlKind.FLOAT_SLIDER, c.rowKind(tabScreen, 0, 1))
-        assertEquals(4, c.chipCount(tabScreen, 0, 3))
-        // The stick's page step turns to the 屏幕 tab's 「手模式」 page, not to a 舒适 page
-        assertTrue(c.stepPage(-1).changed)
+        assertEquals(6, c.chipCount(tabScreen, 0, 3))
+        // The stick's page step turns through Screen pages to the 「手模式」 page, not to a 舒适 page
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { assertTrue(c.stepPage(-1).changed) }
         assertEquals(PaletteController.SCREEN_PAGE_HAND_MODE, c.screenPage)
         assertEquals(0, c.comfortPage)
-        c.stepPage(1)
+        repeat(PaletteController.SCREEN_PAGE_HAND_MODE) { c.stepPage(1) }
         assertEquals(0, c.activePage)
         // A drag of the size row is the screen's, not 字幕距离
         val before = c.global.immersiveComfort

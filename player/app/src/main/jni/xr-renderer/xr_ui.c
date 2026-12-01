@@ -660,13 +660,16 @@ void cogApplySlider(XrCtx* ctx, int face, int slider, float pu) {
         }
         if (slider == COG_ROOM_ROW_BRIGHTNESS) {
             ctx->roomBrightness[style] = laneUnits(t, ROOM_BRIGHTNESS_MIN, ROOM_BRIGHTNESS_MAX);
+            atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
         }
         else if (slider == COG_ROOM_ROW_LIGHT_LEVEL) {
             ctx->roomLightLevel[style] = laneUnits(t, ROOM_LIGHT_MIN, ROOM_LIGHT_MAX);
+            atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
         }
         else if (slider == COG_ROOM_ROW_SIZE && roomResizable(style)) {
             // About the picture's centre, which the room keeps where it was
             ctx->roomScreen[style] = laneUnits(t, ROOM_SCREEN_MIN, ROOM_SCREEN_MAX);
+            atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
         }
         return;
     }
@@ -1004,6 +1007,7 @@ int cogApplyOption(XrCtx* ctx, int option, int cell) {
     }
     if (option == COG_OPTION_ROOM_LIGHT) {
         ctx->roomLightOn = cell != 0;
+        atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
         LOGEV("room light %s from the panel", ctx->roomLightOn ? "on" : "off");
         return SETTING_ROOM_LIGHT;
     }

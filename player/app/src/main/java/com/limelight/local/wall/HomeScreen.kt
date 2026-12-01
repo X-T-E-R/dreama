@@ -245,7 +245,14 @@ fun HomeScreen(model: WallModel, nav: WallNav) {
         lockedSources = lockedSources,
         onUnlockSources = { ids -> nav.requireUnlock(ids) {} },
         navBar = { solid ->
-            NavBar(Tab.Home, nav::tab, nav::openSettings, solid = solid, onSearch = nav::openSearch)
+            NavBar(
+                Tab.Home,
+                nav::tab,
+                nav::openSettings,
+                solid = solid,
+                onSearch = nav::openSearch,
+                onRemoteConsole = nav::openRemoteConsole,
+            )
         },
         errorActionButtons = { presentation, src, small ->
             SourceErrorActionButtons(

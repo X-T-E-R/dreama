@@ -408,7 +408,7 @@
     <string name="settings_cat_stream">串流</string>
     <string name="settings_cat_stream_sub">分辨率、帧率、码率、输入</string>
     <string name="settings_cat_3d">播放与 3D</string>
-    <string name="settings_cat_3d_sub">实时 3D 强度、深度计算、画质</string>
+    <string name="settings_cat_3d_sub">超分、插帧、3D 强度</string>
     <string name="settings_cat_screen">屏幕与环境</string>
     <string name="settings_cat_screen_sub">屏幕尺寸、距离、影院场景</string>
     <string name="settings_cat_cast">投屏</string>
@@ -465,6 +465,38 @@
     <string name="settings_flip_buttons_sub">适配任天堂布局手柄的按键习惯</string>
 
     <!-- Settings: Playback & 3D -->
+    <string name="settings_render_engine_title">立体与画质渲染端</string>
+    <string name="settings_render_engine_local">头显本地</string>
+    <string name="settings_render_engine_remote_dav2">远程 DAV2 极速</string>
+    <string name="settings_render_engine_remote_pro2">远程 DepthPro2 精细</string>
+    <string name="settings_remote_host_configured">远程服务：%1$s</string>
+    <string name="settings_remote_host_unconfigured">未配置远程主机 · 可在 :9978 网页控制台填写地址</string>
+    <string name="settings_remote_probe_btn">测试连接</string>
+    <string name="settings_remote_probing_btn">探测中…</string>
+    <string name="settings_remote_open_console_btn">打开 :9978</string>
+    <string name="settings_remote_probe_ok">在线 · %1$s · %2$s</string>
+    <string name="settings_remote_probe_err">连接失败 · %1$s</string>
+    <string name="settings_headset_sgsr_title">头显本地超分（SGSR v1）</string>
+    <string name="settings_headset_sgsr_sub">Qualcomm SGSR v1 边缘超分 + 4K 超采，离线 90Hz 零延迟</string>
+    <string name="settings_remote_vsr_title">远程 GPU 实时超分</string>
+    <string name="settings_remote_vsr_off">关闭</string>
+    <string name="settings_remote_vsr_auto">自动</string>
+    <string name="settings_remote_vsr_fast">极速</string>
+    <string name="settings_remote_vsr_live_action">真人</string>
+    <string name="settings_remote_vsr_anime">2D 番剧</string>
+    <string name="settings_remote_vsr_cg">3D 动画</string>
+    <string name="settings_remote_vsr_sub_off">当前关闭 · 可按片源选用 UltraCompact / 真人 SPAN / 2D 番剧 AnimeJaNai / 3D 动画 Ani4K</string>
+    <string name="settings_remote_vsr_sub_auto">自动按片源与帧率智能路由（UltraCompact 极速 / SPAN 精细）</string>
+    <string name="settings_remote_vsr_sub_fast">极速 UltraCompact：60fps+ 实时去压缩放大，显存占用最低</string>
+    <string name="settings_remote_vsr_sub_live_action">真人 SPAN（2xLiveActionV1）：电影与剧集纹理精修</string>
+    <string name="settings_remote_vsr_sub_anime">2D 番剧 AnimeJaNai V3 SPAN：锐利线条与平涂去噪</string>
+    <string name="settings_remote_vsr_sub_cg">3D 动画 Ani4K Compact：3D 国创与 CG 洁净边缘放大</string>
+    <string name="settings_remote_vfi_title">远程 GPU 实时插帧</string>
+    <string name="settings_remote_vfi_sub">24/30fps 实时倍帧至 48/60fps，内置硬切镜保护防果冻拖影</string>
+    <string name="settings_remote_vfi_off">关闭</string>
+    <string name="settings_remote_vfi_rife2x">RIFE 2× 倍帧</string>
+    <string name="settings_remote_inpaint_title">远程空洞修复（Inpaint）</string>
+    <string name="settings_remote_inpaint_sub">对大视差遮挡空洞启用 Inpaint 精修（实验性，略增远程 GPU 负载）</string>
     <string name="settings_depth_strength_title">默认 3D 强度</string>
     <string name="settings_depth_strength_sub">进入播放或串流时的立体景深，播放中也可随时调节</string>
     <string name="settings_depth_off">关闭</string>
@@ -746,7 +778,7 @@
     <string name="vr_palette_tab_3d">3D</string>
     <string name="vr_palette_tab_screen">屏幕</string>
     <string name="vr_palette_tab_danmaku">弹幕</string>
-    <string name="vr_palette_tab_sub_audio">字幕音轨</string>
+    <string name="vr_palette_tab_sub_audio">画质音字</string>
 
     <string name="vr_palette_row_strength">强度</string>
     <string name="vr_palette_row_source">片源</string>

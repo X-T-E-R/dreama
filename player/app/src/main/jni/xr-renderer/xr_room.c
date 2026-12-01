@@ -240,6 +240,16 @@ static const RoomModel ROOM_MODELS[] = {
         .seed = 0x2545f491u, .scale = 1.0f, .resizable = ROOM_SYNTHWAVE_RESIZABLE,
         .open = 1, .glow = ROOM_SYNTHWAVE_GLOW,
     },
+    {
+        .eye = { 0.0f, 0.0f, 0.0f }, .eyeRaise = 0.0f, .eyeForward = 0.0f,
+        .screen = { 0.0f, 2.35f, -12.0f }, .screenWidth = 12.0f, .screenHeight = 6.75f,
+        .screenFraction = ROOM_MOONLIT_LAKE_SCREEN / 100.0f,
+        .floorY = MOONLIT_LAKE_WATER_Y, .ceilingY = MOONLIT_LAKE_SKY_RADIUS,
+        .halfWidth = MOONLIT_LAKE_SKY_RADIUS, .backZ = MOONLIT_LAKE_SKY_RADIUS,
+        .spillRadius = 10.0f, .spillGain = 0.65f, .dim = ROOM_MOONLIT_LAKE_BRIGHTNESS / 100.0f,
+        .seed = 0x9e3779b9u, .scale = 1.0f, .resizable = ROOM_MOONLIT_LAKE_RESIZABLE,
+        .open = 1, .glow = ROOM_MOONLIT_LAKE_GLOW,
+    },
 };
 
 // A row a style, so the table and the list of styles cannot drift apart
@@ -251,8 +261,10 @@ static int bakedRoomStyle(int style) {
     return style >= ROOM_STYLE_FIRST && style <= ROOM_STYLE_LAST;
 }
 
-// The row a style reads. Anything unknown falls back to the first room rather
-// than reading past the table.
+int roomIsProceduralStyle(int style) {
+    return style == ROOM_STYLE_MOONLIT_LAKE;
+}
+
 static const RoomModel* roomModel(int style) {
     if (!bakedRoomStyle(style)) {
         return &ROOM_MODELS[0];
@@ -260,16 +272,21 @@ static const RoomModel* roomModel(int style) {
     return &ROOM_MODELS[style - ROOM_STYLE_FIRST];
 }
 
-// Which room a style asks for, at the scale that style is drawn. The anchor is
-// the model's seated eye point moved by the two offsets, and every number off
-// the model goes through the same (model - anchor) * scale the geometry does,
-// so moving the anchor moves the whole room around the viewer.
-static RoomParams roomParams(int style, float scale) {
+int roomIsOpenStyle(int style) {
+    return bakedRoomStyle(style) && roomModel(style)->open != 0;
+}
+
+static RoomParams roomParams(int style, float scale, int seatPreset) {
     const RoomModel* m = roomModel(style);
 
     RoomParams p;
     memset(&p, 0, sizeof(p));
-    Vec3 anchor = { m->eye.x, m->eye.y + m->eyeRaise, m->eye.z - m->eyeForward };
+    Vec3 seatOff = cinemaSeatAnchorOffset(style, seatPreset);
+    Vec3 anchor = {
+        m->eye.x + seatOff.x,
+        m->eye.y + m->eyeRaise + seatOff.y,
+        m->eye.z - m->eyeForward + seatOff.z
+    };
     p.anchor = anchor;
     p.halfWidth = m->halfWidth * scale;
     p.floorY = (m->floorY - anchor.y) * scale;
@@ -428,6 +445,7 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
         ctx->screenRadius = ctx->savedScreenRadius;
         ctx->screenPlacedDistM = ctx->savedScreenPlacedDistM;
         ctx->roomHoldingScreen = 0;
+        ctx->roomScreenUserOverride = 0;
         // A room's corner still held as the room went would carry on as a free
         // resize of the placement just handed back
         ctx->grabMode = GRAB_NONE;
@@ -438,12 +456,21 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
     }
     if (!roomOn) {
         ctx->roomPlacedStyle = 0;
+        ctx->roomScreenUserOverride = 0;
         return;
     }
 
-    // The same scale the geometry was built at, so the picture and the walls
-    // around it never disagree
-    RoomParams p = roomParams(style, roomScale(ctx, style));
+    int seatPreset = cinemaClampSeatPreset(
+            atomic_load_explicit(&ctx->cinemaSeatPreset, memory_order_relaxed));
+    if (style != ctx->roomPlacedStyle || seatPreset != ctx->roomPlacedSeat) {
+        ctx->roomScreenUserOverride = 0;
+        ctx->roomPlacedSeat = seatPreset;
+    }
+    if (ctx->roomScreenUserOverride) {
+        ctx->roomPlacedStyle = style;
+        return;
+    }
+    RoomParams p = roomParams(style, roomScale(ctx, style), seatPreset);
     // The room says how big its picture is, not the size slider: the anchor is
     // a known size and the picture is fitted inside it with its own shape
     // kept, so a taller film loses width rather than running up the wall, and
@@ -492,6 +519,10 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
     ctx->screenPose.position.z = p.screenZ + p.screenProud;
     ctx->screenWidth = width;
     ctx->screenPlacedDistM = screenPlacedDistanceFromOrigin(ctx->screenPose);
+    ctx->roomScreenCenterX = p.screenAt.x;
+    ctx->roomScreenCenterY = mount;
+    ctx->roomScreenHalfW = width * 0.5f;
+    ctx->roomScreenHalfH = height * 0.5f;
     // Once per room and picture shape rather than every frame, and once for a
     // resize, when it lets go, rather than for every step of it
     if (style != ctx->roomPlacedStyle
@@ -508,6 +539,9 @@ void applyRoomPlacement(XrCtx* ctx, int style, float aspect, int reseeded) {
 // room is resident, so a style whose turn it is waits here while its own set is
 // read.
 static int roomAssetsReady(XrCtx* ctx, int style) {
+    if (roomIsProceduralStyle(style)) {
+        return 1;
+    }
     if (!ctx->roomModelReady || ctx->roomModelStyle != style) {
         return 0;
     }
@@ -568,40 +602,95 @@ static int uploadRoomGeometry(XrCtx* ctx, int style) {
         return 0;
     }
     float scale = roomScale(ctx, style);
-    RoomParams params = roomParams(style, scale);
-    int vertexCount = ctx->roomModelVertexCount;
-    int indexCount = ctx->roomModelIndexCount;
-    float* verts = malloc((size_t)vertexCount * ROOM_VERTEX_FLOATS * sizeof(float));
-    if (verts == NULL) {
-        LOGE("room geometry allocation failed");
-        return 0;
+    int seatPreset = cinemaClampSeatPreset(
+            atomic_load_explicit(&ctx->cinemaSeatPreset, memory_order_relaxed));
+    RoomParams params = roomParams(style, scale, seatPreset);
+    int vertexCount = 0;
+    int indexCount = 0;
+    float reach = 0.0f;
+
+    if (roomIsProceduralStyle(style)) {
+        int maxV = cinemaMoonlitLakeMaxVerts();
+        int maxI = cinemaMoonlitLakeMaxIndices();
+        float* verts = malloc((size_t)maxV * ROOM_VERTEX_FLOATS * sizeof(float));
+        uint32_t* indices = malloc((size_t)maxI * sizeof(uint32_t));
+        if (verts == NULL || indices == NULL) {
+            free(verts);
+            free(indices);
+            LOGE("procedural room geometry allocation failed");
+            return 0;
+        }
+        if (!cinemaBuildMoonlitLakeMesh(verts, maxV, indices, maxI,
+                                        &vertexCount, &indexCount, &reach)) {
+            free(verts);
+            free(indices);
+            return 0;
+        }
+        for (int i = 0; i < vertexCount; i++) {
+            float* v = verts + (size_t)i * ROOM_VERTEX_FLOATS;
+            if (v[9] < 1.5f) {
+                v[0] = (v[0] - params.anchor.x) * scale;
+                v[1] = (v[1] - params.anchor.y) * scale;
+                v[2] = (v[2] - params.anchor.z) * scale;
+            }
+        }
+        if (ctx->roomVertexBuffer == 0) {
+            glGenBuffers(1, &ctx->roomVertexBuffer);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, ctx->roomVertexBuffer);
+        glBufferData(GL_ARRAY_BUFFER,
+                     (GLsizeiptr)vertexCount * ROOM_VERTEX_FLOATS * sizeof(float),
+                     verts, GL_STATIC_DRAW);
+        if (ctx->roomIndexBuffer == 0) {
+            glGenBuffers(1, &ctx->roomIndexBuffer);
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->roomIndexBuffer);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint32_t),
+                     indices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        free(verts);
+        free(indices);
+
+        ctx->roomParts[0].firstIndex = 0;
+        ctx->roomParts[0].indexCount = (uint32_t)indexCount;
+        ctx->roomParts[0].atlas = -1;
+        ctx->roomPartCount = 1;
     }
-    float reach = buildModelRoomVertices(ctx, &params, scale, verts);
-    if (ctx->roomVertexBuffer == 0) {
-        glGenBuffers(1, &ctx->roomVertexBuffer);
+    else {
+        vertexCount = ctx->roomModelVertexCount;
+        indexCount = ctx->roomModelIndexCount;
+        float* verts = malloc((size_t)vertexCount * ROOM_VERTEX_FLOATS * sizeof(float));
+        if (verts == NULL) {
+            LOGE("room geometry allocation failed");
+            return 0;
+        }
+        reach = buildModelRoomVertices(ctx, &params, scale, verts);
+        if (ctx->roomVertexBuffer == 0) {
+            glGenBuffers(1, &ctx->roomVertexBuffer);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, ctx->roomVertexBuffer);
+        glBufferData(GL_ARRAY_BUFFER,
+                     (GLsizeiptr)vertexCount * ROOM_VERTEX_FLOATS * sizeof(float),
+                     verts, GL_STATIC_DRAW);
+        if (ctx->roomIndexBuffer == 0) {
+            glGenBuffers(1, &ctx->roomIndexBuffer);
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->roomIndexBuffer);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint32_t),
+                     ctx->roomModelIndices, GL_STATIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        free(verts);
+
+        memcpy(ctx->roomParts, ctx->roomModelParts,
+               (size_t)ctx->roomModelPartCount * sizeof(RoomMeshPart));
+        ctx->roomPartCount = ctx->roomModelPartCount;
     }
-    glBindBuffer(GL_ARRAY_BUFFER, ctx->roomVertexBuffer);
-    glBufferData(GL_ARRAY_BUFFER,
-                 (GLsizeiptr)vertexCount * ROOM_VERTEX_FLOATS * sizeof(float),
-                 verts, GL_STATIC_DRAW);
-    if (ctx->roomIndexBuffer == 0) {
-        glGenBuffers(1, &ctx->roomIndexBuffer);
-    }
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->roomIndexBuffer);
-    // The model's own indices, since the parts draw its vertices as they came
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)indexCount * sizeof(uint32_t),
-                 ctx->roomModelIndices, GL_STATIC_DRAW);
-    // Everything else in here draws from client arrays with no buffer bound,
-    // so leaving one bound would turn their pointers into offsets
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    free(verts);
 
     ctx->roomVertexCount = vertexCount;
     ctx->roomIndexCount = indexCount;
-    memcpy(ctx->roomParts, ctx->roomModelParts,
-           (size_t)ctx->roomModelPartCount * sizeof(RoomMeshPart));
-    ctx->roomPartCount = ctx->roomModelPartCount;
+    ctx->roomBuiltSeatPreset = seatPreset;
     ctx->roomFarZ = roomFarPlane(&params, reach);
     ctx->roomSpillGain = params.spillGain;
     ctx->roomTexMix = params.texMix;
@@ -684,6 +773,7 @@ static int ensureRoomSwapchain(XrCtx* ctx) {
                             &ctx->roomSwapchain, &ctx->roomImages, &ctx->roomImageCount)) {
         return 0;
     }
+    applyRoomSwapchainFoveation(ctx, ctx->roomSwapchain);
     LOGEV("swapchains alive %d with the room's", ctx->swapchainsAlive);
 
     glGenRenderbuffers(1, &ctx->roomDepthBuffer);
@@ -735,6 +825,7 @@ static int initRoom(XrCtx* ctx) {
     glBindAttribLocation(ctx->roomProgram, 1, "a_color");
     glBindAttribLocation(ctx->roomProgram, 2, "a_spill");
     glBindAttribLocation(ctx->roomProgram, 3, "a_uv");
+    glBindAttribLocation(ctx->roomProgram, 4, "a_surfaceKind");
     glLinkProgram(ctx->roomProgram);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -751,6 +842,10 @@ static int initRoom(XrCtx* ctx) {
     ctx->roomSpillGainUniform = glGetUniformLocation(ctx->roomProgram, "u_spillGain");
     ctx->roomTexMixUniform = glGetUniformLocation(ctx->roomProgram, "u_texMix");
     ctx->roomDimUniform = glGetUniformLocation(ctx->roomProgram, "u_dim");
+    ctx->roomScreenBoundsUniform = glGetUniformLocation(ctx->roomProgram, "u_screenBounds");
+    ctx->roomHouseWarmthUniform = glGetUniformLocation(ctx->roomProgram, "u_houseWarmth");
+    ctx->roomTimeUniform = glGetUniformLocation(ctx->roomProgram, "u_time");
+    ctx->roomStartNs = nowNs();
     glUseProgram(ctx->roomProgram);
     glUniform1i(glGetUniformLocation(ctx->roomProgram, "u_ambi"), 0);
     glUniform1i(glGetUniformLocation(ctx->roomProgram, "u_room"), 1);
@@ -852,12 +947,15 @@ void prepareRoom(XrCtx* ctx) {
     // so the hold running out moves this on with nothing else having changed
     int style = roomShown(ctx);
     float scale = roomScale(ctx, style);
+    int seatPreset = cinemaClampSeatPreset(
+            atomic_load_explicit(&ctx->cinemaSeatPreset, memory_order_relaxed));
     if (wanted == ctx->roomWantedStyle && assets == ctx->roomAssetsSeen
-            && style == ctx->roomShownSeen && scale == ctx->roomWantedScale) {
+            && style == ctx->roomShownSeen && scale == ctx->roomWantedScale
+            && seatPreset == ctx->roomBuiltSeatPreset) {
         return;
     }
-    // Decided before the ask is recorded, since the scale is part of both
-    int rebuild = style != ctx->roomBuiltStyle || scale != ctx->roomWantedScale;
+    int rebuild = style != ctx->roomBuiltStyle || scale != ctx->roomWantedScale
+            || seatPreset != ctx->roomBuiltSeatPreset;
     if (style > 0 && style != wanted && wanted != ctx->roomWantedStyle) {
         LOGEV("room %d picked, room %d stays drawn until it is in", wanted, style);
     }
@@ -868,6 +966,7 @@ void prepareRoom(XrCtx* ctx) {
 
     if (rebuild && uploadRoomGeometry(ctx, style)) {
         ctx->roomBuiltStyle = style;
+        atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
     }
 }
 
@@ -877,7 +976,10 @@ void prepareRoom(XrCtx* ctx) {
 static void drawRoomEyes(XrCtx* ctx) {
     glUseProgram(ctx->roomProgram);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, ctx->ambiTexture);
+    GLuint bounceTex = (ctx->glowNorm && ctx->glowRendered && ctx->glowEdgeTexture != 0
+                        && !roomIsProceduralStyle(ctx->roomBuiltStyle))
+            ? ctx->glowEdgeTexture : ctx->ambiTexture;
+    glBindTexture(GL_TEXTURE_2D, bounceTex);
     // Nothing has been sampled off the video yet on the first frames, so the
     // room is just its baked self until there is, and the same for the option
     // turned off: the baked colours and the atlas stay, only the light the
@@ -889,7 +991,23 @@ static void drawRoomEyes(XrCtx* ctx) {
     int built = ctx->roomBuiltStyle;
     float level = bakedRoomStyle(built) ? ctx->roomLightLevel[built] / 100.0f : 1.0f;
     glUniform1f(ctx->roomSpillGainUniform, lit ? ctx->roomSpillGain * level : 0.0f);
-    glUniform1f(ctx->roomDimUniform, roomDim(ctx));
+
+    int hlPlaying = atomic_load_explicit(&ctx->houseLightsPlaying, memory_order_relaxed);
+    houseLightsSetPlaying(&ctx->houseLights, hlPlaying);
+    int64_t now = ctx->roomFrameNs != 0 ? ctx->roomFrameNs : nowNs();
+    float warmth = houseLightsStep(&ctx->houseLights, now);
+    ctx->roomHouseWarmth = warmth;
+    float baseDim = roomDim(ctx);
+    float effDim = roomIsProceduralStyle(built)
+            ? baseDim : houseLightsEffectiveDim(baseDim, warmth);
+    glUniform1f(ctx->roomDimUniform, effDim);
+    glUniform1f(ctx->roomHouseWarmthUniform, roomIsProceduralStyle(built) ? 0.0f : warmth);
+    float hw = ctx->roomScreenHalfW > 0.25f ? ctx->roomScreenHalfW : 1.8f;
+    float hh = ctx->roomScreenHalfH > 0.25f ? ctx->roomScreenHalfH : 1.0f;
+    glUniform4f(ctx->roomScreenBoundsUniform,
+                ctx->roomScreenCenterX, ctx->roomScreenCenterY, hw, hh);
+    float elapsedSec = ctx->roomStartNs != 0 ? (float)(now - ctx->roomStartNs) * 1e-9f : 0.0f;
+    glUniform1f(ctx->roomTimeUniform, elapsedSec);
 
     glBindBuffer(GL_ARRAY_BUFFER, ctx->roomVertexBuffer);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ctx->roomIndexBuffer);
@@ -902,6 +1020,8 @@ static void drawRoomEyes(XrCtx* ctx) {
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, (const void*)(7 * sizeof(float)));
     glEnableVertexAttribArray(3);
+    glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, stride, (const void*)(9 * sizeof(float)));
+    glEnableVertexAttribArray(4);
 
     // The unit the parts bind their own atlas to as they draw
     glActiveTexture(GL_TEXTURE1);
@@ -1017,8 +1137,13 @@ void renderRoom(XrCtx* ctx) {
     // arrays they use left on
     glDisableVertexAttribArray(2);
     glDisableVertexAttribArray(3);
+    glDisableVertexAttribArray(4);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    {
+        GLenum disc = GL_DEPTH_ATTACHMENT;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &disc);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     XrSwapchainImageReleaseInfo release = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
@@ -1161,6 +1286,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeSetRoomLevels(JNIEnv* env, job
     ctx->roomLightLevel[style] = light < ROOM_LIGHT_MIN ? ROOM_LIGHT_MIN
             : (light > ROOM_LIGHT_MAX ? ROOM_LIGHT_MAX : light);
     ctx->roomScreen[style] = roomScreenClamp(screen, roomResizable(style));
+    atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
     LOGEV("room %d levels: brightness %d, glow %s, light level %d, screen %d percent",
           style, ctx->roomBrightness[style], ctx->roomGlow[style] ? "on" : "off",
           ctx->roomLightLevel[style], ctx->roomScreen[style]);
@@ -1270,10 +1396,11 @@ Java_com_limelight_binding_video_XrRenderer_nativeBeginRoomAtlas(JNIEnv* env, jo
     // Whatever an earlier call left behind, so the check below is this atlas's
     for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
     }
-    // Every level's storage at once, so each band below is a sub image into a
-    // texture that is already complete in shape
-    glTexStorage2D(GL_TEXTURE_2D, info.levels, roomAtlasFormat(info.blockWidth),
-                   (GLsizei)info.width, (GLsizei)info.height);
+    // Use mutable per-level glCompressedTexImage2D uploads instead of glTexStorage2D +
+    // partial-band glCompressedTexSubImage2D: Adreno GPUs reject partial sub-image bands
+    // with GL_INVALID_OPERATION on ASTC 6x6 atlases where width % blockWidth != 0.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, info.levels - 1);
     GLenum error = glGetError();
     glBindTexture(GL_TEXTURE_2D, 0);
     if (error != GL_NO_ERROR) {
@@ -1335,18 +1462,20 @@ Java_com_limelight_binding_video_XrRenderer_nativeUploadRoomAtlasPart(JNIEnv* en
     // Rows run from the top of the picture, the way the model's texture
     // coordinates do, so nothing is flipped on the way in
     size_t sent = 0;
-    while (ctx->roomPendingLevel < info->levels && sent < cap) {
-        AtlasBand band;
-        if (!atlasBand(info, ctx->roomPendingLevel, ctx->roomPendingRow, cap - sent, &band)) {
-            ctx->roomPendingLevel++;
-            ctx->roomPendingRow = 0;
-            continue;
+    while (ctx->roomPendingLevel < info->levels) {
+        int lvl = ctx->roomPendingLevel;
+        uint32_t lvlLen = info->lengths[lvl];
+        if (sent > 0 && sent + lvlLen > cap) {
+            break;
         }
-        glCompressedTexSubImage2D(GL_TEXTURE_2D, ctx->roomPendingLevel, 0, (GLint)band.y,
-                                  (GLsizei)band.width, (GLsizei)band.height, format,
-                                  (GLsizei)band.length, data + band.offset);
-        sent += band.length;
-        ctx->roomPendingRow = band.nextRow;
+        uint32_t lvlW = atlasLevelSize(info->width, lvl);
+        uint32_t lvlH = atlasLevelSize(info->height, lvl);
+        glCompressedTexImage2D(GL_TEXTURE_2D, lvl, format,
+                               (GLsizei)lvlW, (GLsizei)lvlH, 0,
+                               (GLsizei)lvlLen, data + info->offsets[lvl]);
+        sent += lvlLen;
+        ctx->roomPendingLevel++;
+        ctx->roomPendingRow = 0;
     }
     int complete = ctx->roomPendingLevel >= info->levels;
     if (complete) {
@@ -1465,6 +1594,7 @@ Java_com_limelight_binding_video_XrRenderer_nativeFinishRoomAtlases(JNIEnv* env,
     if (ctx->roomReady && roomEffective(ctx) > 0) {
         prepareRoom(ctx);
     }
+    atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
     LOGEV("room style %d: model and %d atlases in, the %d before released, %s, "
           "%.1f ms after the frame", style, swapped, residentBefore,
           ctx->roomBuiltStyle == style ? "geometry built" : "geometry left to the frame",
@@ -1482,4 +1612,60 @@ Java_com_limelight_binding_video_XrRenderer_nativeAbandonRoomAtlases(JNIEnv* env
     }
     dropPendingRoomAtlases(ctx);
     dropComingRoomModel(ctx);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetCinemaSeatPreset(JNIEnv* env, jobject thiz,
+                                                                      jlong handle, jint preset) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    int clamped = cinemaClampSeatPreset(preset);
+    int prev = atomic_exchange_explicit(&ctx->cinemaSeatPreset, clamped, memory_order_acq_rel);
+    if (prev != clamped) {
+        atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeGetCinemaSeatPreset(JNIEnv* env, jobject thiz,
+                                                                      jlong handle) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return CINEMA_SEAT_CENTER;
+    }
+    return cinemaClampSeatPreset(atomic_load_explicit(&ctx->cinemaSeatPreset, memory_order_relaxed));
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetHouseLightsPlaying(JNIEnv* env, jobject thiz,
+                                                                        jlong handle,
+                                                                        jboolean playing) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    int next = playing ? 1 : 0;
+    int prev = atomic_exchange_explicit(&ctx->houseLightsPlaying, next, memory_order_acq_rel);
+    if (prev != next) {
+        atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_XrRenderer_nativeSetLocalLighting(JNIEnv* env, jobject thiz,
+                                                                   jlong handle,
+                                                                   jboolean ambilight,
+                                                                   jint ambiLevel,
+                                                                   jboolean roomLight) {
+    XrCtx* ctx = (XrCtx*)(intptr_t)handle;
+    if (ctx == NULL) {
+        return;
+    }
+    int clampedLevel = ambiLevel < 0 ? 0 : (ambiLevel > 100 ? 100 : ambiLevel);
+    ctx->ambilightOn = ambilight ? 1 : 0;
+    ctx->ambiIntensity = clampedLevel / 100.0f;
+    ctx->roomLightOn = roomLight ? 1 : 0;
+    atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
 }

@@ -26,6 +26,8 @@ import com.limelight.local.media.SourceUnavailableException
 import com.limelight.local.media.SourceUnsupportedException
 import com.limelight.local.media.StereoHint
 import com.limelight.local.plugin.DanmakuItem
+import com.limelight.local.plugin.LiveDanmakuConfig
+import com.limelight.local.plugin.PlaybackChapter
 import com.limelight.local.plugin.PlaybackSessionController
 import com.limelight.local.plugin.ResolvedPlaybackSession
 import com.limelight.local.plugin.PluginCapability
@@ -69,6 +71,8 @@ data class PluginLaunchArgs(
     val startMs: Long,
     val durationMs: Long?,
     val parentId: String? = null,
+    val siblingQueue: List<Pair<String, String>> = emptyList(),
+    val queueIndex: Int = 0,
 )
 
 /**
@@ -87,6 +91,7 @@ object PluginPlayerLaunch {
         startMs: Long = 0L,
         durationMs: Long? = null,
         parentId: String? = null,
+        siblingQueue: List<Pair<String, String>> = emptyList(),
         stereoHint: StereoHint = StereoHint.MONO,
     ): Intent {
         val intent = Intent(context, LocalPlayerXR::class.java)
@@ -94,11 +99,12 @@ object PluginPlayerLaunch {
             .putExtra(LocalPlayerXR.EXTRA_SOURCE_ID, sourceId)
             .putExtra(LocalPlayerXR.EXTRA_ITEM_ID, itemId)
             .putExtra(LocalPlayerXR.EXTRA_START_MS, startMs.coerceAtLeast(0L))
+        // Attach headset VR launch categories (e.g. com.oculus.intent.category.VR on Quest)
+        // and FLAG_ACTIVITY_NEW_TASK so Horizon OS enters immersive mode cleanly.
         for (category in Headsets.VR_LAUNCH_CATEGORIES) {
             intent.addCategory(category)
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        com.limelight.local.privacy.PrivacyLaunchGate.stamp(intent)
         if (!title.isNullOrBlank()) {
             intent.putExtra(LocalPlayerXR.EXTRA_TITLE, title)
         }
@@ -108,10 +114,24 @@ object PluginPlayerLaunch {
         if (!parentId.isNullOrBlank()) {
             intent.putExtra(LocalPlayerXR.EXTRA_PARENT_ID, parentId)
         }
-        // The item's 3D tag from the wall (a VR180 badge plays round from its first frame);
-        // the plugin's own media hint, once loaded, goes over it
         if (stereoHint != StereoHint.MONO) {
             intent.putExtra(LocalPlayerXR.EXTRA_STEREO_HINT, stereoHint.name)
+        }
+        com.limelight.local.privacy.PrivacyLaunchGate.stamp(intent)
+        // Only opaque itemIds and display titles cross the Intent boundary (never URLs or headers).
+        // Bilateral queue validation: deduplicate, match current itemId strictly, and
+        // omit queue when current itemId is absent (degrading to 1-element queue instead of index 0).
+        val validated = PlaybackQueueValidator.validatePluginQueue(itemId, title, siblingQueue)
+        if (validated.items.size > 1) {
+            intent.putStringArrayListExtra(
+                LocalPlayerXR.EXTRA_QUEUE_IDS,
+                ArrayList(validated.items.map { it.first }),
+            )
+            intent.putStringArrayListExtra(
+                LocalPlayerXR.EXTRA_QUEUE_TITLES,
+                ArrayList(validated.items.map { it.second }),
+            )
+            intent.putExtra(LocalPlayerXR.EXTRA_QUEUE_INDEX, validated.index)
         }
         return intent
     }
@@ -127,14 +147,29 @@ object PluginPlayerLaunch {
             ?.trim()?.takeIf { it.isNotEmpty() } ?: PluginMediaSource.sourceIdFor(instanceId)
         val startMs = intent.getLongExtra(LocalPlayerXR.EXTRA_START_MS, 0L).coerceAtLeast(0L)
         val rawDur = intent.getLongExtra(LocalPlayerXR.EXTRA_DURATION_MS, 0L)
+        val title = intent.getStringExtra(LocalPlayerXR.EXTRA_TITLE)
+        val rawIds = intent.getStringArrayListExtra(LocalPlayerXR.EXTRA_QUEUE_IDS).orEmpty()
+        val rawTitles = intent.getStringArrayListExtra(LocalPlayerXR.EXTRA_QUEUE_TITLES).orEmpty()
+        val rawQueue = ArrayList<Pair<String, String>>(rawIds.size)
+        for (i in rawIds.indices) {
+            val id = rawIds[i]?.trim().orEmpty()
+            if (id.isEmpty()) continue
+            val t = rawTitles.getOrNull(i)?.trim().orEmpty().ifEmpty { id }
+            rawQueue += id to t
+        }
+        val rawIdx = intent.getIntExtra(LocalPlayerXR.EXTRA_QUEUE_INDEX, -1)
+        val validated = PlaybackQueueValidator.validatePluginQueue(itemId, title, rawQueue, rawIdx)
+        val multiQueue = validated.items.size > 1
         return PluginLaunchArgs(
             instanceId = instanceId,
             sourceId = sourceId,
             itemId = itemId,
-            title = intent.getStringExtra(LocalPlayerXR.EXTRA_TITLE),
+            title = title,
             startMs = startMs,
             durationMs = rawDur.takeIf { it > 0L },
             parentId = intent.getStringExtra(LocalPlayerXR.EXTRA_PARENT_ID)?.trim()?.takeIf { it.isNotEmpty() },
+            siblingQueue = if (multiQueue) validated.items else emptyList(),
+            queueIndex = if (multiQueue) validated.index else 0,
         )
     }
 
@@ -176,6 +211,10 @@ data class LoadedPluginMedia(
     val externalSubtitles: List<ExternalSubtitleSpec> = emptyList(),
     /** The plugin's `qualities` for this stream, in the plugin's order (may be empty). */
     val qualities: List<QualityOption> = emptyList(),
+    /** Optional chapter/segment markers (`intro`, `outro`, `sponsor`, `chapter`, `highlight`). */
+    val chapters: List<PlaybackChapter> = emptyList(),
+    /** Optional native host live danmaku descriptor (bypasses QuickJS `callMutex`). */
+    val liveDanmaku: LiveDanmakuConfig? = null,
 )
 
 /**
@@ -443,6 +482,8 @@ class PluginPlayerSession(
             sourceName = pluginSource.source.name,
             externalSubtitles = externalSubs,
             qualities = session.info.qualities,
+            chapters = session.chapters,
+            liveDanmaku = session.liveDanmaku,
         )
     }
 
@@ -549,17 +590,18 @@ class PluginPlayerSession(
         return controller?.isExpired(clockMs()) == true
     }
 
-    fun canAttemptAutoRefresh(httpStatusCode: Int?): Boolean {
+    @JvmOverloads
+    fun canAttemptAutoRefresh(httpStatusCode: Int?, forceRefresh: Boolean = false): Boolean {
         val ctrl = controller ?: return false
         val isAuthOrGone = httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
-        if (!isAuthOrGone && !ctrl.isExpired(clockMs())) return false
+        if (!forceRefresh && !isAuthOrGone && !ctrl.isExpired(clockMs())) return false
         return consecutiveReactiveRefreshes.get() < MAX_CONSECUTIVE_ERROR_REFRESHES
     }
 
     /**
-     * Fetches a new URL for the playing item when it expired or the player got HTTP
-     * 401/403/410. A new `session` from the plugin takes over the reporting as for a
-     * quality switch (protocol §11.5): `stop` for the old one and `start` for the new one
+     * Fetches a new URL for the playing item when it expired, got HTTP 401/403/410, or when
+     * [forceRefresh] is explicitly requested after a mid-playback truncation. A new `session`
+     * from the plugin takes over reporting: `stop` for the old one and `start` for the new one
      * at [currentPositionMs], then `pause` when not [playing].
      */
     @JvmOverloads
@@ -567,13 +609,15 @@ class PluginPlayerSession(
         currentPositionMs: Long,
         httpStatusCode: Int? = null,
         playing: Boolean = true,
-    ): LoadedPluginMedia? = refreshFor(loadGeneration.get(), currentPositionMs, httpStatusCode, playing)
+        forceRefresh: Boolean = false,
+    ): LoadedPluginMedia? = refreshFor(loadGeneration.get(), currentPositionMs, httpStatusCode, playing, forceRefresh)
 
     private suspend fun refreshFor(
         gen: Int,
         currentPositionMs: Long,
         httpStatusCode: Int?,
         playing: Boolean,
+        forceRefresh: Boolean = false,
     ): LoadedPluginMedia? {
         val ctrl = controller ?: return null
         val src = activeSource ?: return null
@@ -582,16 +626,17 @@ class PluginPlayerSession(
         // A newer load started (or is running): the stream this was for is going away.
         requireCurrent(gen, ctrl, itemId)
         val isHttpTriggered = httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
-        if (!isHttpTriggered && !ctrl.isExpired(clockMs())) {
+        val isReactive = forceRefresh || isHttpTriggered
+        if (!isReactive && !ctrl.isExpired(clockMs())) {
             return null
         }
-        val attempt = if (isHttpTriggered) {
+        val attempt = if (isReactive) {
             consecutiveReactiveRefreshes.incrementAndGet()
         } else {
             consecutiveProactiveRefreshes.incrementAndGet()
         }
         if (attempt > MAX_CONSECUTIVE_ERROR_REFRESHES) {
-            if (!isHttpTriggered) {
+            if (!isReactive) {
                 proactiveRefreshExhausted.set(true)
                 throw SourceUnavailableException("播放地址已过期且多次刷新仍失败，请稍后重试。")
             }
@@ -601,6 +646,7 @@ class PluginPlayerSession(
             currentPositionMs = currentPositionMs.coerceAtLeast(0L),
             httpStatusCode = httpStatusCode,
             fallbackDurationMs = fallbackDurationMs,
+            forceRefresh = forceRefresh,
         ) ?: return null
 
         val exoMediaSource = ctrl.createMediaSource(refreshed, includeSidecarSubtitles = false)
@@ -644,6 +690,8 @@ class PluginPlayerSession(
             sourceName = src.source.name,
             externalSubtitles = externalSubs,
             qualities = refreshed.info.qualities,
+            chapters = refreshed.chapters,
+            liveDanmaku = refreshed.liveDanmaku,
         )
     }
 
@@ -653,18 +701,26 @@ class PluginPlayerSession(
         callback: RefreshCallback,
     ) = refreshAsync(currentPositionMs, httpStatusCode, true, callback)
 
-    /** [refreshIfExpiredOrFailed] in the background; [playing] is whether the viewer has the player playing. */
     fun refreshAsync(
         currentPositionMs: Long,
         httpStatusCode: Int?,
         playing: Boolean,
+        callback: RefreshCallback,
+    ) = refreshAsync(currentPositionMs, httpStatusCode, playing, false, callback)
+
+    /** [refreshIfExpiredOrFailed] in the background; [forceRefresh] penetrates to controller without faking HTTP 403. */
+    fun refreshAsync(
+        currentPositionMs: Long,
+        httpStatusCode: Int?,
+        playing: Boolean,
+        forceRefresh: Boolean,
         callback: RefreshCallback,
     ) {
         // Taken now, on the caller's thread, so a load started later always wins.
         val gen = loadGeneration.get()
         launchForCallback(
             stillCurrent = { gen == loadGeneration.get() },
-            work = { refreshFor(gen, currentPositionMs, httpStatusCode, playing) },
+            work = { refreshFor(gen, currentPositionMs, httpStatusCode, playing, forceRefresh) },
             onResult = { refreshed -> if (refreshed != null) callback.onRefreshed(refreshed) else callback.onNoRefreshNeeded() },
             onError = callback::onFailed,
             onDiscarded = callback::onDiscarded,
@@ -955,6 +1011,78 @@ class PluginPlayerSession(
         )
     }
 
+    /**
+     * Starts a remote GPU stereo offload session for the currently committed plugin stream
+     * while keeping raw URLs/headers encapsulated inside `local/plugin`.
+     */
+    @JvmOverloads
+    fun startRemoteOffloadSession(
+        host: String?,
+        startMs: Long,
+        engine: String,
+        multiplier: Float,
+        convergence: Float,
+        codec: String = com.limelight.local.remote.RemoteStereoClient.DEFAULT_CODEC,
+        audioTrackIndex: Int = 0,
+        inpaint: Boolean = false,
+        authToken: String? = null,
+        vsrMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+        vfiMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+    ): com.limelight.local.remote.OffloadStartResult {
+        val ctrl = controller
+            ?: return com.limelight.local.remote.OffloadStartResult(false, error = "no_active_plugin_session")
+        return ctrl.startRemoteOffloadSession(
+            host = host,
+            startMs = startMs,
+            engine = engine,
+            multiplier = multiplier,
+            convergence = convergence,
+            codec = codec,
+            audioTrackIndex = audioTrackIndex,
+            inpaint = inpaint,
+            authToken = authToken,
+            vsrMode = vsrMode,
+            vfiMode = vfiMode,
+        )
+    }
+
+    /**
+     * Seeks an active remote GPU stereo offload session for the currently committed plugin stream
+     * without leaking raw URLs/headers outside `local/plugin`.
+     */
+    @JvmOverloads
+    fun seekRemoteOffloadSession(
+        host: String?,
+        sessionId: String?,
+        positionMs: Long,
+        engine: String,
+        multiplier: Float,
+        convergence: Float,
+        codec: String = com.limelight.local.remote.RemoteStereoClient.DEFAULT_CODEC,
+        audioTrackIndex: Int = 0,
+        inpaint: Boolean = false,
+        authToken: String? = null,
+        vsrMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+        vfiMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+    ): com.limelight.local.remote.OffloadStartResult {
+        val ctrl = controller
+            ?: return com.limelight.local.remote.OffloadStartResult(false, error = "no_active_plugin_session")
+        return ctrl.seekRemoteOffloadSession(
+            host = host,
+            sessionId = sessionId,
+            positionMs = positionMs,
+            engine = engine,
+            multiplier = multiplier,
+            convergence = convergence,
+            codec = codec,
+            audioTrackIndex = audioTrackIndex,
+            inpaint = inpaint,
+            authToken = authToken,
+            vsrMode = vsrMode,
+            vfiMode = vfiMode,
+        )
+    }
+
     private fun toLoadedMedia(
         ctrl: PlaybackSessionController,
         session: ResolvedPlaybackSession,
@@ -971,6 +1099,8 @@ class PluginPlayerSession(
         sourceName = src.source.name,
         externalSubtitles = ctrl.buildExternalSubtitleSpecs(session),
         qualities = session.info.qualities,
+        chapters = session.chapters,
+        liveDanmaku = session.liveDanmaku,
     )
 
     suspend fun reportStart(positionMs: Long, durationMs: Long): Boolean {
@@ -1163,6 +1293,7 @@ class PluginPlayerSession(
             sourceName: String,
             needsPermissionReconfirm: Boolean = false,
             mediaName: String? = null,
+            itemEverRenderedFrame: Boolean = false,
         ): PlayerErrorUi = formatPlayerError(
             error = error,
             sourceKind = sourceKind,
@@ -1170,6 +1301,7 @@ class PluginPlayerSession(
             strings = AndroidStringLookup(context),
             needsPermissionReconfirm = needsPermissionReconfirm,
             mediaName = mediaName,
+            itemEverRenderedFrame = itemEverRenderedFrame,
         )
 
         /** [mediaName] is the file's name or URL, which names an unsupported container. */
@@ -1180,6 +1312,7 @@ class PluginPlayerSession(
             strings: StringLookup,
             needsPermissionReconfirm: Boolean = false,
             mediaName: String? = null,
+            itemEverRenderedFrame: Boolean = false,
         ): PlayerErrorUi {
             val domain = findDomainException(error)
             if (domain != null) {
@@ -1213,6 +1346,38 @@ class PluginPlayerSession(
 
             if (error is PlaybackException) {
                 val code = error.errorCode
+                if (itemEverRenderedFrame) {
+                    val renderer = (error as? ExoPlaybackException)
+                        ?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER }
+                    val rendererMime = renderer?.rendererFormat?.sampleMimeType
+                    val classified = PlaybackFormatErrors.classify(code, rendererMime)
+                    // Preserve accurate codec/track diagnostics if a mid-playback track switch
+                    // genuinely exceeds capabilities or lacks a decoder.
+                    if (classified.kind == PlaybackFormatErrors.Kind.CONTAINER_UNSUPPORTED ||
+                        classified.kind == PlaybackFormatErrors.Kind.VIDEO_UNSUPPORTED ||
+                        classified.kind == PlaybackFormatErrors.Kind.VIDEO_EXCEEDS_CAPABILITIES ||
+                        classified.kind == PlaybackFormatErrors.Kind.AUDIO_UNDECODABLE ||
+                        classified.kind == PlaybackFormatErrors.Kind.AUDIO_DECODING_FAILED ||
+                        classified.kind == PlaybackFormatErrors.Kind.AUDIO_OUTPUT_FAILED
+                    ) {
+                        formatFormatError(error, strings, mediaName)?.let { return it }
+                    }
+                    if (code == PlaybackException.ERROR_CODE_DECODING_FAILED) {
+                        return PlayerErrorUi(
+                            reason = strings.get(R.string.player_error_decode_interrupted),
+                            canRetry = true,
+                        )
+                    }
+                    if (code == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                        code == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                        (code in 2000..2999 && !MidPlaybackRecoveryCoordinator.isTrueUnsupportedOrLocalPermissionError(code))
+                    ) {
+                        return PlayerErrorUi(
+                            reason = strings.get(R.string.player_error_stream_interrupted),
+                            canRetry = true,
+                        )
+                    }
+                }
                 formatFormatError(error, strings, mediaName)?.let { return it }
                 val msg = when {
                     code in 2000..2999 -> strings.get(R.string.plugin_player_error_network)
@@ -1224,8 +1389,13 @@ class PluginPlayerSession(
             }
 
             if (hasCause<IOException>(error)) {
+                val msg = if (itemEverRenderedFrame) {
+                    strings.get(R.string.player_error_stream_interrupted)
+                } else {
+                    strings.get(R.string.plugin_player_error_network)
+                }
                 return PlayerErrorUi(
-                    reason = strings.get(R.string.plugin_player_error_network),
+                    reason = msg,
                     canRetry = true,
                 )
             }
@@ -1247,10 +1417,9 @@ class PluginPlayerSession(
             val rendererFormat = renderer?.rendererFormat
             val rendererMime = rendererFormat?.sampleMimeType
             val c = PlaybackFormatErrors.classify(error.errorCode, rendererMime)
-            // An 8K (or a 5.7K VR film) past the decoder: say how big it is, so a smaller
-            // version is the thing to try
             if (renderer != null && rendererFormat != null && PlaybackFormatErrors.isOversizeVideo(
-                    c.kind, rendererFormat.width, rendererFormat.height, renderer.rendererFormatSupport)
+                    c.kind, rendererFormat.width, rendererFormat.height, renderer.rendererFormatSupport,
+                )
             ) {
                 return PlayerErrorUi(
                     reason = strings.get(R.string.player_error_video_too_large, rendererFormat.width, rendererFormat.height),
@@ -1357,11 +1526,16 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
         fun computeResumePositionMs(): Long
         fun shouldProactiveRefresh(): Boolean
         fun canAttemptReactiveRefresh(httpCode: Int?): Boolean
+        fun canAttemptForcedRefresh(): Boolean = canAttemptReactiveRefresh(null)
         fun requestRefreshAsync(
             resumePosMs: Long,
             httpCode: Int?,
             callback: PluginPlayerSession.RefreshCallback,
         )
+        fun requestForcedRefreshAsync(
+            resumePosMs: Long,
+            callback: PluginPlayerSession.RefreshCallback,
+        ) = requestRefreshAsync(resumePosMs, null, callback)
         fun onBridgesRefreshStarted()
         fun showRefreshingNotice()
         fun onRefreshedMediaReady(media: LoadedPluginMedia, effectiveStartMs: Long)
@@ -1377,10 +1551,14 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
 
     /** Bumped by every refresh and by [resetForNewItem]; an answer for another value is dropped. */
     private var refreshToken = 0
+    private var activeRefreshIsProactive = false
+    private var activeReactiveFallbackError: Throwable? = null
 
     fun resetForNewItem() {
         refreshToken++
         isRefreshInFlight = false
+        activeRefreshIsProactive = false
+        activeReactiveFallbackError = null
         proactiveFailureCount = 0
         nextProactiveAllowedAtMs = 0L
     }
@@ -1399,31 +1577,67 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
         }
         val resumePos = host.computeResumePositionMs()
         LimeLog.info("depth3d: proactively refreshing expiring plugin stream")
-        startRefresh(proactive = true, resumePosMs = resumePos, httpCode = null, fallbackError = null)
+        startRefresh(proactive = true, forceRefresh = false, resumePosMs = resumePos, httpCode = null, fallbackError = null)
         return true
     }
 
     /**
      * Called from `onPlayerError()` for plugin playback failures.
-     * Returns `true` if a reactive refresh was initiated, `false` if caller should handle failure.
+     * Returns `true` if a reactive refresh was initiated (or an in-flight proactive refresh was
+     * escalated to single-owner reactive control), `false` if caller should handle failure.
      */
     fun tryTriggerReactiveRefresh(httpCode: Int?, fallbackError: Throwable): Boolean {
-        if (isRefreshInFlight || !host.canAttemptReactiveRefresh(httpCode)) {
+        if (isRefreshInFlight) {
+            return escalateInFlightProactiveIfPossible(fallbackError)
+        }
+        if (!host.canAttemptReactiveRefresh(httpCode)) {
             return false
         }
         val resumePos = host.computeResumePositionMs()
         LimeLog.info("depth3d: refreshing plugin stream after HTTP $httpCode")
-        startRefresh(proactive = false, resumePosMs = resumePos, httpCode = httpCode, fallbackError = fallbackError)
+        startRefresh(proactive = false, forceRefresh = false, resumePosMs = resumePos, httpCode = httpCode, fallbackError = fallbackError)
+        return true
+    }
+
+    /**
+     * Mid-playback truncation forced refresh: penetrates Coordinator -> Session ->
+     * Controller with `forceRefresh = true` without faking HTTP 403.
+     */
+    fun tryTriggerForcedMidPlaybackRefresh(fallbackError: Throwable): Boolean {
+        if (isRefreshInFlight) {
+            return escalateInFlightProactiveIfPossible(fallbackError)
+        }
+        if (!host.canAttemptForcedRefresh()) {
+            return false
+        }
+        val resumePos = host.computeResumePositionMs()
+        LimeLog.info("depth3d: forcing plugin stream refresh after mid-playback truncation")
+        startRefresh(proactive = false, forceRefresh = true, resumePosMs = resumePos, httpCode = null, fallbackError = fallbackError)
+        return true
+    }
+
+    private fun escalateInFlightProactiveIfPossible(fallbackError: Throwable): Boolean {
+        if (!activeRefreshIsProactive) {
+            return false
+        }
+        activeRefreshIsProactive = false
+        activeReactiveFallbackError = fallbackError
+        host.onBridgesRefreshStarted()
+        host.showRefreshingNotice()
+        LimeLog.info("depth3d: escalated in-flight proactive refresh to reactive owner after playback error")
         return true
     }
 
     private fun startRefresh(
         proactive: Boolean,
+        forceRefresh: Boolean,
         resumePosMs: Long,
         httpCode: Int?,
         fallbackError: Throwable?,
     ) {
         isRefreshInFlight = true
+        activeRefreshIsProactive = proactive
+        activeReactiveFallbackError = fallbackError
         val token = ++refreshToken
         if (!proactive) {
             host.onBridgesRefreshStarted()
@@ -1435,19 +1649,20 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
             isRefreshInFlight = false
             return true
         }
-        host.requestRefreshAsync(resumePosMs, httpCode, object : PluginPlayerSession.RefreshCallback {
+        val cb = object : PluginPlayerSession.RefreshCallback {
             override fun onRefreshed(media: LoadedPluginMedia) {
+                val stillProactive = activeRefreshIsProactive
                 if (!settle()) return
+                activeRefreshIsProactive = false
+                activeReactiveFallbackError = null
                 proactiveFailureCount = 0
                 nextProactiveAllowedAtMs = 0L
                 if (host.isDestroyedOrFinishing()) {
                     return
                 }
-                // T3: For proactive refresh, playback kept advancing during the async fetch —
-                // resume from the LIVE player position instead of rewinding to refresh start!
-                val livePos = if (proactive) host.currentPositionMs() else 0L
-                val effectiveStartMs = if (proactive && livePos > 0L) livePos else media.resumePositionMs
-                if (proactive) {
+                val livePos = if (stillProactive) host.currentPositionMs() else 0L
+                val effectiveStartMs = if (stillProactive && livePos > 0L) livePos else media.resumePositionMs
+                if (stillProactive) {
                     host.onBridgesRefreshStarted()
                     host.showRefreshingNotice()
                 }
@@ -1455,25 +1670,33 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
             }
 
             override fun onNoRefreshNeeded() {
+                val stillProactive = activeRefreshIsProactive
+                val err = activeReactiveFallbackError ?: fallbackError
                 if (!settle()) return
-                if (!proactive && fallbackError != null && !host.isDestroyedOrFinishing()) {
-                    host.onReactiveFailure(fallbackError)
+                activeRefreshIsProactive = false
+                activeReactiveFallbackError = null
+                if (!stillProactive && err != null && !host.isDestroyedOrFinishing()) {
+                    host.onReactiveFailure(err)
                 }
             }
 
             override fun onDiscarded() {
-                // The stream it was for is gone; whatever replaced it reports on its own.
-                if (settle()) LimeLog.info("depth3d: dropped a plugin stream refresh that a newer load replaced")
+                if (settle()) {
+                    activeRefreshIsProactive = false
+                    activeReactiveFallbackError = null
+                    LimeLog.info("depth3d: dropped a plugin stream refresh that a newer load replaced")
+                }
             }
 
             override fun onFailed(error: Throwable) {
+                val stillProactive = activeRefreshIsProactive
                 if (!settle()) return
+                activeRefreshIsProactive = false
+                activeReactiveFallbackError = null
                 if (host.isDestroyedOrFinishing()) {
                     return
                 }
-                if (proactive) {
-                    // T4: Never tear down a healthy playing stream on proactive refresh failure!
-                    // Log, back off exponentially, and retry later.
+                if (stillProactive) {
                     proactiveFailureCount++
                     val idx = (proactiveFailureCount - 1).coerceIn(0, proactiveBackoffMs.lastIndex)
                     val backoffMs = proactiveBackoffMs[idx]
@@ -1487,7 +1710,12 @@ class PluginRefreshCoordinator @JvmOverloads constructor(
                     host.onReactiveFailure(error)
                 }
             }
-        })
+        }
+        if (forceRefresh) {
+            host.requestForcedRefreshAsync(resumePosMs, cb)
+        } else {
+            host.requestRefreshAsync(resumePosMs, httpCode, cb)
+        }
     }
 
     companion object {

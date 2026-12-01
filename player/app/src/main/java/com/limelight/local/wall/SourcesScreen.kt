@@ -199,11 +199,20 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
 
         // Main list (left: 40dp, top: 206dp, width: 1200dp)
         LazyColumn(
-            Modifier.offset(40.dp, 206.dp).width(1200.dp).height(494.dp),
+            Modifier
+                .fillMaxSize()
+                .padding(start = 40.dp, end = 40.dp, top = 206.dp),
             contentPadding = PaddingValues(bottom = 48.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (activeTab == SourcesTab.SOURCES) {
+                item("remote-console-discovery") {
+                    RemoteConsoleDiscoveryCard(
+                        discovery = nav.remoteConsoleDiscovery(),
+                        onOpenQrDialog = { nav.openRemoteConsole() },
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
                 // Local source
                 item("local") {
                     val count = (model.shelves[LocalVideoSource.ID] as? Load.Ready)?.value?.firstOrNull()?.category?.count
@@ -220,24 +229,35 @@ fun SourcesScreen(model: WallModel, nav: WallNav, initialTab: SourcesTab = Sourc
                     )
                 }
 
-                // WebDAV source (when configured)
-                val wd = sources.firstOrNull { it.source.kind == SourceKind.WEBDAV }
-                if (wd != null) {
-                    item("webdav") {
-                        val shelfState = model.shelves[WebDavSource.ID]
-                        val problem = (shelfState as? Load.Failed)?.let {
-                            stringResource(R.string.plugin_status_unreachable)
-                        }
-                        ManagementRow(
-                            icon = WallIcons.Cloud,
-                            title = wd.source.name,
-                            sub = wd.source.description,
-                            dangerStatus = problem.takeUnless { privacy.isHidden(wd.source.id) },
-                            locked = privacy.isProtected(wd.source.id),
-                            mutedStatus = privacyStatus(privacy, wd.source.id),
-                            onClick = { nav.openSourceManage(wd.source.id) },
-                        )
+                // Mounted USB OTG drives
+                val usbList = sources.filter { it.source.id.startsWith("usb:") }
+                items(usbList, key = { it.source.id }) { usb ->
+                    ManagementRow(
+                        icon = WallIcons.Folder,
+                        title = usb.source.name,
+                        sub = usb.source.description,
+                        locked = privacy.isProtected(usb.source.id),
+                        mutedStatus = privacyStatus(privacy, usb.source.id),
+                        onClick = { nav.openSourceManage(usb.source.id) },
+                    )
+                }
+
+                // Multi-instance encrypted WebDAV sources
+                val wdList = sources.filter { it.source.kind == SourceKind.WEBDAV }
+                items(wdList, key = { "webdav:${it.source.id}" }) { wd ->
+                    val shelfState = model.shelves[wd.source.id]
+                    val problem = (shelfState as? Load.Failed)?.let {
+                        stringResource(R.string.plugin_status_unreachable)
                     }
+                    ManagementRow(
+                        icon = WallIcons.Cloud,
+                        title = wd.source.name,
+                        sub = wd.source.description,
+                        dangerStatus = problem.takeUnless { privacy.isHidden(wd.source.id) },
+                        locked = privacy.isProtected(wd.source.id),
+                        mutedStatus = privacyStatus(privacy, wd.source.id),
+                        onClick = { nav.openSourceManage(wd.source.id) },
+                    )
                 }
 
                 // SMB shares, one row each
@@ -1040,7 +1060,9 @@ fun PluginDetailScreen(model: WallModel, nav: WallNav, page: Page.PluginDetail) 
             val permLines = PluginPermissionSummary.detailLines(manifest.permissions, strings)
 
             LazyColumn(
-                Modifier.offset(64.dp, 128.dp).width(1152.dp).height(560.dp),
+                Modifier
+                    .fillMaxSize()
+                    .padding(start = 64.dp, end = 64.dp, top = 128.dp),
                 contentPadding = PaddingValues(bottom = 48.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
@@ -1332,7 +1354,9 @@ fun RepoBrowseScreen(model: WallModel, nav: WallNav, page: Page.RepoBrowse) {
 
         val entries = index?.plugins.orEmpty()
         LazyColumn(
-            Modifier.offset(40.dp, 176.dp).width(1200.dp).height(520.dp),
+            Modifier
+                .fillMaxSize()
+                .padding(start = 40.dp, end = 40.dp, top = 176.dp),
             contentPadding = PaddingValues(bottom = 48.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

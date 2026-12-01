@@ -295,43 +295,113 @@ class PaletteRenderer {
 
     private fun drawTab3d(c: PaletteController) {
         val s = c.strings
-        val strengthErr = c.strengthDisabledMessage
-        if (strengthErr != null) {
-            drawDisabledRow(c, 0, s.row3dStrength, strengthErr)
-        } else {
-            drawChipsRow(
-                c, 0, s.row3dStrength,
-                arrayOf(s.strengthOff, s.strengthSoft, s.strengthStandard, s.strengthStrong),
-                c.effectiveStrength.ordinal, enabled = true,
-            )
-        }
         val imm = c.immersiveStrings
-        drawChipsRow(
-            c, 1, s.row3dSource,
-            arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu, imm.source180, imm.source360),
-            c.effectiveSourceFormat.ordinal, enabled = true,
-        )
         if (c.immersiveActive) {
-            // A round picture: how its eyes are packed, in place of the danmaku's float
+            val strengthErr = c.strengthDisabledMessage ?: imm.strengthReason
+            drawDisabledRow(c, 0, s.row3dStrength, strengthErr)
+            drawChipsRow(
+                c, 1, s.row3dSource,
+                arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu, imm.source180, imm.source360),
+                c.effectiveSourceFormat.ordinal, enabled = true,
+            )
             drawChipsRow(
                 c, 2, imm.rowLayout,
                 arrayOf(imm.layoutMono, imm.layoutSbs, imm.layoutOu),
                 c.effectiveImmersiveLayout.ordinal, enabled = true,
             )
-            // How it goes up, with the way out for a headset that shows it wrong or not at all
             drawChipsRowWithHint(
                 c, imm.rowDisplay,
                 arrayOf(imm.displayStandard, imm.displayCompat),
                 if (c.global.immersiveOwnPass) 1 else 0,
                 imm.displayHint,
             )
-        } else {
-            drawFloatRow(c, 2, s.row3dFloat)
-            drawChipsRow(
-                c, 3, s.row3dLayer,
-                arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
-                c.global.depthLayer.ordinal, enabled = true,
-            )
+            return
+        }
+        when (c.tab3dPage) {
+            0 -> {
+                val strengthErr = c.strengthDisabledMessage
+                if (strengthErr != null) {
+                    drawDisabledRow(c, 0, s.row3dStrength, strengthErr)
+                } else {
+                    drawSliderRow(
+                        c, 0, s.row3dStrength,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_3D, 0, 0),
+                        valueText = c.formatDepthMultValue(),
+                        onDetent = c.effectiveDepthMultTenths in PaletteController.DEPTH_MULT_DETENTS,
+                        ticks = PaletteController.DEPTH_MULT_TICKS,
+                        enabled = true,
+                    )
+                }
+                drawSliderRow(
+                    c, 1, s.row3dPopout,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_3D, 0, 1),
+                    valueText = c.formatPopoutOffsetValue(),
+                    onDetent = c.global.popoutOffsetHundredths == 0,
+                    ticks = floatArrayOf(0.0f, 0.5f, 1.0f),
+                    enabled = true,
+                )
+                drawChipsRow(
+                    c, 2, s.row3d4kStrategy,
+                    arrayOf(s.strategy4kFusion, s.strategy4kNative),
+                    if (c.global.proxy4kFusion) 0 else 1,
+                    enabled = true,
+                )
+                val engIdx = PaletteController.ENGINE_CHIP_ORDER.indexOf(c.global.renderEngine).let { idx ->
+                    if (idx >= 0) idx
+                    else if (com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(c.global.renderEngine)) 1
+                    else 0
+                }
+                drawCompactRowWithFooter(
+                    c = c,
+                    label = s.row3dEngine,
+                    options = arrayOf(s.engineLocal, s.engineRemoteDav2, s.engineRemotePro2),
+                    selected = engIdx,
+                    footerText = s.tab3dMoreFooter,
+                    footerHot = c.hover == PaletteHover.Tab3dMoreFooter,
+                )
+            }
+            PaletteController.TAB3D_PAGE_ENHANCE -> {
+                drawChipsRow(
+                    c, 0, s.row3dRemoteVsr,
+                    PaletteController.vsrModeChipLabels(s),
+                    c.activeVsrChipIndex(),
+                    enabled = true,
+                )
+                drawChipsRow(
+                    c, 1, s.row3dRemoteVfi,
+                    arrayOf(s.vfiOff, s.vfiRife2x),
+                    c.activeVfiChipIndex(),
+                    enabled = true,
+                )
+                drawChipsRow(
+                    c, 2, s.row3dInpaint,
+                    arrayOf(s.inpaintStandard, s.inpaintRefine),
+                    if (c.global.offloadInpaint) 1 else 0,
+                    enabled = true,
+                )
+                val statusHint = if (com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(c.global.renderEngine)) {
+                    null
+                } else if (c.global.proxy4kFusion) {
+                    s.tab3dLocalSgsrOnHint
+                } else {
+                    s.tab3dLocalSgsrOffHint
+                }
+                drawSplitNavRow(c, 3, s.tab3dBackMain, s.tab3dMoreSource, enabled = true, statusText = statusHint)
+            }
+            else -> {
+                drawChipsRow(
+                    c, 0, s.row3dSource,
+                    arrayOf(s.sourceAuto, s.sourceSbs, s.sourceOu, imm.source180, imm.source360),
+                    c.effectiveSourceFormat.ordinal, enabled = true,
+                )
+                drawFloatRow(c, 1, s.row3dFloat)
+                drawChipsRow(
+                    c, 2, s.row3dLayer,
+                    arrayOf(s.layerOff, s.layerShallow, s.layerMedium, s.layerDeep),
+                    c.global.depthLayer.ordinal, enabled = true,
+                )
+                drawNavRow(c, 3, s.tab3dBack, forward = false, enabled = true)
+            }
         }
     }
 
@@ -382,11 +452,39 @@ class PaletteRenderer {
     }
 
     private fun drawTabScreen(c: PaletteController) {
-        if (c.screenPage == PaletteController.SCREEN_PAGE_HAND_MODE) {
+        if (c.isHandModePage(c.screenPage)) {
             drawTabScreenHandMode(c)
             return
         }
         val s = c.strings
+        if (!c.isDreamaHost) {
+            if (c.screenPage == 1) {
+                drawChipsRow(
+                    c, 0, s.rowCinemaHall,
+                    arrayOf(s.envGrandCinema, s.envHomeTheater, s.envMoonlitLake, s.envSynthwave),
+                    c.activeCinemaHallChipIndex(),
+                    enabled = true,
+                )
+                drawChipsRow(
+                    c, 1, s.rowCinemaSeat,
+                    arrayOf(s.seatCenter, s.seatFront, s.seatBack, s.seatRecline),
+                    c.activeSeatChipIndex(),
+                    enabled = true,
+                )
+                drawChipsRow(
+                    c, 2, s.rowAspectRatio,
+                    arrayOf(s.aspectAuto, s.aspect169, s.aspect219, s.aspect43),
+                    c.aspectRatioMode.ordinal,
+                    enabled = true,
+                )
+                drawSplitNavRow(c, 3, s.screenCinemaBack, s.screenKeymapLink, enabled = true, statusText = null)
+                return
+            }
+            if (c.screenPage == 2) {
+                drawQuestKeymapCheatSheet(c)
+                return
+            }
+        }
         val sizeErr = c.screenSizeDisabledMessage
         if (sizeErr != null) {
             drawDisabledRow(c, 0, s.rowScreenSize, sizeErr)
@@ -403,7 +501,7 @@ class PaletteRenderer {
         val distErr = c.screenDistDisabledMessage
         if (distErr != null) {
             drawDisabledRow(c, 1, s.rowScreenDist, distErr)
-        } else {
+        } else if (c.isDreamaHost || c.showGiantChipOnDistRow) {
             // [巨幕] chip, the distance, then its track (the 3D page's float row layout)
             drawChipSliderRow(
                 c, 1, s.rowScreenDist,
@@ -413,6 +511,15 @@ class PaletteRenderer {
                 ticks = ScreenReadout.DIST_TICK_POSITIONS,
                 valueText = c.formatDistValue(),
                 valueOnDetent = PaletteController.isDistDetent(c.global.screenDistM),
+            )
+        } else {
+            drawSliderRow(
+                c, 1, s.rowScreenDist,
+                progress = c.sliderNormalized(XrShared.PALETTE_TAB_SCREEN, 0, 1),
+                valueText = c.formatDistValue(),
+                onDetent = PaletteController.isDistDetent(c.global.screenDistM),
+                ticks = ScreenReadout.DIST_TICK_POSITIONS,
+                enabled = true,
             )
         }
         val curveErr = c.curvatureDisabledMessage
@@ -434,12 +541,29 @@ class PaletteRenderer {
             // The way to 「手模式」 stays, the gesture hint goes with the room
             drawFooterDivider()
             drawScreenMoreLink(c)
-        } else {
+        } else if (c.isDreamaHost) {
             drawChipsRowWithHint(
                 c, s.rowScreenEnv,
                 arrayOf(s.envPassthrough, s.envDim, s.envTheater, s.envVoid),
                 c.global.environment.ordinal,
-                if (c.isDreamaHost) c.hostStrings.hostScreenGestureHint else s.screenGestureHint,
+                c.hostStrings.hostScreenGestureHint,
+                screenMoreLink = true,
+            )
+        } else {
+            drawCompactRowWithFooter(
+                c = c,
+                label = s.rowScreenEnv,
+                options = arrayOf(
+                    s.envGrandCinema,
+                    s.envHomeTheater,
+                    s.envMoonlitLake,
+                    s.envSynthwave,
+                    s.envDimCompact,
+                    s.envVoid,
+                ),
+                selected = c.activeScreenEnvChipIndex(),
+                footerText = s.screenKeymapFooter,
+                footerHot = c.hover == PaletteHover.ScreenKeymapFooter,
                 screenMoreLink = true,
             )
         }
@@ -504,24 +628,183 @@ class PaletteRenderer {
         canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
     }
 
-    /** The 「手模式 ›」 pill at the right of the 屏幕 tab's footer strip (y = 718..760). */
-    private fun drawScreenMoreLink(c: PaletteController) {
+    /** The 「手模式 ›」 pill at the right of the 屏幕/舒适 tab's footer strip. */
+    private fun drawScreenMoreLink(c: PaletteController, pillTop: Float = 718f, pillBot: Float = 760f) {
         val x0 = PaletteController.SCREEN_MORE_BTN_X0
         val x1 = PaletteController.SCREEN_MORE_BTN_X1
         val hot = c.hover is PaletteHover.ScreenMoreFooter
         paint.style = Paint.Style.FILL
         paint.color = if (hot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
-        rect.set(x0, 718f, x1, 760f)
+        rect.set(x0, pillTop, x1, pillBot)
         canvas.drawRoundRect(rect, 14f, 14f, paint)
 
-        textPaint.typeface = regularTypeface
+        textPaint.typeface = if (hot) boldTypeface else regularTypeface
         textPaint.textSize = 25f
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = if (hot) COLOR_TEXT else COLOR_TEXT2
         canvas.drawText(
             ellipsize("${c.strings.screenMoreHandMode}  ›", x1 - x0 - 16f),
-            (x0 + x1) * 0.5f, 748f, textPaint,
+            (x0 + x1) * 0.5f, (pillTop + pillBot) * 0.5f + 9f, textPaint,
         )
+    }
+
+    /** Crisp 2-column controller keymap cheat sheet right inside VR. */
+    private fun drawQuestKeymapCheatSheet(c: PaletteController) {
+        val leftLines = arrayOf(
+            "按住侧键 Grip" to "前后推拉距(0.5-40m) / 拖屏",
+            "双侧键同按" to "双手开合缩放尺寸(30°-105°)",
+            "双击侧键" to "影院模式一键归位银幕框",
+            "左摇杆 上/下" to "3D 深度倍率 ±0.1x (0.0-5.0x)",
+            "左摇杆 左/右" to "切上一集 / 下一集",
+            "L3 左摇杆按下" to "一键视线回正 (躺平神器)",
+        )
+        val rightLines = arrayOf(
+            "右摇杆 上/下" to "实时音量 ±5%",
+            "右摇杆 左/右" to "快退/快进 10s (长推右2.0x)",
+            "R3 右摇杆按下" to "换影院座位 (面板内=重置)",
+            "A / X / Y" to "A暂停·长按2x / X暂停 / Y弹幕",
+            "B 键" to "撤销调屏 / 关面板 / 双击退",
+            "Menu / 点空白" to "呼出/收起悬浮控制台",
+        )
+        val topY = XrShared.PALETTE_ROW_Y0 + 18f
+        val lineStep = 68f
+        textPaint.textAlign = Paint.Align.LEFT
+        for (i in leftLines.indices) {
+            val y = topY + i * lineStep
+            textPaint.typeface = boldTypeface
+            textPaint.textSize = 24f
+            textPaint.color = COLOR_AMBER
+            canvas.drawText(leftLines[i].first, 40f, y, textPaint)
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 22f
+            textPaint.color = COLOR_TEXT
+            canvas.drawText(leftLines[i].second, 40f, y + 28f, textPaint)
+
+            textPaint.typeface = boldTypeface
+            textPaint.textSize = 24f
+            textPaint.color = COLOR_AMBER
+            canvas.drawText(rightLines[i].first, 532f, y, textPaint)
+            textPaint.typeface = regularTypeface
+            textPaint.textSize = 22f
+            textPaint.color = COLOR_TEXT
+            canvas.drawText(rightLines[i].second, 532f, y + 28f, textPaint)
+        }
+        drawNavRow(c, 3, c.strings.screenKeymapBack, forward = false, enabled = true)
+    }
+
+    /** Compact Row 3 chips + interactive bottom footer link (used by Tab 0 & Tab 1). */
+    private fun drawCompactRowWithFooter(
+        c: PaletteController,
+        label: String,
+        options: Array<String>,
+        selected: Int,
+        footerText: String,
+        footerHot: Boolean,
+        screenMoreLink: Boolean = false,
+    ) {
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + 3 * XrShared.PALETTE_ROW_H).toFloat()
+        val rw = XrShared.PALETTE_ROW_W.toFloat()
+        val rowTop = ry + 4f
+        val rowBot = ry + 98f
+        val rowMid = (rowTop + rowBot) * 0.5f
+        val hovered = rowHover(c, 3) != null
+        if (hovered) {
+            paint.style = Paint.Style.FILL
+            paint.color = COLOR_ROW_HOVER
+            rect.set(rx, rowTop, rx + rw, rowBot)
+            canvas.drawRoundRect(rect, ROW_RADIUS, ROW_RADIUS, paint)
+        }
+        textPaint.typeface = regularTypeface
+        textPaint.textSize = 32f
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = if (hovered) COLOR_TEXT else COLOR_TEXT2
+        canvas.drawText(label, rx + XrShared.PALETTE_LABEL_OFFSET_X, rowMid + 11f, textPaint)
+
+        val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
+        val totalW = XrShared.PALETTE_CTRL_W.toFloat()
+        val count = options.size
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
+        val chipH = 72f
+        val chipY = rowMid - chipH * 0.5f
+        val hoverChip = rowHover(c, 3)?.chipIndex ?: -1
+        for (i in 0 until count) {
+            val cx = startX + i * (chipW + gap)
+            val isSel = i == selected
+            val isHot = i == hoverChip
+            paint.style = Paint.Style.FILL
+            paint.color = when {
+                isSel -> COLOR_AMBER
+                isHot -> COLOR_CHIP_HOVER_BG
+                else -> COLOR_CHIP_BG
+            }
+            rect.set(cx, chipY, cx + chipW, chipY + chipH)
+            canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
+
+            textPaint.typeface = if (isSel) boldTypeface else regularTypeface
+            textPaint.textSize = if (count >= 6) 24f else 26f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = when {
+                isSel -> COLOR_ON_AMBER
+                isHot -> COLOR_TEXT
+                else -> COLOR_TEXT2
+            }
+            canvas.drawText(options[i], cx + chipW * 0.5f, chipY + chipH * 0.5f + 9f, textPaint)
+        }
+
+        if (c.isRowResetVisible(c.activeTab, c.activePage, 3)) {
+            val hitCx = rx + XrShared.PALETTE_RESET_OFFSET_X + XrShared.PALETTE_RESET_SIZE * 0.5f
+            val visSize = 76f
+            val hot = rowHover(c, 3)?.onReset == true
+            paint.style = Paint.Style.FILL
+            paint.color = if (hot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+            rect.set(hitCx - visSize * 0.5f, rowMid - visSize * 0.5f, hitCx + visSize * 0.5f, rowMid + visSize * 0.5f)
+            canvas.drawRoundRect(rect, 20f, 20f, paint)
+            drawResetIcon(hitCx, rowMid, if (hot) COLOR_TEXT else COLOR_TEXT2)
+        }
+
+        // Unified rounded pill footer matching Tab 2 / Tab 3 nav rows with clean corner clearance
+        if (screenMoreLink) {
+            val recHot = c.hover == PaletteHover.ScreenRecenterFooter
+            val recX0 = rx + 20f
+            val recX1 = PaletteController.SCREEN_RECENTER_BTN_X1
+            paint.style = Paint.Style.FILL
+            paint.color = if (recHot) COLOR_AMBER else COLOR_CHIP_BG
+            rect.set(recX0, 706f, recX1, 752f)
+            canvas.drawRoundRect(rect, 18f, 18f, paint)
+            textPaint.typeface = boldTypeface
+            textPaint.textSize = 25f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (recHot) COLOR_ON_AMBER else COLOR_AMBER
+            canvas.drawText(ellipsize(c.strings.screenRecenterBtn, recX1 - recX0 - 20f), (recX0 + recX1) * 0.5f, 738f, textPaint)
+
+            val midX0 = recX1 + 12f
+            val midX1 = PaletteController.SCREEN_MORE_BTN_X0 - 12f
+            paint.style = Paint.Style.FILL
+            paint.color = if (footerHot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+            rect.set(midX0, 706f, midX1, 752f)
+            canvas.drawRoundRect(rect, 18f, 18f, paint)
+            textPaint.typeface = if (footerHot) boldTypeface else regularTypeface
+            textPaint.textSize = 25f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
+            canvas.drawText(ellipsize(footerText, midX1 - midX0 - 20f), (midX0 + midX1) * 0.5f, 738f, textPaint)
+
+            drawScreenMoreLink(c, pillTop = 706f, pillBot = 752f)
+        } else {
+            val leftPillRight = rx + rw - 20f
+            paint.style = Paint.Style.FILL
+            paint.color = if (footerHot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+            rect.set(rx + 20f, 706f, leftPillRight, 752f)
+            canvas.drawRoundRect(rect, 18f, 18f, paint)
+
+            textPaint.typeface = if (footerHot) boldTypeface else regularTypeface
+            textPaint.textSize = 27f
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
+            canvas.drawText(ellipsize(footerText, (leftPillRight - (rx + 44f)) - 20f), rx + 44f, 738f, textPaint)
+        }
     }
 
     /**
@@ -759,109 +1042,15 @@ class PaletteRenderer {
     }
 
     private fun drawTabSubAudio(c: PaletteController) {
-        if (c.qualityLayout) {
-            drawTabSubAudioWithQuality(c)
-            return
-        }
-        val s = c.strings
-        if (c.subtitlePage == 0) {
-            if (c.subtitleGlUnavailable) {
-                drawDisabledRow(c, 0, s.rowSubtitle, s.subGlUnavailableReason)
-            } else if (c.subtitleTracks.isEmpty()) {
-                drawDisabledRow(c, 0, s.rowSubtitle, s.subtitleNoneReason)
-            } else {
-                val subLabel = c.selectedSubtitleTrack?.label ?: s.subtitleOff
-                drawStepperRow(c, 0, s.rowSubtitle, subLabel)
-            }
-            if (c.audioTracks.size <= 1) {
-                drawDisabledRow(c, 1, s.rowAudio, s.audioSingleReason)
-            } else {
-                val audLabel = c.selectedAudioTrack?.label.orEmpty()
-                drawStepperRow(c, 1, s.rowAudio, audLabel)
-            }
-
-            val subStyleEnabled = c.subtitleTracks.isNotEmpty() && c.selectedSubtitleIndex > 0 &&
-                !c.subtitleLoadFailed && !c.selectedSubtitleIsUnsupported && !c.subtitleGlUnavailable
-            val unsupMsg = c.subtitleUnsupportedMessage
-            if (c.subtitleGlUnavailable) {
-                drawDisabledRow(c, 2, s.rowSubSize, s.subGlUnavailableReason)
-            } else if (c.subtitleLoadFailed && c.selectedSubtitleIndex > 0) {
-                drawSubtitleFailedRow(c, 2)
-            } else if (unsupMsg != null) {
-                drawDisabledRow(c, 2, s.rowSubSize, unsupMsg)
-            } else if (c.selectedSubtitleIsBitmap) {
-                drawSliderRow(
-                    c, 2, s.rowSubScale,
-                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 2),
-                    valueText = "${c.global.subtitleBitmapScalePct}%",
-                    onDetent = c.global.subtitleBitmapScalePct == PaletteController.DEFAULT_SUB_BITMAP_SCALE,
-                    ticks = null,
-                    enabled = subStyleEnabled,
-                )
-            } else {
-                drawChipsRow(
-                    c, 2, s.rowSubSize,
-                    arrayOf(s.sizeSmall, s.sizeMedium, s.sizeLarge),
-                    c.global.subtitleTextSize.ordinal,
-                    enabled = subStyleEnabled,
-                )
-            }
-
-            if (c.canShowSubtitleMoreFooter) {
-                drawSubtitlePosRowWithMoreFooter(c)
-            } else if (c.showSubtitleStoragePermHint) {
-                drawSubtitlePosRowWithStoragePermFooter(c, subStyleEnabled)
-            } else {
-                drawChipsRow(
-                    c, 3, s.rowSubPos,
-                    arrayOf(s.subPosBelow, s.subPosInside),
-                    c.global.subtitlePosition.ordinal,
-                    enabled = subStyleEnabled,
-                )
-            }
-        } else {
-            if (c.selectedSubtitleIsBitmap) {
-                drawDisabledRow(c, 0, s.rowSubBg, s.subBgBitmapDisabled)
-            } else {
-                drawChipsRow(
-                    c, 0, s.rowSubBg,
-                    arrayOf(s.subBgNone, s.subBgSemi),
-                    c.global.subtitleBackground.ordinal,
-                    enabled = true,
-                )
-            }
-            drawSliderRow(
-                c, 1, s.rowSubOffset,
-                progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 1),
-                valueText = c.formatSubOffsetValue(),
-                onDetent = c.video.subtitleOffsetMs == 0L,
-                ticks = floatArrayOf(0.5f),
-                enabled = true,
-            )
-            if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
-                drawSliderRow(
-                    c, 2, s.rowSubHeight,
-                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 2),
-                    valueText = c.formatSubPosValue(),
-                    onDetent = abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.05f,
-                    ticks = floatArrayOf((PaletteController.DEFAULT_SUB_POS_DEG - 1.0f) / 11.0f),
-                    enabled = true,
-                )
-            } else {
-                drawDisabledRow(c, 2, s.rowSubDepth, s.subDepthBelowFlat)
-            }
-            if (c.showSubtitleStoragePermHint) {
-                drawNavRowWithStoragePermFooter(c, 3, s.danmakuBack, forward = false, enabled = true, hintText = s.subStoragePermHint)
-            } else {
-                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
-            }
-        }
+        drawTabSubAudioWithQuality(c)
     }
 
     /**
-     * 字幕音轨 tab for plugin playback: three pages with a 清晰度 row on page 0
-     * (layout table in [SubtitleTabLayout]). Page 0 keeps the rows people reach for
-     * mid-film (字幕, 音轨, 清晰度); the subtitle styling rows move one page down.
+     * Unified 画质音字 tab across all sources (plugin, local, SMB, WebDAV):
+     * P0: 清晰度(stepper or decoded spec), 播放音量(0-100%), 倍速循环(5 speeds + loop), 音轨与字幕 ›
+     * P1: 字幕, 音轨, 字号/缩放, ‹ 返回画质 │ 位置 · 背景 · 偏移 ›
+     * P2: 字幕位置, 背景, 偏移, ‹ 返回音字 (│ 画面内高度 › when INSIDE)
+     * P3: 画面内高度, ‹ 返回样式
      */
     private fun drawTabSubAudioWithQuality(c: PaletteController) {
         val s = c.strings
@@ -869,6 +1058,31 @@ class PaletteRenderer {
             !c.subtitleLoadFailed && !c.selectedSubtitleIsUnsupported && !c.subtitleGlUnavailable
         when (c.subtitlePage) {
             0 -> {
+                if (c.quality.selectable) {
+                    val shown = c.quality.shownOption
+                    drawStepperRow(
+                        c, 0, s.rowQuality, c.qualityValueLabel,
+                        suffix = c.qualityValueSuffix,
+                        suffixIsReason = shown?.locked == true,
+                        prevEnabled = !c.quality.atStart,
+                        nextEnabled = !c.quality.atEnd,
+                        changing = c.qualityRowPending,
+                    )
+                } else {
+                    drawSpecReadoutRow(c, 0, s.rowQuality, c.qualitySpecReadout)
+                }
+                drawSliderRow(
+                    c, 1, s.rowVolume,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 0, 1),
+                    valueText = "${c.volumePct}%",
+                    onDetent = c.volumePct == 50,
+                    ticks = floatArrayOf(0.5f),
+                    enabled = true,
+                )
+                drawSpeedLoopChipsRow(c, 2, s.rowSpeedLoop)
+                drawNavRow(c, 3, s.tabSubToTracks, forward = true, enabled = true)
+            }
+            1 -> {
                 if (c.subtitleGlUnavailable) {
                     drawDisabledRow(c, 0, s.rowSubtitle, s.subGlUnavailableReason)
                 } else if (c.subtitleTracks.isEmpty()) {
@@ -877,40 +1091,26 @@ class PaletteRenderer {
                     drawStepperRow(c, 0, s.rowSubtitle, c.selectedSubtitleTrack?.label ?: s.subtitleOff)
                 }
                 if (c.audioTracks.size <= 1) {
-                    drawDisabledRow(c, 1, s.rowAudio, s.audioSingleReason)
+                    val singleAud = c.selectedAudioTrack?.label?.takeIf { it.isNotBlank() }
+                    if (singleAud != null) {
+                        drawSpecReadoutRow(c, 1, s.rowAudio, singleAud)
+                    } else {
+                        drawDisabledRow(c, 1, s.rowAudio, s.audioSingleReason)
+                    }
                 } else {
                     drawStepperRow(c, 1, s.rowAudio, c.selectedAudioTrack?.label.orEmpty())
                 }
-                val qualityReason = c.qualityDisabledReason
-                if (qualityReason != null) {
-                    drawDisabledRow(c, 2, s.rowQuality, qualityReason)
-                } else {
-                    val shown = c.quality.shownOption
-                    drawStepperRow(
-                        c, 2, s.rowQuality, c.qualityValueLabel,
-                        suffix = c.qualityValueSuffix,
-                        suffixIsReason = shown?.locked == true,
-                        prevEnabled = !c.quality.atStart,
-                        nextEnabled = !c.quality.atEnd,
-                        changing = c.qualityRowPending,
-                    )
-                }
                 val unsupMsg = c.subtitleUnsupportedMessage
                 if (c.subtitleGlUnavailable) {
-                    drawDisabledRow(c, 3, s.rowSubSize, s.subGlUnavailableReason)
+                    drawDisabledRow(c, 2, s.rowSubSize, s.subGlUnavailableReason)
                 } else if (c.subtitleLoadFailed && c.selectedSubtitleIndex > 0) {
-                    drawSubtitleFailedRow(c, 3)
+                    drawSubtitleFailedRow(c, 2)
                 } else if (unsupMsg != null) {
-                    drawDisabledRow(c, 3, s.rowSubSize, unsupMsg)
-                } else {
-                    drawNavRow(c, 3, s.subtitleMoreStyle, forward = true, enabled = subStyleEnabled)
-                }
-            }
-            1 -> {
-                if (c.selectedSubtitleIsBitmap) {
+                    drawDisabledRow(c, 2, s.rowSubSize, unsupMsg)
+                } else if (c.selectedSubtitleIsBitmap) {
                     drawSliderRow(
-                        c, 0, s.rowSubScale,
-                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 0),
+                        c, 2, s.rowSubScale,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 1, 2),
                         valueText = "${c.global.subtitleBitmapScalePct}%",
                         onDetent = c.global.subtitleBitmapScalePct == PaletteController.DEFAULT_SUB_BITMAP_SCALE,
                         ticks = null,
@@ -918,59 +1118,153 @@ class PaletteRenderer {
                     )
                 } else {
                     drawChipsRow(
-                        c, 0, s.rowSubSize,
+                        c, 2, s.rowSubSize,
                         arrayOf(s.sizeSmall, s.sizeMedium, s.sizeLarge),
                         c.global.subtitleTextSize.ordinal,
                         enabled = subStyleEnabled,
                     )
                 }
+                val permStatus = if (c.showSubtitleStoragePermHint) s.subStoragePermHint else null
+                if (subStyleEnabled) {
+                    drawSplitNavRow(
+                        c, 3, s.tabSubBackQuality, s.tabSubToStyle,
+                        enabled = true, statusText = permStatus,
+                        storagePermFooter = permStatus != null,
+                    )
+                } else if (permStatus != null) {
+                    drawNavRowWithStoragePermFooter(c, 3, s.tabSubBackQuality, forward = false, enabled = true, hintText = permStatus)
+                } else {
+                    drawNavRow(c, 3, s.tabSubBackQuality, forward = false, enabled = true)
+                }
+            }
+            2 -> {
                 drawChipsRow(
-                    c, 1, s.rowSubPos,
+                    c, 0, s.rowSubPos,
                     arrayOf(s.subPosBelow, s.subPosInside),
                     c.global.subtitlePosition.ordinal,
                     enabled = subStyleEnabled,
                 )
                 if (c.selectedSubtitleIsBitmap) {
-                    drawDisabledRow(c, 2, s.rowSubBg, s.subBgBitmapDisabled)
+                    drawDisabledRow(c, 1, s.rowSubBg, s.subBgBitmapDisabled)
                 } else {
                     drawChipsRow(
-                        c, 2, s.rowSubBg,
+                        c, 1, s.rowSubBg,
                         arrayOf(s.subBgNone, s.subBgSemi),
                         c.global.subtitleBackground.ordinal,
                         enabled = subStyleEnabled,
                     )
                 }
-                val more = if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
-                    s.subtitleMoreOffsetHeight
-                } else {
-                    s.subtitleMoreOffsetDepth
-                }
-                drawSplitNavRow(c, 3, s.danmakuBack, more, enabled = true, statusText = null)
-            }
-            else -> {
                 drawSliderRow(
-                    c, 0, s.rowSubOffset,
-                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 2, 0),
+                    c, 2, s.rowSubOffset,
+                    progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 2, 2),
                     valueText = c.formatSubOffsetValue(),
                     onDetent = c.video.subtitleOffsetMs == 0L,
                     ticks = floatArrayOf(0.5f),
                     enabled = subStyleEnabled,
                 )
                 if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
+                    drawSplitNavRow(c, 3, s.tabSubBackTracks, s.tabSubToHeight, enabled = true, statusText = null)
+                } else {
+                    drawNavRow(c, 3, s.tabSubBackTracks, forward = false, enabled = true)
+                }
+            }
+            else -> {
+                if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
                     drawSliderRow(
-                        c, 1, s.rowSubHeight,
-                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 2, 1),
+                        c, 0, s.rowSubHeight,
+                        progress = c.sliderNormalized(XrShared.PALETTE_TAB_SUBTITLE, 3, 0),
                         valueText = c.formatSubPosValue(),
                         onDetent = abs(c.global.subtitlePosDeg - PaletteController.DEFAULT_SUB_POS_DEG) < 0.05f,
                         ticks = floatArrayOf((PaletteController.DEFAULT_SUB_POS_DEG - 1.0f) / 11.0f),
                         enabled = subStyleEnabled,
                     )
                 } else {
-                    drawDisabledRow(c, 1, s.rowSubDepth, s.subDepthBelowFlat)
+                    drawDisabledRow(c, 0, s.rowSubDepth, s.subDepthBelowFlat)
                 }
-                drawNavRow(c, 3, s.danmakuBack, forward = false, enabled = true)
+                drawNavRow(c, 3, s.tabSubBackStyle, forward = false, enabled = true)
             }
         }
+    }
+
+    /** Crisp bright spec pill row (e.g. `1080P · 1920×1080` or single audio track label). */
+    private fun drawSpecReadoutRow(c: PaletteController, row: Int, label: String, specText: String) {
+        drawRowFrameAndLabel(c, row, label, enabled = true)
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
+        val totalW = XrShared.PALETTE_CTRL_W.toFloat()
+        val pillH = 74f
+        val pillY = ry + (rh - pillH) * 0.5f
+        paint.style = Paint.Style.FILL
+        paint.color = COLOR_CHIP_BG
+        rect.set(startX, pillY, startX + totalW, pillY + pillH)
+        canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
+
+        textPaint.typeface = boldTypeface
+        textPaint.textSize = 28f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = COLOR_TEXT
+        canvas.drawText(
+            ellipsize(specText, totalW - 36f),
+            startX + totalW * 0.5f,
+            pillY + pillH * 0.5f + 10f,
+            textPaint,
+        )
+    }
+
+    /** 6-chip speed + single-loop row (`0.75x / 1.0x / 1.25x / 1.5x / 2.0x / 循环`). */
+    private fun drawSpeedLoopChipsRow(c: PaletteController, row: Int, label: String) {
+        drawRowFrameAndLabel(c, row, label, enabled = true)
+        val rx = XrShared.PALETTE_ROW_X.toFloat()
+        val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
+        val rh = XrShared.PALETTE_ROW_H.toFloat()
+        val startX = rx + XrShared.PALETTE_CTRL_OFFSET_X
+        val totalW = XrShared.PALETTE_CTRL_W.toFloat()
+        val labels = arrayOf(
+            PaletteController.SPEED_CHIP_LABELS[0],
+            PaletteController.SPEED_CHIP_LABELS[1],
+            PaletteController.SPEED_CHIP_LABELS[2],
+            PaletteController.SPEED_CHIP_LABELS[3],
+            PaletteController.SPEED_CHIP_LABELS[4],
+            c.strings.speedLoopChip,
+        )
+        val count = labels.size
+        val gap = PaletteController.chipGapForCount(count)
+        val chipW = (totalW - gap * (count - 1)) / count
+        val chipH = 80f
+        val chipY = ry + (rh - chipH) * 0.5f
+        val hoverChip = rowHover(c, row)?.chipIndex ?: -1
+        val activeSpeedIdx = c.activeSpeedChipIndex()
+
+        for (i in 0 until count) {
+            val cx = startX + i * (chipW + gap)
+            val isSel = if (i < PaletteController.SPEED_CHIP_VALUES.size) {
+                i == activeSpeedIdx
+            } else {
+                c.singleLoop
+            }
+            val isHot = i == hoverChip
+            paint.style = Paint.Style.FILL
+            paint.color = when {
+                isSel -> COLOR_AMBER
+                isHot -> COLOR_CHIP_HOVER_BG
+                else -> COLOR_CHIP_BG
+            }
+            rect.set(cx, chipY, cx + chipW, chipY + chipH)
+            canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
+
+            textPaint.typeface = if (isSel) boldTypeface else regularTypeface
+            textPaint.textSize = 25f
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = when {
+                isSel -> COLOR_ON_AMBER
+                isHot -> COLOR_TEXT
+                else -> COLOR_TEXT2
+            }
+            canvas.drawText(labels[i], cx + chipW * 0.5f, chipY + chipH * 0.5f + 9f, textPaint)
+        }
+        drawResetButton(c, row)
     }
 
     /**
@@ -1077,28 +1371,21 @@ class PaletteRenderer {
             drawResetIcon(hitCx, rowMid, if (hot) COLOR_TEXT else COLOR_TEXT2)
         }
 
-        // Divider + clickable "更多：背景 · 偏移 · 深度 ›" footer bar (y = 714..762)
-        paint.style = Paint.Style.FILL
-        paint.color = COLOR_DIVIDER
-        canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
-
         val footerHot = c.hover is PaletteHover.SubtitleMoreFooter
-        if (footerHot) {
-            paint.style = Paint.Style.FILL
-            paint.color = COLOR_CHIP_HOVER_BG
-            rect.set(rx + 12f, 716f, rx + rw - 12f, 762f)
-            canvas.drawRoundRect(rect, 16f, 16f, paint)
-        }
+        paint.style = Paint.Style.FILL
+        paint.color = if (footerHot) COLOR_CHIP_HOVER_BG else COLOR_CHIP_BG
+        rect.set(rx + 20f, 706f, rx + rw - 20f, 752f)
+        canvas.drawRoundRect(rect, 18f, 18f, paint)
         textPaint.typeface = if (footerHot) boldTypeface else regularTypeface
         textPaint.textSize = 27f
-        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = if (footerHot) COLOR_TEXT else COLOR_TEXT2
         val moreText = if (c.global.subtitlePosition == SubtitlePosition.INSIDE) {
             c.strings.subtitleMoreInside
         } else {
             c.strings.subtitleMore
         }
-        canvas.drawText("$moreText  ›", width * 0.5f, 748f, textPaint)
+        canvas.drawText(ellipsize("$moreText  ›", rw - 88f), rx + 44f, 738f, textPaint)
     }
 
     /** Compact Row 3 (字幕位置: 屏幕下方 / 画面内) + 1-line Android 11+ local sidecar permission hint strip (T6). */
@@ -1165,7 +1452,7 @@ class PaletteRenderer {
             canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
 
             textPaint.typeface = if (isSel && enabled) boldTypeface else regularTypeface
-            textPaint.textSize = 28f
+            textPaint.textSize = if (count >= 6) 26f else 28f
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = when {
                 !enabled -> COLOR_DISABLED
@@ -1362,7 +1649,7 @@ class PaletteRenderer {
             canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint)
 
             textPaint.typeface = if (isSel && enabled) boldTypeface else regularTypeface
-            textPaint.textSize = 28f
+            textPaint.textSize = if (count >= 6) 26f else 28f
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = when {
                 !enabled -> COLOR_DISABLED
@@ -1550,8 +1837,16 @@ class PaletteRenderer {
             for (t in ticks) {
                 val tx = x + w * t
                 val near = kotlin.math.abs(t - progress) < 0.025f
-                paint.color = if (near) COLOR_AMBER else COLOR_TICK
-                canvas.drawRect(tx - 1.5f, cy - 12f, tx + 1.5f, cy + 12f, paint)
+                // Emphasize the 1.0x reference origin tick (u = 0.40 on the nonlinear depth curve)
+                val isOriginTick = ticks === PaletteController.DEPTH_MULT_TICKS && kotlin.math.abs(t - 0.40f) < 0.01f
+                paint.color = when {
+                    near -> COLOR_AMBER
+                    isOriginTick -> COLOR_AMBER
+                    else -> COLOR_TICK
+                }
+                val halfH = if (isOriginTick) 17f else 12f
+                val halfW = if (isOriginTick) 2.5f else 1.5f
+                canvas.drawRect(tx - halfW, cy - halfH, tx + halfW, cy + halfH, paint)
             }
         }
 
@@ -1644,6 +1939,7 @@ class PaletteRenderer {
         rightText: String,
         enabled: Boolean,
         statusText: String?,
+        storagePermFooter: Boolean = false,
     ) {
         val rx = XrShared.PALETTE_ROW_X.toFloat()
         val ry = (XrShared.PALETTE_ROW_Y0 + row * XrShared.PALETTE_ROW_H).toFloat()
@@ -1689,14 +1985,18 @@ class PaletteRenderer {
         canvas.drawText("$rightText  ›", rightX - 28f, cy, textPaint)
 
         if (statusText != null) {
-            paint.style = Paint.Style.FILL
-            paint.color = COLOR_DIVIDER
-            canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
-            textPaint.typeface = regularTypeface
-            textPaint.textSize = 26f
-            textPaint.textAlign = Paint.Align.CENTER
-            textPaint.color = COLOR_TEXT3
-            canvas.drawText(ellipsize(statusText, width - 72f), width * 0.5f, 748f, textPaint)
+            if (storagePermFooter) {
+                drawStoragePermFooterStrip(c, statusText)
+            } else {
+                paint.style = Paint.Style.FILL
+                paint.color = COLOR_DIVIDER
+                canvas.drawRect(36f, 712f, width - 36f, 714f, paint)
+                textPaint.typeface = regularTypeface
+                textPaint.textSize = 26f
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.color = COLOR_TEXT3
+                canvas.drawText(ellipsize(statusText, width - 72f), width * 0.5f, 748f, textPaint)
+            }
         }
     }
 

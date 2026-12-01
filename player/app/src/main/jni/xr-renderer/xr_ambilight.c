@@ -15,8 +15,10 @@ int initAmbilight(XrCtx* ctx) {
     ctx->ambiCropUniform = glGetUniformLocation(ctx->ambiProgram, "u_crop");
     ctx->ambiGradeOnUniform = glGetUniformLocation(ctx->ambiProgram, "u_gradeOn");
     ctx->ambiGradeUniform = glGetUniformLocation(ctx->ambiProgram, "u_grade");
+    ctx->ambiHdrTransferUniform = glGetUniformLocation(ctx->ambiProgram, "u_hdrTransfer");
     glUseProgram(ctx->ambiProgram);
     glUniform1i(glGetUniformLocation(ctx->ambiProgram, "u_texture"), 0);
+    glUniform1i(ctx->ambiHdrTransferUniform, XR_VIDEO_TRANSFER_SDR);
 
     glGenTextures(1, &ctx->ambiTexture);
     glBindTexture(GL_TEXTURE_2D, ctx->ambiTexture);
@@ -293,6 +295,8 @@ void runAmbiBarDetect(XrCtx* ctx, const float* texMatrix) {
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
     glUniformMatrix4fv(ctx->ambiTexMatrixUniform, 1, GL_FALSE, texMatrix);
     glUniform4fv(ctx->ambiCropUniform, 1, AMBI_CROP_FULL);
+    glUniform1i(ctx->ambiHdrTransferUniform,
+                atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed));
     // The current frame whole and as it arrived. The crop would hide the bars
     // being looked for, the smoothing would drag old ones in for ten frames
     // after a cut, and the picture grade would lift a black bar into a grey
@@ -352,6 +356,8 @@ void runFrameColorSample(XrCtx* ctx, const float* texMatrix) {
     // so turning it back on picks up where it was.
     glUniform4fv(ctx->ambiCropUniform, 1,
                  ctx->ambiBarDetect ? ctx->ambiCrop : AMBI_CROP_FULL);
+    glUniform1i(ctx->ambiHdrTransferUniform,
+                atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed));
     // Graded the way the screen is, so the glow and the room's light come from
     // the picture as it is seen
     setGradeUniforms(ctx, ctx->ambiGradeOnUniform, ctx->ambiGradeUniform, ctx->gradeOn);

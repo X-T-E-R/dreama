@@ -630,7 +630,7 @@ fun SearchScreen(model: WallModel, nav: WallNav) {
                     onQuickDiscoverLibrary = { spec ->
                         nav.openLibraryWithFilter(LibraryTab.MOVIES, spec)
                     },
-                    onOpenRemoteConsole = null,
+                    onOpenRemoteConsole = { nav.openRemoteConsole() },
                     onPromptFocus = {
                         if (holder.draftText.isEmpty() && holder.savedDraftText.isNotEmpty()) {
                             holder.draftText = holder.savedDraftText

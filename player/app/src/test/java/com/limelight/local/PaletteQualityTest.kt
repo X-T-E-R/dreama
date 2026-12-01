@@ -401,21 +401,22 @@ class PaletteQualityTest {
         c.processFrameInput(true, false, false, false, x, y, 0, rowStep, rowReset, 0, pageStep)
 
     @Test
-    fun rowIsLoadingUntilThePluginAnswersAndGreyForZeroOrOne() {
+    fun rowIsLoadingUntilThePluginAnswersAndShowsSpecForZeroOrOne() {
         val c = pluginController()
         assertEquals("读取中…", c.qualityDisabledReason)
-        assertEquals(0, c.activeRowMask() and 0b0100)
+        assertEquals(0, c.activeRowMask() and 0b0001)
+        c.setDecodedResolution(1920, 1080)
         c.setQualityOptions(emptyList(), null, null)
-        assertEquals("片源没有提供清晰度选项", c.qualityDisabledReason)
-        assertEquals(0, c.activeRowMask() and 0b0100)
+        assertEquals("1080P · 1920×1080", c.qualitySpecReadout)
+        assertEquals(0, c.activeRowMask() and 0b0001)
         c.setQualityOptions(mapped(listOf(QualityOption("1080p", "1080P", selected = true))), "1080p", "1080p")
-        assertEquals("只有一种清晰度", c.qualityDisabledReason)
-        assertEquals(0, c.activeRowMask() and 0b0100)
-        assertEquals(PaletteActionResult(), c.stepRow(2, 1))
-        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+        assertEquals("1080P · 1920×1080", c.qualitySpecReadout)
+        assertEquals(0, c.activeRowMask() and 0b0001)
+        assertEquals(PaletteActionResult(), c.stepRow(0, 1))
+        assertFalse(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
         c.setQualityOptions(mapped(), "1080p", "1080p")
         assertNull(c.qualityDisabledReason)
-        assertEquals(0b0100, c.activeRowMask() and 0b0100)
+        assertEquals(0b0001, c.activeRowMask() and 0b0001)
     }
 
     @Test
@@ -426,21 +427,21 @@ class PaletteQualityTest {
         assertNull(c.qualityValueSuffix)
         assertFalse(c.qualityRowPending)
 
-        val onLocked = c.stepRow(2, -1)
+        val onLocked = c.stepRow(0, -1)
         assertTrue(onLocked.changed)
         assertNull(onLocked.qualityRequestId)
         assertEquals("4K 超清", c.qualityValueLabel)
         assertEquals("需要会员", c.qualityValueSuffix)
 
         // The first option is the end: a limit buzz, nothing changes.
-        val limit = c.stepRow(2, -1)
+        val limit = c.stepRow(0, -1)
         assertFalse(limit.changed)
         assertNull(limit.qualityRequestId)
         assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, limit.hapticKind)
         assertEquals("4K 超清", c.qualityValueLabel)
 
-        assertNull(c.stepRow(2, 1).qualityRequestId) // back on the playing 1080P
-        val req = c.stepRow(2, 1)
+        assertNull(c.stepRow(0, 1).qualityRequestId) // back on the playing 1080P
+        val req = c.stepRow(0, 1)
         assertEquals("720p", req.qualityRequestId)
         assertTrue(req.clickSound)
         assertEquals("720P 流畅", c.qualityValueLabel)
@@ -449,14 +450,14 @@ class PaletteQualityTest {
         assertTrue(c.qualityRowPending)
         c.onQualityApplying("720p")
         assertEquals("切换中", c.qualityValueSuffix)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
 
         c.onQualitySettled("720p", "720p", null)
         assertEquals("720P 流畅", c.qualityValueLabel)
         assertNull(c.qualityValueSuffix)
         assertFalse(c.qualityRowPending)
 
-        val reset = c.resetRow(2)
+        val reset = c.resetRow(0)
         assertEquals("1080p", reset.qualityRequestId)
     }
 
@@ -464,7 +465,7 @@ class PaletteQualityTest {
     fun theErrorStripOpensTheQualityRowOnPageZero() {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
-        c.stepRow(2, -1) // browsing the locked 4K
+        c.stepRow(0, -1) // browsing the locked 4K
         assertEquals("4K 超清", c.qualityValueLabel)
         assertTrue(c.showQualityRow().changed)
         // The stepper starts on the playing quality.
@@ -475,17 +476,18 @@ class PaletteQualityTest {
         assertEquals(XrShared.PALETTE_TAB_SUBTITLE, c.activeTab)
         assertEquals(0, c.subtitlePage)
         assertEquals(0, c.danmakuPage)
-        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
+        assertTrue(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
 
         c.stepPage(-1)
         assertTrue(c.showQualityRow().changed)
         assertEquals(0, c.subtitlePage)
 
-        // Local playback has no 清晰度 row: nothing happens.
-        val legacy = PaletteController()
-        legacy.selectTab(XrShared.PALETTE_TAB_3D)
-        assertFalse(legacy.showQualityRow().changed)
-        assertEquals(XrShared.PALETTE_TAB_3D, legacy.activeTab)
+        // Local playback also opens unified 画质音字 Page 0 (decoded spec + volume + speed/loop).
+        val local = PaletteController()
+        local.selectTab(XrShared.PALETTE_TAB_3D)
+        assertTrue(local.showQualityRow().changed)
+        assertEquals(XrShared.PALETTE_TAB_SUBTITLE, local.activeTab)
+        assertEquals(0, local.subtitlePage)
     }
 
     @Test
@@ -494,8 +496,8 @@ class PaletteQualityTest {
         c.setQualityOptions(mapped(), "1080p", "1080p")
         c.setQualityUnavailable()
         assertEquals("现在不能切换清晰度", c.qualityDisabledReason)
-        assertEquals(0, c.activeRowMask() and 0b0100)
-        assertEquals(PaletteActionResult(), c.stepRow(2, 1))
+        assertEquals(0, c.activeRowMask() and 0b0001)
+        assertEquals(PaletteActionResult(), c.stepRow(0, 1))
         c.clearQualityOptions()
         assertEquals("读取中…", c.qualityDisabledReason)
     }
@@ -504,68 +506,67 @@ class PaletteQualityTest {
     fun pointerClicksStepAndResetTheQualityRow() {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
-        assertEquals("720p", click(c, stepperRightX, rowY(2)).qualityRequestId)
+        assertEquals("720p", click(c, stepperRightX, rowY(0)).qualityRequestId)
         // › on the last option: stays on 720P (no wrap to the locked 4K).
-        assertNull(click(c, stepperRightX, rowY(2)).qualityRequestId)
+        assertNull(click(c, stepperRightX, rowY(0)).qualityRequestId)
         assertEquals("720P 流畅", c.qualityValueLabel)
         assertEquals("720p", c.quality.pendingId)
         // Stick step on the hovered row, back onto the playing 1080P: cancels 720P.
-        assertEquals("1080p", hover(c, stepperLeftX + 200, rowY(2), rowStep = -1).qualityRequestId)
+        assertEquals("1080p", hover(c, stepperLeftX + 200, rowY(0), rowStep = -1).qualityRequestId)
         assertNull(c.quality.pendingId)
-        assertNull(click(c, stepperLeftX, rowY(2)).qualityRequestId) // locked 4K
+        assertNull(click(c, stepperLeftX, rowY(0)).qualityRequestId) // locked 4K
         assertEquals("4K 超清", c.qualityValueLabel)
-        assertNull(click(c, stepperLeftX, rowY(2)).qualityRequestId) // first option: stays
+        assertNull(click(c, stepperLeftX, rowY(0)).qualityRequestId) // first option: stays
         assertEquals("4K 超清", c.qualityValueLabel)
-        assertNull(click(c, stepperRightX, rowY(2)).qualityRequestId) // back on 1080P
-        assertEquals("720p", click(c, stepperRightX, rowY(2)).qualityRequestId)
+        assertNull(click(c, stepperRightX, rowY(0)).qualityRequestId) // back on 1080P
+        assertEquals("720p", click(c, stepperRightX, rowY(0)).qualityRequestId)
         c.onQualitySettled("720p", "720p", null)
-        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
-        assertEquals("1080p", click(c, resetX, rowY(2)).qualityRequestId)
+        assertTrue(c.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
+        assertEquals("1080p", click(c, resetX, rowY(0)).qualityRequestId)
     }
 
     @Test
     fun cursorOnALockedOptionIsDroppedOnCloseTabChangeAndPageChange() {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
-        c.stepRow(2, -1)
+        c.stepRow(0, -1)
         assertEquals("4K 超清", c.qualityValueLabel)
         c.processFrameInput(false, false, false, false, 0f, 0f, 0, 0, false, 0, 0)
         assertEquals("1080P 高码率", c.qualityValueLabel)
 
-        c.stepRow(2, -1)
+        c.stepRow(0, -1)
         c.selectTab(XrShared.PALETTE_TAB_3D)
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
         assertEquals("1080P 高码率", c.qualityValueLabel)
 
-        c.stepRow(2, -1)
+        c.stepRow(0, -1)
         c.stepPage(-1)
         c.stepPage(1)
         assertEquals("1080P 高码率", c.qualityValueLabel)
     }
 
     @Test
-    fun pluginLayoutHasThreePagesReachedThroughNavRows() {
+    fun unifiedLayoutHasPagesReachedThroughNavRows() {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
         assertFalse(c.canShowSubtitleMoreFooter)
-        // Page 0: 字幕, 音轨 (single → grey), 清晰度; row 3 is the 更多 nav row (not adjustable).
-        assertEquals(0b0101, c.activeRowMask())
+        // Page 0: 清晰度 (stepper), 播放音量 (slider), 倍速循环 (chips); row 3 is 音轨与字幕 nav.
+        assertEquals(0b0111, c.activeRowMask())
 
         click(c, 300f, rowY(3))
         assertEquals(1, c.subtitlePage)
-        // Page 1: 字号, 字幕位置, 背景, split nav row.
-        assertEquals(0b0111, c.activeRowMask())
+        // Page 1: 字幕, 音轨 (single -> readout), 字号; row 3 is split nav.
+        assertEquals(0b0101, c.activeRowMask())
         click(c, (XrShared.PALETTE_ROW_X + XrShared.PALETTE_ROW_W - 100).toFloat(), rowY(3))
         assertEquals(2, c.subtitlePage)
-        // Page 2: 偏移; 画面内高度 is grey while subtitles are below the screen.
-        assertEquals(0b0001, c.activeRowMask())
-        assertFalse(c.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 2, 2))
+        // Page 2: 字幕位置, 背景, 偏移.
+        assertEquals(0b0111, c.activeRowMask())
         click(c, 300f, rowY(3))
         assertEquals(1, c.subtitlePage)
         click(c, 120f, rowY(3))
         assertEquals(0, c.subtitlePage)
 
-        // Stick pages: 0 → 1 → 2, clamped at both ends.
+        // Stick pages: 0 → 1 → 2 (when BELOW), clamped at both ends.
         assertTrue(c.stepPage(-1).changed)
         assertTrue(c.stepPage(-1).changed)
         assertEquals(2, c.subtitlePage)
@@ -577,30 +578,42 @@ class PaletteQualityTest {
     }
 
     @Test
-    fun moreRowIsInertWithSubtitlesOffButTheQualityRowStillWorks() {
+    fun tracksPageIsAlwaysReachableWithSubtitlesOffAndQualityRowWorks() {
         val c = pluginController(subtitleOn = false)
         c.setQualityOptions(mapped(), "1080p", "1080p")
+        assertEquals("720p", c.stepRow(0, 1).qualityRequestId)
+        // Page 0 -> Page 1 (音轨与字幕) is always reachable even when subtitles are off
         click(c, 300f, rowY(3))
+        assertEquals(1, c.subtitlePage)
+        // Page 2 (style) is gated until a subtitle track is turned on
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepPage(-1).hapticKind)
+        // F2 regression: when subtitles are off, the entire full-width `‹ 返回画质` button
+        // (including its right half) MUST return to Page 0 instead of being a dead zone!
+        val rightHalfX = (XrShared.PALETTE_ROW_X + XrShared.PALETTE_ROW_W - 120).toFloat()
+        val hoverRight = c.hitTest(rightHalfX, rowY(3))
+        assertTrue(hoverRight is PaletteHover.Row && hoverRight.index == 3 && hoverRight.splitSide == -1)
+        click(c, rightHalfX, rowY(3))
         assertEquals(0, c.subtitlePage)
-        assertFalse(c.stepPage(-1).changed)
-        assertEquals("720p", c.stepRow(2, 1).qualityRequestId)
     }
 
     @Test
-    fun subtitleRetryMovesToRowThreeInThePluginLayout() {
+    fun subtitleRetryLivesOnPageOneRowTwoInUnifiedLayout() {
         val c = pluginController()
         c.setQualityOptions(mapped(), "1080p", "1080p")
         c.subtitleLoadFailed = true
-        val h = c.hitTest((XrShared.PALETTE_ROW_X + PaletteController.RETRY_BTN_LOCAL_X + 10).toFloat(), rowY(3))
-        assertTrue(h is PaletteHover.Row && h.index == 3 && h.onRetry)
-        assertTrue(click(c, (XrShared.PALETTE_ROW_X + PaletteController.RETRY_BTN_LOCAL_X + 10).toFloat(), rowY(3)).subtitleRetryRequested)
-        // The quality row is unaffected by a failed subtitle.
-        assertEquals("720p", c.stepRow(2, 1).qualityRequestId)
+        // Quality row on Page 0 is unaffected by a failed subtitle.
+        assertEquals("720p", c.stepRow(0, 1).qualityRequestId)
+        click(c, 300f, rowY(3))
+        assertEquals(1, c.subtitlePage)
+        val h = c.hitTest((XrShared.PALETTE_ROW_X + PaletteController.RETRY_BTN_LOCAL_X + 10).toFloat(), rowY(2))
+        assertTrue(h is PaletteHover.Row && h.index == 2 && h.onRetry)
+        assertTrue(click(c, (XrShared.PALETTE_ROW_X + PaletteController.RETRY_BTN_LOCAL_X + 10).toFloat(), rowY(2)).subtitleRetryRequested)
     }
 
     @Test
-    fun legacyLayoutIsUnchanged() {
+    fun localPlaybackSharesUnifiedQualityVolumeSpeedLoopLayout() {
         val c = PaletteController()
+        c.setDecodedResolution(3840, 2160)
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
         c.setTracks(
             subtitles = listOf(PaletteSubtitleTrack("sub:zh", "简体中文")),
@@ -610,23 +623,22 @@ class PaletteQualityTest {
             forceResetDefaults = true,
         )
         assertFalse(c.qualityLayout)
-        assertTrue(c.canShowSubtitleMoreFooter)
-        assertEquals(0b1111, c.activeRowMask())
-        // Row 2 is still 字号, not 清晰度.
-        assertNull(c.stepRow(2, 1).qualityRequestId)
-        assertTrue(c.hitTest(512f, 740f) is PaletteHover.SubtitleMoreFooter)
-        click(c, 512f, 740f)
-        assertEquals(1, c.subtitlePage)
-        assertEquals(PaletteHover.Row(index = 3), c.hitTest(300f, rowY(3)))
+        assertEquals("4K · 3840×2160", c.qualitySpecReadout)
+        // Page 0: Row 0 spec readout (non-stepper), Row 1 volume slider, Row 2 speed+loop chips.
+        assertEquals(0b0110, c.activeRowMask())
+        assertTrue(c.stepRow(1, 2).volumeChanged)
+        assertEquals(70, c.volumePct)
+        assertTrue(c.selectChip(2, 2).playbackSpeedChanged)
+        assertEquals(1.25f, c.playbackSpeed, 0.01f)
+        assertTrue(c.selectChip(2, 5).singleLoopChanged)
+        assertTrue(c.singleLoop)
         click(c, 300f, rowY(3))
-        assertEquals(0, c.subtitlePage)
-        c.stepPage(-1)
         assertEquals(1, c.subtitlePage)
-        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, c.stepPage(-1).hapticKind)
+        assertEquals(0b0111, c.activeRowMask())
     }
 
     @Test
-    fun renderHashFollowsQualityChangesOnly() {
+    fun renderHashFollowsQualityVolumeAndSpeedChanges() {
         val c = pluginController()
         val a = LongArray(2)
         val b = LongArray(2)
@@ -639,19 +651,14 @@ class PaletteQualityTest {
         assertNotEquals(a.toList(), b.toList())
 
         val before = b.copyOf()
-        c.stepRow(2, -1)
+        c.stepRow(0, -1)
         c.computeRenderHash(b)
         assertNotEquals(before.toList(), b.toList())
 
-        // The legacy layout never mixes quality state in.
-        val legacy = PaletteController()
-        legacy.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
-        val l1 = LongArray(2)
-        val l2 = LongArray(2)
-        legacy.computeRenderHash(l1)
-        legacy.setQualityOptions(mapped(), "1080p", "1080p")
-        legacy.computeRenderHash(l2)
-        assertArrayEquals(l1, l2)
+        val volBefore = b.copyOf()
+        c.setVolumePct(85)
+        c.computeRenderHash(b)
+        assertNotEquals(volBefore.toList(), b.toList())
     }
 
     // ---------------------------------------------------------------- strings

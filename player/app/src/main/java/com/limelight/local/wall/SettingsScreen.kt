@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
@@ -94,7 +96,10 @@ import com.limelight.local.library.TmdbLanguage
 import com.limelight.local.library.TmdbSaveBaseResult
 import com.limelight.local.library.TmdbStatus
 import com.limelight.local.library.TmdbUrlValidator
+import com.limelight.local.remote.RemoteHostDiscoverySnapshot
+import com.limelight.local.remote.RemoteStereoDiscovery
 import com.limelight.local.stream.AndroidPrefsStore
+import com.limelight.preferences.PreferenceConfiguration
 import com.limelight.local.stream.BitratePreset
 import com.limelight.local.stream.ControllerLook
 import com.limelight.local.stream.CurvatureDisabledReason
@@ -134,6 +139,7 @@ private const val METADATA_SUBPAGE_PLUGINS = "plugins"
 private const val METADATA_SUBPAGE_UNMATCHED = "unmatched"
 internal const val SETTINGS_CATEGORY_METADATA = "metadata"
 internal const val SETTINGS_CATEGORY_HOME = "home"
+internal const val SETTINGS_CATEGORY_PLAYBACK_3D = "playback_3d"
 
 private enum class SettingsCategory(
     val titleRes: Int,
@@ -177,6 +183,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 }
                 SETTINGS_CATEGORY_HOME -> {
                     selectedCategory = SettingsCategory.HOME
+                    metadataSubpage = null
+                }
+                SETTINGS_CATEGORY_PLAYBACK_3D -> {
+                    selectedCategory = SettingsCategory.PLAYBACK_3D
                     metadataSubpage = null
                 }
             }
@@ -232,6 +242,8 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
     var userKeyTail4 by remember { mutableStateOf<String?>(null) }
     var builtInKeyPresent by remember { mutableStateOf(BuildConfig.TMDB_API_KEY.isNotBlank()) }
     var retryingTmdb by remember { mutableStateOf(false) }
+    var probingRemoteGpu by remember { mutableStateOf(false) }
+    var remoteGpuProbe by remember { mutableStateOf<RemoteHostDiscoverySnapshot?>(null) }
     var tmdbClockMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val coroutineScope = rememberCoroutineScope()
 
@@ -291,6 +303,17 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         }
     }
 
+    LaunchedEffect(nav.remoteConsoleSheetOpen) {
+        if (!nav.remoteConsoleSheetOpen) {
+            val fresh = PaletteStore.readGlobal(store, headset)
+            if (fresh.offloadHost != paletteGlobal.offloadHost || fresh.offloadToken != paletteGlobal.offloadToken) {
+                remoteGpuProbe = null
+            }
+            paletteGlobal = fresh
+            snapshot = StreamSettingsMapper.read(store, headset)
+        }
+    }
+
     LaunchedEffect(tmdbClient) {
         refreshMetadataConfig(tmdbClient)
     }
@@ -335,7 +358,10 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
         Box(Modifier.fillMaxSize()) {
         // Left category list (matching design-opus/mockups/settings.html)
         LazyColumn(
-            Modifier.offset(40.dp, 112.dp).width(344.dp).height(580.dp),
+            Modifier
+                .fillMaxHeight()
+                .padding(start = 40.dp, top = 112.dp, bottom = 24.dp)
+                .width(344.dp),
             contentPadding = PaddingValues(vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -394,7 +420,11 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
             )
         } else {
         LazyColumn(
-            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            Modifier
+                .fillMaxHeight()
+                .padding(start = 416.dp, top = 112.dp, end = 64.dp)
+                .widthIn(max = 800.dp)
+                .fillMaxWidth(),
             contentPadding = PaddingValues(top = 8.dp, bottom = 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -450,6 +480,13 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
 
             when (selectedCategory) {
                 SettingsCategory.SOURCES -> {
+                    item("sources-remote-console") {
+                        RemoteConsoleDiscoveryCard(
+                            discovery = nav.remoteConsoleDiscovery(),
+                            onOpenQrDialog = { nav.openRemoteConsole() },
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
                     item("sources-manage") {
                         SettingRow(
                             title = stringResource(R.string.sources_tab_sources),
@@ -987,6 +1024,160 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                 }
 
                 SettingsCategory.PLAYBACK_3D -> {
+                    item("remote-render-engine") {
+                        val hostText = paletteGlobal.offloadHost.trim()
+                        val probe = remoteGpuProbe
+                        val probeSummary = when {
+                            probe == null -> if (hostText.isNotEmpty()) {
+                                stringResource(R.string.settings_remote_host_configured, hostText)
+                            } else {
+                                stringResource(R.string.settings_remote_host_unconfigured)
+                            }
+                            probe.reachable -> {
+                                val caps = buildList {
+                                    if (probe.vsrReady) add("超分就绪")
+                                    if (probe.vfiReady) add("RIFE 2× 就绪")
+                                }.ifEmpty { listOf("3D 立体就绪") }.joinToString(" · ")
+                                stringResource(
+                                    R.string.settings_remote_probe_ok,
+                                    probe.gpuName ?: "远程 GPU",
+                                    caps,
+                                )
+                            }
+                            else -> stringResource(
+                                R.string.settings_remote_probe_err,
+                                probe.error ?: "不可达",
+                            )
+                        }
+                        val selectedEngine = when {
+                            paletteGlobal.renderEngine == PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_PRO2 ->
+                                PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_PRO2
+                            PreferenceConfiguration.isRemoteRenderEngine(paletteGlobal.renderEngine) ->
+                                PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_DAV2
+                            else -> PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_render_engine_title),
+                            sub = probeSummary,
+                            subDanger = probe != null && !probe.reachable,
+                            vertical = true,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                SegmentedControl(
+                                    options = listOf(
+                                        PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL to stringResource(R.string.settings_render_engine_local),
+                                        PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_DAV2 to stringResource(R.string.settings_render_engine_remote_dav2),
+                                        PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_PRO2 to stringResource(R.string.settings_render_engine_remote_pro2),
+                                    ),
+                                    selected = selectedEngine,
+                                    onSelect = { eng -> updatePalette { it.copy(renderEngine = eng) } },
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    if (hostText.isNotEmpty()) {
+                                        WallButton(
+                                            text = if (probingRemoteGpu) {
+                                                stringResource(R.string.settings_remote_probing_btn)
+                                            } else {
+                                                stringResource(R.string.settings_remote_probe_btn)
+                                            },
+                                            onClick = {
+                                                if (probingRemoteGpu) return@WallButton
+                                                probingRemoteGpu = true
+                                                coroutineScope.launch {
+                                                    try {
+                                                        val res = withContext(Dispatchers.IO) {
+                                                            RemoteStereoDiscovery.probeNow(
+                                                                paletteGlobal.offloadHost,
+                                                                paletteGlobal.offloadToken,
+                                                            )
+                                                        }
+                                                        remoteGpuProbe = res
+                                                    } finally {
+                                                        probingRemoteGpu = false
+                                                    }
+                                                }
+                                            },
+                                            small = true,
+                                            enabled = !probingRemoteGpu,
+                                        )
+                                    }
+                                    WallButton(
+                                        text = stringResource(R.string.settings_remote_open_console_btn),
+                                        onClick = { nav.openRemoteConsole() },
+                                        small = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item("headset-sgsr") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_headset_sgsr_title),
+                            sub = stringResource(R.string.settings_headset_sgsr_sub),
+                        ) {
+                            WallSwitch(paletteGlobal.proxy4kFusion) { enabled ->
+                                updatePalette { it.copy(proxy4kFusion = enabled) }
+                            }
+                        }
+                    }
+                    item("remote-vsr") {
+                        val curVsr = PreferenceConfiguration.normalizeVsrMode(paletteGlobal.offloadVsrMode)
+                        val vsrSub = when (curVsr) {
+                            "auto" -> stringResource(R.string.settings_remote_vsr_sub_auto)
+                            "fast" -> stringResource(R.string.settings_remote_vsr_sub_fast)
+                            "live_action" -> stringResource(R.string.settings_remote_vsr_sub_live_action)
+                            "anime" -> stringResource(R.string.settings_remote_vsr_sub_anime)
+                            "cg" -> stringResource(R.string.settings_remote_vsr_sub_cg)
+                            else -> stringResource(R.string.settings_remote_vsr_sub_off)
+                        }
+                        SettingRow(
+                            title = stringResource(R.string.settings_remote_vsr_title),
+                            sub = vsrSub,
+                            vertical = true,
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    "off" to stringResource(R.string.settings_remote_vsr_off),
+                                    "auto" to stringResource(R.string.settings_remote_vsr_auto),
+                                    "fast" to stringResource(R.string.settings_remote_vsr_fast),
+                                    "live_action" to stringResource(R.string.settings_remote_vsr_live_action),
+                                    "anime" to stringResource(R.string.settings_remote_vsr_anime),
+                                    "cg" to stringResource(R.string.settings_remote_vsr_cg),
+                                ),
+                                selected = curVsr,
+                                onSelect = { mode -> updatePalette { it.copy(offloadVsrMode = mode) } },
+                            )
+                        }
+                    }
+                    item("remote-vfi") {
+                        val curVfi = PreferenceConfiguration.normalizeVfiMode(paletteGlobal.offloadVfiMode)
+                        SettingRow(
+                            title = stringResource(R.string.settings_remote_vfi_title),
+                            sub = stringResource(R.string.settings_remote_vfi_sub),
+                        ) {
+                            SegmentedControl(
+                                options = listOf(
+                                    "off" to stringResource(R.string.settings_remote_vfi_off),
+                                    "rife_2x" to stringResource(R.string.settings_remote_vfi_rife2x),
+                                ),
+                                selected = curVfi,
+                                onSelect = { mode -> updatePalette { it.copy(offloadVfiMode = mode) } },
+                            )
+                        }
+                    }
+                    item("remote-inpaint") {
+                        SettingRow(
+                            title = stringResource(R.string.settings_remote_inpaint_title),
+                            sub = stringResource(R.string.settings_remote_inpaint_sub),
+                        ) {
+                            WallSwitch(paletteGlobal.offloadInpaint) { enabled ->
+                                updatePalette { it.copy(offloadInpaint = enabled) }
+                            }
+                        }
+                    }
                     item("depth-strength") {
                         SettingRow(
                             title = stringResource(R.string.settings_depth_strength_title),
@@ -1257,6 +1448,7 @@ fun SettingsScreen(model: WallModel, nav: WallNav) {
                                     VrEnvironmentPreset.VOID to stringResource(R.string.settings_env_void),
                                     VrEnvironmentPreset.HOME_THEATER to stringResource(R.string.settings_env_theater),
                                     VrEnvironmentPreset.GRAND_CINEMA to stringResource(R.string.settings_env_cinema),
+                                    VrEnvironmentPreset.MOONLIT_LAKE to "星夜镜湖",
                                     VrEnvironmentPreset.SYNTHWAVE to stringResource(R.string.settings_env_synthwave),
                                 ),
                                 selected = snapshot.environment,
@@ -2596,7 +2788,11 @@ internal fun SettingsHomeEditorPane(
     BackHandler(enabled = activeMoving != null) { movingRowId = null }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            Modifier
+                .fillMaxHeight()
+                .padding(start = 416.dp, top = 112.dp, end = 64.dp)
+                .widthIn(max = 800.dp)
+                .fillMaxWidth(),
             contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -2732,7 +2928,11 @@ internal fun SettingsMetadataPluginsPane(
     }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.offset(416.dp, 112.dp).width(800.dp).height(600.dp),
+            Modifier
+                .fillMaxHeight()
+                .padding(start = 416.dp, top = 112.dp, end = 64.dp)
+                .widthIn(max = 800.dp)
+                .fillMaxWidth(),
             contentPadding = PaddingValues(top = 8.dp, bottom = if (activeMoving != null) 128.dp else 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

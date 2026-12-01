@@ -13,6 +13,10 @@ LOCAL_SRC_FILES := xr_log.c \
                    xr_rate.c \
                    xr_gate.c \
                    xr_pinch.c \
+                   xr_one_euro.c \
+                   xr_imu_still.c \
+                   xr_cinema.c \
+                   xr_hdr.c \
                    xr_notice.c \
                    xr_glow.c \
                    xr_grade.c \

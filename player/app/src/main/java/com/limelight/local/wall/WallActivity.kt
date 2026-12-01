@@ -21,11 +21,25 @@ import com.limelight.local.library.LibraryScanner
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.StereoHint
+import com.limelight.local.playback.VrLaunchHelper
 import com.limelight.local.plugin.PluginHostGuards
 import com.limelight.local.privacy.PrivacyLaunchGate
 import com.limelight.local.privacy.SourcePrivacy
+import com.limelight.local.remote.PhonePushPayload
+import com.limelight.local.remote.PhoneRemoteBridge
+import com.limelight.local.remote.PhoneRemoteCommand
+import com.limelight.local.remote.PhoneRemoteHandler
+import com.limelight.local.remote.RemoteActionResult
+import com.limelight.local.remote.RemoteConsoleDiscovery
+import com.limelight.local.remote.RemoteOpenTarget
+import com.limelight.local.remote.RemotePlaybackState
 import com.limelight.local.stream.StreamSessionBridge
+import com.limelight.local.usb.UsbVolumeHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -34,9 +48,18 @@ import kotlinx.coroutines.launch
 class WallActivity : ComponentActivity(), WallActions {
     private val model: WallModel by viewModels()
     private val pendingTab = MutableStateFlow<Tab?>(null)
-
-    /** A player intent from outside that waits for the 隐私密码 (see [PrivacyLaunchGate]). */
     private val pendingPlayback = MutableStateFlow<Bundle?>(null)
+    private val _pendingRemoteTarget = MutableStateFlow<RemoteOpenTarget?>(null)
+
+    override val pendingRemoteTarget: StateFlow<RemoteOpenTarget?>
+        get() = _pendingRemoteTarget.asStateFlow()
+
+    override fun consumePendingRemoteTarget() {
+        _pendingRemoteTarget.value = null
+    }
+
+    override fun remoteConsoleDiscovery(): RemoteConsoleDiscovery =
+        PhoneRemoteBridge.consoleDiscovery(this)
 
     // The storage prompt can be asked for from the wall, and Android stops
     // showing it once refused twice; then the wall's button opens app info
@@ -49,6 +72,91 @@ class WallActivity : ComponentActivity(), WallActions {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
         }
         askedByUser = false
+    }
+
+    private val usbSafPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val treeUri = res.data?.data ?: return@registerForActivityResult
+        UsbVolumeHelper.persistSafTreeUri(this, treeUri)
+        model.reloadUsbSources()
+    }
+
+    private val wallRemoteFallback = object : PhoneRemoteHandler {
+        override fun currentState(): RemotePlaybackState = RemotePlaybackState(title = "Dreama 片库")
+
+        override fun onCommand(command: PhoneRemoteCommand): RemoteActionResult =
+            RemoteActionResult(false, "当前未在播放，可先通过投喂推送视频链接")
+
+        override fun onPush(payload: PhonePushPayload): RemoteActionResult {
+            return when (payload) {
+                is PhonePushPayload.DirectStream -> {
+                    val first = payload.target
+                    val allEntries = listOf(first) + payload.playlist
+                    val allowed = allEntries.all { entry ->
+                        PrivacyLaunchGate.isPlaybackAllowedNow(
+                            context = this@WallActivity,
+                            pluginInstanceId = null,
+                            sourceIdExtra = null,
+                            dataUri = entry.streamUri,
+                        )
+                    }
+                    if (!allowed) {
+                        return RemoteActionResult(false, "未找到指定播放源")
+                    }
+                    val play = Intent(this@WallActivity, LocalPlayerXR::class.java)
+                        .setData(Uri.parse(first.streamUri))
+                        .putExtra(LocalPlayerXR.EXTRA_TITLE, first.title ?: first.streamUri.substringAfterLast('/'))
+                    first.mimeType?.let { play.putExtra(LocalPlayerXR.EXTRA_MIME, it) }
+                    if (first.requestHeaders.isNotEmpty()) {
+                        val headerBundle = Bundle()
+                        first.requestHeaders.forEach { (k, v) -> headerBundle.putString(k, v) }
+                        play.putExtra(LocalPlayerXR.EXTRA_HEADERS, headerBundle)
+                        first.requestHeaders["Authorization"]?.let { play.putExtra(LocalPlayerXR.EXTRA_AUTH, it) }
+                    }
+                    if (payload.playlist.size > 1) {
+                        play.putStringArrayListExtra(
+                            LocalPlayerXR.EXTRA_QUEUE_URIS,
+                            ArrayList(payload.playlist.map { it.streamUri }),
+                        )
+                        play.putStringArrayListExtra(
+                            LocalPlayerXR.EXTRA_QUEUE_TITLES,
+                            ArrayList(payload.playlist.map { it.title ?: it.streamUri.substringAfterLast('/') }),
+                        )
+                        play.putExtra(LocalPlayerXR.EXTRA_QUEUE_INDEX, 0)
+                    }
+                    VrLaunchHelper.applyVrLaunchFlags(play)
+                    runOnUiThread { startActivity(PrivacyLaunchGate.stamp(play)) }
+                    RemoteActionResult(true, "已推送至头显开始播放")
+                }
+                is PhonePushPayload.BilibiliVideo -> {
+                    val biliSource = model.sources.value.firstOrNull {
+                        it.source.id.contains("bilibili", ignoreCase = true) ||
+                            it.source.name.contains("bilibili", ignoreCase = true) ||
+                            it.source.name.contains("哔哩")
+                    }
+                    if (biliSource != null) {
+                        val instanceId = (biliSource as? com.limelight.local.plugin.PluginMediaSource)?.instanceId
+                            ?: biliSource.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
+                        runOnUiThread {
+                            launchPluginPlayer(
+                                instanceId = instanceId,
+                                sourceId = biliSource.source.id,
+                                itemId = payload.bvid,
+                                title = payload.bvid,
+                                startMs = 0L,
+                                durationMs = null,
+                                parentId = null,
+                            )
+                        }
+                        RemoteActionResult(true, "已向 B 站插件推送 ${payload.bvid}")
+                    } else {
+                        RemoteActionResult(false, "未找到已启用的 B 站插件实例 (${payload.bvid})")
+                    }
+                }
+            }
+        }
+
+        override fun onUploadSubtitle(filename: String, content: ByteArray): RemoteActionResult =
+            RemoteActionResult(false, "请先开始播放视频再上传字幕")
     }
 
     private var loggedHover = false
@@ -69,8 +177,16 @@ class WallActivity : ComponentActivity(), WallActions {
             storage.launch(LocalVideoSource.permission)
         }
         setContent { WallApp(model, this, pendingTab, pendingPlayback) }
-        // The AirPlay receiver runs while the wall is open
+        // The AirPlay receiver & :9978 Phone Remote Console run while the wall is open
         AirPlayService.start(this)
+        PhoneRemoteBridge.attachWallFallback(wallRemoteFallback)
+        PhoneRemoteBridge.registerWallOpenCallbacks(
+            handler = wallRemoteFallback,
+            onTarget = { target -> runOnUiThread { _pendingRemoteTarget.value = target } },
+            onPlayNonPlugin = { target -> dispatchNonPluginPlayFromRemote(target) },
+        )
+        PhoneRemoteBridge.ensureStarted(this)
+        drainPendingRemoteTarget()
         // The mockups assume a 1280 wide panel at about 24 px per degree;
         // what the headset really gives is worth knowing (ux-spec §8 #1)
         window.decorView.post {
@@ -89,9 +205,9 @@ class WallActivity : ComponentActivity(), WallActions {
         applyInitialTab(intent)
         takePendingPlayback(intent)
         debugInstallPlugin(intent)
+        drainPendingRemoteTarget()
     }
 
-    /** Only the player's own hand-over (see [PrivacyLaunchGate.takePendingPlayback]). */
     private fun takePendingPlayback(intent: Intent?) {
         val pending = PrivacyLaunchGate.takePendingPlayback(intent) ?: return
         pendingPlayback.value = pending
@@ -103,10 +219,69 @@ class WallActivity : ComponentActivity(), WallActions {
 
     override fun startPendingPlayback(pending: Bundle) {
         try {
-            startActivity(PrivacyLaunchGate.playerIntent(this, pending))
+            val intent = PrivacyLaunchGate.playerIntent(this, pending)
+            VrLaunchHelper.applyVrLaunchFlags(intent)
+            startActivity(intent)
         } catch (e: RuntimeException) {
             LimeLog.warning("depth3d: privacy: could not start the held playback: ${e.javaClass.simpleName}")
         }
+    }
+
+    private fun drainPendingRemoteTarget() {
+        val pending = PhoneRemoteBridge.consumePendingWallTarget() ?: return
+        if (pending is RemoteOpenTarget.PlaySourceItem) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val res = dispatchNonPluginPlayFromRemote(pending)
+                if (!res.ok) {
+                    runOnUiThread { toast(res.message) }
+                }
+            }
+        } else {
+            _pendingRemoteTarget.value = pending
+        }
+    }
+
+    private fun dispatchNonPluginPlayFromRemote(target: RemoteOpenTarget.PlaySourceItem): RemoteActionResult {
+        if (SourcePrivacy.state.value.isExcluded(target.sourceId)) {
+            return RemoteActionResult(false, "未找到播放源：${target.sourceId}")
+        }
+        val src = model.sources.value.firstOrNull { it.source.id == target.sourceId }
+            ?: return RemoteActionResult(false, "未找到播放源：${target.sourceId}")
+        if (PluginHostGuards.isPluginSource(src.source.kind)) {
+            val instanceId = (src as? com.limelight.local.plugin.PluginMediaSource)?.instanceId
+                ?: src.source.id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX)
+            runOnUiThread {
+                launchPluginPlayer(
+                    instanceId = instanceId,
+                    sourceId = src.source.id,
+                    itemId = target.itemId,
+                    title = target.title,
+                    startMs = target.startMs,
+                    durationMs = null,
+                    parentId = target.parentId,
+                    siblingQueue = target.siblingQueue,
+                )
+            }
+            return RemoteActionResult(true, "已在头显启动播放")
+        }
+        val resolved = try {
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    val info = src.playback(target.itemId)
+                    PluginHostGuards.requireNonPluginPlayback(info)
+                    info
+                }
+            }
+        } catch (err: Throwable) {
+            LimeLog.warning("depth3d: remote non-plugin play failed: ${err.javaClass.simpleName}")
+            return RemoteActionResult(false, "无法解析该视频：${err.message ?: err.javaClass.simpleName}")
+        } ?: return RemoteActionResult(false, "解析播放地址超时，请重试")
+
+        val adjusted = if (target.startMs > 0L) resolved.copy(startPositionMs = target.startMs) else resolved
+        runOnUiThread {
+            launchPlayer(adjusted, target.sourceId, target.itemId, target.parentId)
+        }
+        return RemoteActionResult(true, "已在头显启动播放")
     }
 
     /**
@@ -160,6 +335,17 @@ class WallActivity : ComponentActivity(), WallActions {
         model.triggerStaleLibraryScans()
     }
 
+    override fun onResume() {
+        super.onResume()
+        PhoneRemoteBridge.setWallForeground(wallRemoteFallback, true)
+        drainPendingRemoteTarget()
+    }
+
+    override fun onPause() {
+        PhoneRemoteBridge.setWallForeground(wallRemoteFallback, false)
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         model.streaming.onStop()
@@ -167,6 +353,7 @@ class WallActivity : ComponentActivity(), WallActions {
     }
 
     override fun onDestroy() {
+        PhoneRemoteBridge.releaseWallFallback(wallRemoteFallback)
         if (isFinishing) {
             LibraryScanner.getIfInitialized()?.cancelAll()
             AirPlayService.stop(this)
@@ -212,7 +399,14 @@ class WallActivity : ComponentActivity(), WallActions {
         return super.dispatchTouchEvent(ev)
     }
 
-    override fun launchPlayer(info: PlaybackInfo, sourceId: String, itemId: String, parentId: String?) {
+    override fun launchPlayer(
+        info: PlaybackInfo,
+        sourceId: String,
+        itemId: String,
+        parentId: String?,
+        queueItems: List<Pair<String, PlaybackInfo>>,
+        queueIndex: Int,
+    ) {
         PluginHostGuards.requireNonPluginPlayback(info)
         val play = Intent(this, LocalPlayerXR::class.java)
             .setData(Uri.parse(info.url))
@@ -221,12 +415,33 @@ class WallActivity : ComponentActivity(), WallActions {
             .putExtra(LocalPlayerXR.EXTRA_START_MS, info.startPositionMs)
             .putExtra(LocalPlayerXR.EXTRA_SOURCE_ID, sourceId)
             .putExtra(LocalPlayerXR.EXTRA_ITEM_ID, itemId)
+        info.mimeType?.takeIf { it.isNotBlank() }?.let { play.putExtra(LocalPlayerXR.EXTRA_MIME, it) }
         parentId?.takeIf { it.isNotBlank() }?.let { play.putExtra(LocalPlayerXR.EXTRA_PARENT_ID, it) }
         if (info.stereoHint != StereoHint.MONO) {
             play.putExtra(LocalPlayerXR.EXTRA_STEREO_HINT, info.stereoHint.name)
         }
-        // The player takes one header, which is all WebDAV needs
-        info.headers["Authorization"]?.let { play.putExtra(LocalPlayerXR.EXTRA_AUTH, it) }
+        if (info.headers.isNotEmpty()) {
+            val headerBundle = Bundle()
+            info.headers.forEach { (k, v) -> headerBundle.putString(k, v) }
+            play.putExtra(LocalPlayerXR.EXTRA_HEADERS, headerBundle)
+            info.headers["Authorization"]?.let { play.putExtra(LocalPlayerXR.EXTRA_AUTH, it) }
+        }
+        if (queueItems.size > 1) {
+            play.putStringArrayListExtra(
+                LocalPlayerXR.EXTRA_QUEUE_URIS,
+                ArrayList(queueItems.map { it.second.url }),
+            )
+            play.putStringArrayListExtra(
+                LocalPlayerXR.EXTRA_QUEUE_TITLES,
+                ArrayList(queueItems.map { it.second.title }),
+            )
+            play.putStringArrayListExtra(
+                LocalPlayerXR.EXTRA_QUEUE_IDS,
+                ArrayList(queueItems.map { it.first }),
+            )
+            play.putExtra(LocalPlayerXR.EXTRA_QUEUE_INDEX, queueIndex.coerceIn(0, queueItems.lastIndex))
+        }
+        VrLaunchHelper.applyVrLaunchFlags(play)
         startActivity(PrivacyLaunchGate.stamp(play))
     }
 
@@ -240,21 +455,48 @@ class WallActivity : ComponentActivity(), WallActions {
         parentId: String?,
         stereoHint: StereoHint,
     ) {
-        startActivity(
-            PrivacyLaunchGate.stamp(
-                PluginPlayerLaunch.createIntent(
-                    context = this,
-                    instanceId = instanceId,
-                    sourceId = sourceId,
-                    itemId = itemId,
-                    title = title,
-                    startMs = startMs,
-                    durationMs = durationMs,
-                    parentId = parentId,
-                    stereoHint = stereoHint,
-                ),
-            ),
+        launchPluginPlayer(
+            instanceId = instanceId,
+            sourceId = sourceId,
+            itemId = itemId,
+            title = title,
+            startMs = startMs,
+            durationMs = durationMs,
+            parentId = parentId,
+            siblingQueue = emptyList(),
+            stereoHint = stereoHint,
         )
+    }
+
+    override fun launchPluginPlayer(
+        instanceId: String,
+        sourceId: String,
+        itemId: String,
+        title: String?,
+        startMs: Long,
+        durationMs: Long?,
+        parentId: String?,
+        siblingQueue: List<Pair<String, String>>,
+        stereoHint: StereoHint,
+    ) {
+        val intent = PluginPlayerLaunch.createIntent(
+            context = this,
+            instanceId = instanceId,
+            sourceId = sourceId,
+            itemId = itemId,
+            title = title,
+            startMs = startMs,
+            durationMs = durationMs,
+            parentId = parentId,
+            siblingQueue = siblingQueue,
+            stereoHint = stereoHint,
+        )
+        VrLaunchHelper.applyVrLaunchFlags(intent)
+        startActivity(PrivacyLaunchGate.stamp(intent))
+    }
+
+    fun openUsbSafPicker() {
+        usbSafPicker.launch(UsbVolumeHelper.createSafTreePickerIntent())
     }
 
     override fun requestStorage() {

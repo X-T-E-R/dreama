@@ -327,17 +327,18 @@ class SubtitleEngineAndWiringTest {
         val failedCmd = ctrl.evaluate(forceUpload = false)
         assertFalse("Failed subtitle must hide overlay rather than show stale text", failedCmd.visible)
 
-        // Palette reflects failure cleanly: Row 0/1 track switches stay usable, Row 2 has clickable Retry!
+        // Palette reflects failure cleanly on Page 1 (音轨与字幕): Row 0/1 track switches stay usable, Row 2 has clickable Retry!
         val pal = PaletteController()
         val extTrack = PaletteSubtitleTrack(specs[0].id, "简体中文", isExternal = true)
         val embTrack = PaletteSubtitleTrack("emb:en", "English", groupIndex = 0, trackIndex = 0)
         pal.setTracks(listOf(extTrack, embTrack), emptyList(), defaultSubId = extTrack.id)
         pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        pal.stepPage(-1) // Page 1: Tracks & Subtitles
         pal.subtitleLoadFailed = true
 
-        assertTrue("Row 0 track switcher must stay interactive on failure", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
-        assertFalse("Row 2 style row disabled while showing failure+Retry", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
-        assertFalse("More footer hidden while failed", pal.canShowSubtitleMoreFooter)
+        assertTrue("Row 0 track switcher must stay interactive on failure", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
+        assertFalse("Row 2 style row disabled while showing failure+Retry", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse("More footer hidden in unified 4-page layout", pal.canShowSubtitleMoreFooter)
 
         val retryX = XrShared.PALETTE_ROW_X + PaletteController.RETRY_BTN_LOCAL_X + 40f
         val retryY = XrShared.PALETTE_ROW_Y0 + 2 * XrShared.PALETTE_ROW_H + 50f
@@ -543,36 +544,28 @@ class SubtitleEngineAndWiringTest {
         palA.setTracks(listOf(textTrack, bmpTrack), emptyList(), defaultSubId = textTrack.id)
         palA.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
 
-        // Click "更多：背景 · 偏移 · 深度 ›" footer -> enters Page 1
-        assertTrue(palA.canShowSubtitleMoreFooter)
-        val footerHover = palA.hitTest(512f, (PaletteController.SUB_MORE_FOOTER_Y0 + PaletteController.SUB_MORE_FOOTER_Y1) * 0.5f)
-        assertEquals(PaletteHover.SubtitleMoreFooter, footerHover)
-        val openMore = palA.processFrameInput(
-            open = true, pinned = false, handTrackingMode = false, dimFallback = false,
-            hoverX = 512f, hoverY = 740f, clickState = 1,
-            rowStep = 0, rowReset = false, tabStep = 0, pageStep = 0,
-        )
-        assertTrue(openMore.changed)
+        // Navigate Page 0 (画质/音量/倍速) -> Page 1 (音轨与字幕) -> Page 2 (位置/背景/偏移)
+        assertFalse(palA.canShowSubtitleMoreFooter)
+        palA.stepPage(-1)
         assertEquals(1, palA.subtitlePage)
+        palA.stepPage(-1)
+        assertEquals(2, palA.subtitlePage)
 
-        // Page 1 Row 0: Background -> SEMI_TRANSPARENT (global)
-        val bgRes = palA.selectChip(0, SubtitleBackgroundMode.SEMI_TRANSPARENT.ordinal)
+        // Page 2 Row 1: Background -> SEMI_TRANSPARENT (global)
+        val bgRes = palA.selectChip(1, SubtitleBackgroundMode.SEMI_TRANSPARENT.ordinal)
         assertTrue(bgRes.subtitleStyleChanged)
         assertTrue(bgRes.saveGlobalSettings)
         assertEquals(SubtitleBackgroundMode.SEMI_TRANSPARENT, palA.global.subtitleBackground)
 
-        // Page 1 Row 1: Offset -> +1.5 s (3 steps of 0.5 s, per-video!)
-        val offRes = palA.stepRow(1, 3)
+        // Page 2 Row 2: Offset -> +1.5 s (3 steps of 0.5 s, per-video!)
+        val offRes = palA.stepRow(2, 3)
         assertTrue(offRes.subtitleStyleChanged)
         assertTrue(offRes.saveVideoOverrides)
         assertEquals(1_500L, palA.video.subtitleOffsetMs)
         assertEquals("+1.5 s", palA.formatSubOffsetValue())
 
-        // Page 1 Row 2: §6.13 Subtitle depth is decoupled from danmaku float (read-only: always +0.10 deg)
-        assertFalse("Subtitle depth row is decoupled read-only under §6.13", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
-        assertFalse(palA.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
-        val depthRes = palA.stepRow(2, 2)
-        assertFalse(depthRes.changed)
+        // Page 3 (inside height) is gated when BELOW
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, palA.stepPage(-1).hapticKind)
 
         // Persist global + Video A overrides; verify Video B stays at 0.0 s while sharing global background
         val updatedGlobal = palA.global.copy(
@@ -594,21 +587,23 @@ class SubtitleEngineAndWiringTest {
         assertEquals(1_500L, readVideoA.subtitleOffsetMs)
         assertEquals(0L, readVideoB.subtitleOffsetMs)
 
-        // Leaving Tab 3 resets subtitlePage back to 0; changing Tab 0 float does NOT flag subtitleStyleChanged!
+        // Leaving Tab 3 resets subtitlePage back to 0; changing Tab 0 Page 2 float does NOT flag subtitleStyleChanged!
         palA.selectTab(XrShared.PALETTE_TAB_3D)
         assertEquals(0, palA.subtitlePage)
-        val floatRes = palA.stepRow(2, 1)
+        repeat(PaletteController.TAB3D_PAGE_SOURCE) { palA.stepPage(-1) } // Page 2: Source / Float / Layer
+        val floatRes = palA.stepRow(1, 1)
         assertTrue(floatRes.danmakuChanged)
         assertFalse("Danmaku float must stay decoupled from subtitles (§6.13)", floatRes.subtitleStyleChanged)
 
-        // Switching to bitmap subtitle disables Page 1 Row 0 (Background)
+        // Switching to bitmap subtitle disables Page 2 Row 1 (Background)
         palA.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        palA.stepPage(-1) // Page 1: Tracks
         palA.stepRow(0, 1) // now on bmpTrack
         assertTrue(palA.selectedSubtitleIsBitmap)
-        palA.stepPage(-1)
-        assertEquals(1, palA.subtitlePage)
-        assertFalse("Bitmap subtitles must disable Background row", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
-        assertTrue("Offset row remains usable on bitmap subtitles", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 1))
+        palA.stepPage(-1) // Page 2: Style
+        assertEquals(2, palA.subtitlePage)
+        assertFalse("Bitmap subtitles must disable Background row", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 2, 1))
+        assertTrue("Offset row remains usable on bitmap subtitles", palA.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 2, 2))
     }
 
     // ---- 7. G3 Review Round 1 Regression Tests (M1-M2, S1-S10, D1-D2) ----
@@ -1680,6 +1675,7 @@ class SubtitleEngineAndWiringTest {
         val genericUnsup = PaletteSubtitleTrack("sub:weird", "未知 (不支持)", isBitmap = false, isUnsupported = true)
         pal.setTracks(listOf(bitmapUnsup, genericUnsup), emptyList(), defaultSubId = bitmapUnsup.id)
         pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        pal.stepPage(-1) // Page 1: Tracks
 
         assertEquals(pal.strings.subUnsupportedReason, pal.subtitleUnsupportedMessage)
         assertTrue(pal.subtitleUnsupportedMessage!!.contains("图形字幕"))
@@ -1692,9 +1688,9 @@ class SubtitleEngineAndWiringTest {
         pal.subtitleGlUnavailable = true
         assertNotEquals(hashBefore, pal.renderHash())
         assertEquals(pal.strings.subGlUnavailableReason, pal.subtitleUnsupportedMessage)
-        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 0))
-        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 2))
-        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 0))
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse(pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 2, 0))
         assertFalse(pal.canShowSubtitleMoreFooter)
 
         // S10: LocalSidecarResolver discovers same-name subtitle & danmaku XML siblings in directory
@@ -1926,8 +1922,10 @@ class SubtitleEngineAndWiringTest {
         )
         assertFalse(noActDm.openAllFilesSettingsRequested)
 
-        // Tab 3 (字幕音轨): hint visible when no external sidecars discovered
+        // Tab 3 (画质音字) Page 1 (音轨与字幕): hint visible when no external sidecars discovered
         pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        pal.stepPage(-1)
+        assertEquals(1, pal.subtitlePage)
         assertTrue(pal.showSubtitleStoragePermHint)
         assertTrue(pal.activeStoragePermHintVisible)
         assertFalse(pal.canClickStoragePermAction)
@@ -2221,20 +2219,23 @@ class SubtitleEngineAndWiringTest {
             defaultSubId = "sub:0",
         )
         pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        pal.stepPage(-1) // Page 1: Tracks
+        pal.stepPage(-1) // Page 2: Position / Background / Offset
+        assertEquals(2, pal.subtitlePage)
         assertEquals("字幕位置", pal.strings.rowSubPos)
         assertEquals("屏幕下方", pal.strings.subPosBelow)
         assertEquals("画面内", pal.strings.subPosInside)
-        assertFalse("No reset button on default 屏幕下方", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
-        val chipRes = pal.selectChip(3, 1) // 画面内
+        assertFalse("No reset button on default 屏幕下方", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 2, 0))
+        val chipRes = pal.selectChip(0, 1) // 画面内
         assertTrue(chipRes.changed && chipRes.subtitleStyleChanged && chipRes.saveGlobalSettings)
         assertEquals(SubtitlePosition.INSIDE, pal.global.subtitlePosition)
-        assertTrue("Reset button appears on 画面内", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 0, 3))
+        assertTrue("Reset button appears on 画面内", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 2, 0))
 
         PaletteStore.saveGlobal(store, pal.global)
         val reloaded = PaletteStore.readGlobal(store)
         assertEquals("User choice 画面内 persists across reloads after one-time migration", SubtitlePosition.INSIDE, reloaded.subtitlePosition)
 
-        val resetRes = pal.resetRow(3)
+        val resetRes = pal.resetRow(0)
         assertTrue(resetRes.changed && resetRes.subtitleStyleChanged)
         assertEquals(SubtitlePosition.BELOW, pal.global.subtitlePosition)
     }
@@ -2354,37 +2355,37 @@ class SubtitleEngineAndWiringTest {
             defaultSubId = "sub:0",
         )
         pal.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
-        // Navigate to Page 1 while BELOW (stick-Y down = -1): Row 2 is NOT adjustable and NOT a slider!
-        assertTrue(pal.canShowSubtitleMoreFooter)
-        pal.stepPage(-1)
-        assertEquals(1, pal.activePage)
-        assertFalse("Height slider hidden/disabled when BELOW", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
-        assertEquals(PaletteController.RowControlKind.NONE, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
-        assertFalse(pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        // Unified layout: Page 0 (画质/音量/倍速) -> Page 1 (音轨与字幕) -> Page 2 (字幕位置/背景/偏移) -> Page 3 (画面内高度, only when INSIDE)
+        assertFalse(pal.canShowSubtitleMoreFooter)
+        pal.stepPage(-1) // Page 1
+        pal.stepPage(-1) // Page 2
+        assertEquals(2, pal.activePage)
+        assertEquals(XrShared.PALETTE_HAPTIC_LIMIT, pal.stepPage(-1).hapticKind)
+        assertFalse("Height slider hidden/disabled when BELOW", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
+        assertEquals(PaletteController.RowControlKind.NONE, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
+        assertFalse(pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
 
-        // Switch to 画面内 (INSIDE): Row 2 on Page 1 becomes the restored height slider (1.0°..12.0°)!
-        pal.stepPage(+1)
-        assertEquals(0, pal.activePage)
-        pal.selectChip(3, 1) // 画面内
+        // Switch to 画面内 (INSIDE) on Page 2 Row 0: Page 3 Row 0 becomes the restored height slider (1.0°..12.0°)!
+        pal.selectChip(0, 1) // 画面内
         assertEquals(SubtitlePosition.INSIDE, pal.global.subtitlePosition)
-        pal.stepPage(-1)
-        assertEquals(1, pal.activePage)
-        assertTrue("Height slider adjustable when INSIDE", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
-        assertEquals(PaletteController.RowControlKind.SLIDER, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        pal.stepPage(-1) // Page 3
+        assertEquals(3, pal.activePage)
+        assertTrue("Height slider adjustable when INSIDE", pal.isRowAdjustable(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
+        assertEquals(PaletteController.RowControlKind.SLIDER, pal.rowKind(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
         assertEquals(2.0f, pal.global.subtitlePosDeg, 1e-4f)
-        assertFalse("No reset button at default 2.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertFalse("No reset button at default 2.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
 
-        val stepRes = pal.stepRow(2, 4) // +2.0° -> 4.0°
+        val stepRes = pal.stepRow(0, 4) // +2.0° -> 4.0°
         assertTrue(stepRes.changed && stepRes.subtitleStyleChanged && stepRes.saveGlobalSettings)
         assertEquals(4.0f, pal.global.subtitlePosDeg, 1e-4f)
-        assertTrue("Reset button visible at 4.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 1, 2))
+        assertTrue("Reset button visible at 4.0°", pal.isRowResetVisible(XrShared.PALETTE_TAB_SUBTITLE, 3, 0))
 
         val dragX = XrShared.PALETTE_ROW_X + XrShared.PALETTE_SLIDER_OFFSET_X + XrShared.PALETTE_SLIDER_W * 0.5f
-        val dragRes = pal.handleSliderDrag(2, dragX)
+        val dragRes = pal.handleSliderDrag(0, dragX)
         assertTrue(dragRes.changed && dragRes.subtitleStyleChanged)
         assertEquals(6.5f, pal.global.subtitlePosDeg, 0.05f)
 
-        val resetHeight = pal.resetRow(2)
+        val resetHeight = pal.resetRow(0)
         assertTrue(resetHeight.changed && resetHeight.subtitleStyleChanged)
         assertEquals(2.0f, pal.global.subtitlePosDeg, 1e-4f)
 

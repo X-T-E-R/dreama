@@ -269,7 +269,9 @@ fun PluginFileInstallScreen(model: WallModel, nav: WallNav) {
 
         // Main content
         Column(
-            Modifier.offset(64.dp, 120.dp).width(1152.dp).height(564.dp),
+            Modifier
+                .fillMaxSize()
+                .padding(start = 64.dp, end = 64.dp, top = 120.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             // Directory paths info card

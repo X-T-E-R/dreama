@@ -14,6 +14,8 @@ import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 
+import com.limelight.binding.audio.HeadYaw;
+
 import java.util.ArrayList;
 
 /**
@@ -34,8 +36,33 @@ import java.util.ArrayList;
 @OptIn(markerClass = UnstableApi.class)
 public class LocalRenderersFactory extends DefaultRenderersFactory {
 
+    private final AtomicHeadYaw headYaw = new AtomicHeadYaw();
+    private volatile HeadYaw headYawSupplier = headYaw;
+    private volatile boolean binauralEnabled = true;
+    private volatile BinauralAudioProcessor binauralProcessor;
+
     public LocalRenderersFactory(Context context) {
         super(context);
+    }
+
+    public void setHeadYawRadians(float radians) {
+        headYaw.setHeadYawRadians(radians);
+    }
+
+    public void setHeadYawSupplier(HeadYaw supplier) {
+        this.headYawSupplier = supplier != null ? supplier : headYaw;
+    }
+
+    public HeadYaw getHeadYaw() {
+        return () -> headYawSupplier.headYawRadians();
+    }
+
+    public void setBinauralEnabled(boolean enabled) {
+        this.binauralEnabled = enabled;
+        BinauralAudioProcessor p = this.binauralProcessor;
+        if (p != null) {
+            p.setEnabled(enabled);
+        }
     }
 
     @Override
@@ -61,10 +88,16 @@ public class LocalRenderersFactory extends DefaultRenderersFactory {
     @Override
     protected AudioSink buildAudioSink(
             Context context, boolean enableFloatOutput, boolean enableAudioOutputPlaybackParams) {
+        BinauralAudioProcessor binaural = BinauralAudioProcessor.forContext(
+                context, getHeadYaw(), binauralEnabled);
+        this.binauralProcessor = binaural;
         return new ChannelLimitAudioSink(new DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
-                .setAudioProcessors(new AudioProcessor[] {new StereoDownmixAudioProcessor()})
+                .setAudioProcessors(new AudioProcessor[] {
+                        binaural,
+                        new StereoDownmixAudioProcessor()
+                })
                 .build());
     }
 }

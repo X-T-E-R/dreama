@@ -144,8 +144,8 @@ class PaletteQualityRenderTest {
         c.setQualityOptions(options(referenceQualities), "1080p", "1080p")
         assertNull(c.qualityValueSuffix)
         val bmp = render(c, "p0-1080p")
-        assertCentreTextInsideStepper(bmp, 2)
-        // The 更多 row is a nav row: its text sits in the row, not in the old footer strip.
+        assertCentreTextInsideStepper(bmp, 0)
+        // Row 3 is the 音轨与字幕 › nav row.
         assertTrue(brightPixels(bmp, 60, rowTop(3) + 40, 700, rowTop(3) + 104) > 150)
         assertEquals(0, brightPixels(bmp, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90))
     }
@@ -155,20 +155,20 @@ class PaletteQualityRenderTest {
         val c = pluginController()
         c.setQualityOptions(options(referenceQualities), "1080p", "1080p")
         // ‹ from 1080P lands on the locked 4K option: shown with its reason, nothing requested.
-        val locked = c.stepRow(2, -1)
+        val locked = c.stepRow(0, -1)
         assertNull(locked.qualityRequestId)
         assertEquals("4K 超清", c.qualityValueLabel)
         assertEquals("需要会员", c.qualityValueSuffix)
-        assertCentreTextInsideStepper(render(c, "p0-locked"), 2)
+        assertCentreTextInsideStepper(render(c, "p0-locked"), 0)
 
-        val pending = c.stepRow(2, 2)
+        val pending = c.stepRow(0, 2)
         assertEquals("720p", pending.qualityRequestId)
         assertEquals("即将切换", c.qualityValueSuffix)
-        assertCentreTextInsideStepper(render(c, "p0-pending"), 2)
+        assertCentreTextInsideStepper(render(c, "p0-pending"), 0)
 
         c.onQualityApplying("720p")
         assertEquals("切换中", c.qualityValueSuffix)
-        assertCentreTextInsideStepper(render(c, "p0-switching"), 2)
+        assertCentreTextInsideStepper(render(c, "p0-switching"), 0)
     }
 
     @Test
@@ -176,18 +176,18 @@ class PaletteQualityRenderTest {
         val c = pluginController()
         c.setQualityOptions(options(referenceQualities), "1080p", "1080p")
         val middle = render(c, "p0-arrows-middle")
-        assertTrue(arrowPixels(middle, 2, left = true) > 20)
-        assertTrue(arrowPixels(middle, 2, left = false) > 20)
+        assertTrue(arrowPixels(middle, 0, left = true) > 20)
+        assertTrue(arrowPixels(middle, 0, left = false) > 20)
 
-        c.stepRow(2, -1) // the first option (locked 4K)
+        c.stepRow(0, -1) // the first option (locked 4K)
         val first = render(c, "p0-arrows-first")
-        assertEquals(0, arrowPixels(first, 2, left = true))
-        assertTrue(arrowPixels(first, 2, left = false) > 20)
+        assertEquals(0, arrowPixels(first, 0, left = true))
+        assertTrue(arrowPixels(first, 0, left = false) > 20)
 
-        c.stepRow(2, 2) // the last option (720P, pending)
+        c.stepRow(0, 2) // the last option (720P, pending)
         val last = render(c, "p0-arrows-last")
-        assertTrue(arrowPixels(last, 2, left = true) > 20)
-        assertEquals(0, arrowPixels(last, 2, left = false))
+        assertTrue(arrowPixels(last, 0, left = true) > 20)
+        assertEquals(0, arrowPixels(last, 0, left = false))
     }
 
     @Test
@@ -207,36 +207,37 @@ class PaletteQualityRenderTest {
             "1080p-hfr",
             "1080p-hfr",
         )
-        assertCentreTextInsideStepper(render(c, "p0-long-label"), 2)
+        assertCentreTextInsideStepper(render(c, "p0-long-label"), 0)
         // ‹ onto the locked 8K: label over its reason, two lines inside the stepper.
-        c.stepRow(2, -1)
+        c.stepRow(0, -1)
         assertEquals("8k", c.quality.shownOption?.id)
         assertTrue(c.quality.shownOption!!.locked)
         val bmp = render(c, "p0-long-locked")
-        assertCentreTextInsideStepper(bmp, 2)
+        assertCentreTextInsideStepper(bmp, 0)
         // Both lines have text: the upper and the lower half of the stepper's centre field.
         val ctrlL = XrShared.PALETTE_ROW_X + XrShared.PALETTE_CTRL_OFFSET_X
         val btn = PaletteController.STEPPER_BTN_W.toInt()
         val x0 = ctrlL + btn + 12
         val x1 = ctrlL + XrShared.PALETTE_CTRL_W - btn - 12
-        val mid = rowTop(2) + XrShared.PALETTE_ROW_H / 2
+        val mid = rowTop(0) + XrShared.PALETTE_ROW_H / 2
         assertTrue(brightPixels(bmp, x0, mid - 34, x1, mid - 2, minLuma = 90) > 100)
         assertTrue(brightPixels(bmp, x0, mid + 4, x1, mid + 34, minLuma = 70) > 100)
     }
 
     @Test
-    fun zeroAndOneOptionGreyOutWithReason() {
+    fun zeroAndOneOptionShowDecodedSpecReadout() {
         val c = pluginController()
+        c.setDecodedResolution(1920, 1080)
         val loading = render(c, "p0-loading")
         assertEquals("读取中…", c.qualityDisabledReason)
-        assertTrue(brightPixels(loading, 60, rowTop(2) + 30, 1000, rowTop(2) + 114, minLuma = 90) > 100)
+        assertTrue(brightPixels(loading, 60, rowTop(0) + 30, 1000, rowTop(0) + 114, minLuma = 90) > 100)
 
         c.setQualityOptions(emptyList(), null, null)
-        assertEquals("片源没有提供清晰度选项", c.qualityDisabledReason)
+        assertEquals("1080P · 1920×1080", c.qualitySpecReadout)
         render(c, "p0-none")
 
         c.setQualityOptions(options(listOf(QualityOption("1080p", "1080P", selected = true))), "1080p", "1080p")
-        assertEquals("只有一种清晰度", c.qualityDisabledReason)
+        assertEquals("1080P · 1920×1080", c.qualitySpecReadout)
         render(c, "p0-single")
     }
 
@@ -306,49 +307,30 @@ class PaletteQualityRenderTest {
      * one row without a twin: on legacy page 0 it is the compact row above the 更多 footer.
      */
     @Test
-    fun localPlaybackKeepsTheTwoPageLayout() {
+    fun localAndPluginPlaybackShareUnifiedTracksAndStylePages() {
         val audios = listOf(PaletteAudioTrack("aud:0", "国语 · 5.1"), PaletteAudioTrack("aud:1", "英语 · 5.1"))
-        val legacy = subtitleTab(qualityLayout = false, audios = audios)
+        val local = subtitleTab(qualityLayout = false, audios = audios)
+        local.setDecodedResolution(1920, 1080)
         val plugin = subtitleTab(qualityLayout = true, audios = audios)
         plugin.setQualityOptions(options(referenceQualities), "1080p", "1080p")
-        assertFalse(legacy.qualityLayout)
 
-        val legacyP0 = render(legacy, "legacy-p0")
-        assertTrue(legacy.canShowSubtitleMoreFooter)
-        assertFalse(plugin.canShowSubtitleMoreFooter)
-        val pluginP0 = render(plugin, "compare-plugin-p0")
-        legacy.stepPage(-1)
+        val localP0 = render(local, "local-p0")
+        assertTrue(brightPixels(localP0, 240, rowTop(0) + 20, 840, rowTop(0) + XrShared.PALETTE_ROW_H - 20, minLuma = 90) > 100)
+        local.stepPage(-1)
         plugin.stepPage(-1)
-        assertEquals(1, legacy.subtitlePage)
-        val legacyP1 = render(legacy, "legacy-p1")
+        val localP1 = render(local, "local-p1")
         val pluginP1 = render(plugin, "compare-plugin-p1")
+        sameRow("字幕", localP1, 0, pluginP1, 0)
+        sameRow("音轨", localP1, 1, pluginP1, 1)
+        sameRow("字号", localP1, 2, pluginP1, 2)
+
+        local.stepPage(-1)
         plugin.stepPage(-1)
+        val localP2 = render(local, "local-p2")
         val pluginP2 = render(plugin, "compare-plugin-p2")
-
-        sameRow("字幕", legacyP0, 0, pluginP0, 0)
-        sameRow("音轨", legacyP0, 1, pluginP0, 1)
-        sameRow("字号", legacyP0, 2, pluginP1, 0)
-        assertTrue(brightPixels(legacyP0, 240, rowTop(3) + 10, 840, rowTop(3) + XrShared.PALETTE_ROW_H - 10, minLuma = 90) > 300)
-        sameRow("背景", legacyP1, 0, pluginP1, 2)
-        sameRow("偏移", legacyP1, 1, pluginP2, 0)
-        sameRow("画面内高度", legacyP1, 2, pluginP2, 1)
-        sameRow("‹ 返回", legacyP1, 3, pluginP2, 3)
-        // Legacy page 0 still has the 更多 footer link under the rows; the plugin layout does not.
-        assertTrue(brightPixels(legacyP0, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90) > 50)
-        assertEquals(0, brightPixels(pluginP0, 40, 724, XrShared.PALETTE_TEX_W - 40, 760, minLuma = 90))
-
-        // Quality calls reach a legacy controller only by mistake; they must not show.
-        legacy.stepPage(1)
-        assertEquals(0, legacy.subtitlePage)
-        legacy.setQualityOptions(options(referenceQualities), "1080p", "1080p")
-        legacy.onQualityApplying("720p")
-        legacy.setQualityUnavailable()
-        assertFalse(legacy.showQualityRow().changed)
-        assertNull(legacy.stepRow(2, 1).qualityRequestId) // row 2 is 字号 here
-        legacy.stepRow(2, -1) // back to 中
-        assertSameSheet("legacy page 0 after quality calls", legacyP0, render(legacy, "legacy-p0-after-quality-calls"))
-        legacy.stepPage(-1)
-        assertSameSheet("legacy page 1 after quality calls", legacyP1, render(legacy, "legacy-p1-after-quality-calls"))
+        sameRow("字幕位置", localP2, 0, pluginP2, 0)
+        sameRow("背景", localP2, 1, pluginP2, 1)
+        sameRow("偏移", localP2, 2, pluginP2, 2)
     }
 
     private fun assertSameSheet(what: String, a: Bitmap, b: Bitmap) {

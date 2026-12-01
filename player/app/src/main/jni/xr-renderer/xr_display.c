@@ -299,7 +299,7 @@ static void logBudget(XrCtx* ctx) {
     LOGI("display %s Hz over %ld s: frame %.2f ms avg, %.2f worst window, period %.2f ms, "
          "%ld missed refreshes, last window GPU %.2f ms (%ld warps) CPU %.2f ms pace %.2f ms, "
          "3D %s", hzText(ctx->displayRate, hz, sizeof(hz)),
-         (long)RATE_LOG_WINDOWS * (RATE_WINDOW_NS / 1000000000L),
+         (long)((int64_t)RATE_LOG_WINDOWS * (RATE_WINDOW_NS / INT64_C(1000000000))),
          ctx->rateLogFrameMs / ctx->rateLogWindows, ctx->rateLogWorstMs,
          1000.0f / ctx->displayRate, ctx->rateLogMissed, b->gpuMs, b->lastGpuFrames, b->cpuMs,
          b->paceMs, ctx->rateWarpOn ? "on" : "off");

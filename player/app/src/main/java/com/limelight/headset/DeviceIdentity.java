@@ -13,17 +13,25 @@ public final class DeviceIdentity {
     public final String brand;
     public final String model;
     public final String device;
+    public final String product;
 
     public DeviceIdentity(String manufacturer, String brand, String model, String device) {
+        this(manufacturer, brand, model, device, "");
+    }
+
+    public DeviceIdentity(String manufacturer, String brand, String model, String device,
+                          String product) {
         this.manufacturer = manufacturer != null ? manufacturer : "";
         this.brand = brand != null ? brand : "";
         this.model = model != null ? model : "";
         this.device = device != null ? device : "";
+        this.product = product != null ? product : "";
     }
 
     /** This device. */
     public static DeviceIdentity ofBuild() {
-        return new DeviceIdentity(Build.MANUFACTURER, Build.BRAND, Build.MODEL, Build.DEVICE);
+        return new DeviceIdentity(Build.MANUFACTURER, Build.BRAND, Build.MODEL, Build.DEVICE,
+                Build.PRODUCT);
     }
 
     boolean manufacturerIs(String name) {
@@ -48,6 +56,14 @@ public final class DeviceIdentity {
 
     boolean deviceStartsWith(String prefix) {
         return device.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    boolean productIs(String name) {
+        return product.equalsIgnoreCase(name);
+    }
+
+    boolean productStartsWith(String prefix) {
+        return product.regionMatches(true, 0, prefix, 0, prefix.length());
     }
 
     /** Manufacturer, model and board, the way the perf profile line has always put them. */

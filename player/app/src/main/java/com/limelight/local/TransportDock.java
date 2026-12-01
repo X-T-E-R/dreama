@@ -42,6 +42,7 @@ final class TransportDock {
     static final int HOT_TRACK = 4;
     static final int HOT_RETRY = 5;
     static final int HOT_ERR_BACK = 6;
+    static final int HOT_EXIT = 7;
 
     private static final float BTN_PAD = 8f;
     // Native's own slack round the track (paletteDockTrackPressAt)
@@ -51,9 +52,10 @@ final class TransportDock {
     private static final float TRACK_X0 = XrShared.DOCK_TRACK_X0;
     private static final float TRACK_X1 = XrShared.DOCK_TRACK_X1;
     private static final float TRACK_Y = XrShared.DOCK_TRACK_Y;
-    /** Where the title and the time sit: the row of buttons' right, to the card's edge */
+    /** Where the title and the time sit: between skip buttons and the top-right exit button */
     private static final float INFO_X0 = XrShared.DOCK_FWD_X + XrShared.DOCK_BTN_W + 32f;
-    private static final float INFO_X1 = TEX_W - 24f;
+    private static final float INFO_X1 = XrShared.DOCK_EXIT_X - 24f;
+    private static final float ERR_TEXT_X1 = TEX_W - 24f;
 
     // The palette's tokens (PaletteRenderer), so the dock reads as part of it
     private static final int COLOR_BG = 0xF0121317;
@@ -126,24 +128,27 @@ final class TransportDock {
         return Float.intBitsToFloat((int) point);
     }
 
-    private static boolean inButton(float x, float y, float bx) {
+    private static boolean inButton(float x, float y, float bx, float bw) {
         return y >= XrShared.DOCK_BTN_Y0 - BTN_PAD && y <= XrShared.DOCK_BTN_Y1 + BTN_PAD
-                && x >= bx - BTN_PAD && x <= bx + XrShared.DOCK_BTN_W + BTN_PAD;
+                && x >= bx - BTN_PAD && x <= bx + bw + BTN_PAD;
     }
 
-    /** The button under a dock point: HOT_PLAY, HOT_BACK or HOT_FWD, else HOT_NONE. */
+    /** The button under a dock point: HOT_PLAY, HOT_BACK, HOT_FWD or HOT_EXIT, else HOT_NONE. */
     static int buttonAt(float x, float y) {
         if (Float.isNaN(x) || Float.isNaN(y)) {
             return HOT_NONE;
         }
-        if (inButton(x, y, XrShared.DOCK_PLAY_X)) {
+        if (inButton(x, y, XrShared.DOCK_PLAY_X, XrShared.DOCK_BTN_W)) {
             return HOT_PLAY;
         }
-        if (inButton(x, y, XrShared.DOCK_BACK_X)) {
+        if (inButton(x, y, XrShared.DOCK_BACK_X, XrShared.DOCK_BTN_W)) {
             return HOT_BACK;
         }
-        if (inButton(x, y, XrShared.DOCK_FWD_X)) {
+        if (inButton(x, y, XrShared.DOCK_FWD_X, XrShared.DOCK_BTN_W)) {
             return HOT_FWD;
+        }
+        if (inButton(x, y, XrShared.DOCK_EXIT_X, XrShared.DOCK_EXIT_W)) {
+            return HOT_EXIT;
         }
         return HOT_NONE;
     }
@@ -252,7 +257,7 @@ final class TransportDock {
         float bcy = (by0 + by1) * 0.5f;
 
         // Play or pause
-        drawChip(XrShared.DOCK_PLAY_X, hot == HOT_PLAY, false);
+        drawChip(XrShared.DOCK_PLAY_X, XrShared.DOCK_BTN_W, hot == HOT_PLAY, false);
         float pcx = XrShared.DOCK_PLAY_X + XrShared.DOCK_BTN_W * 0.5f;
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(hot == HOT_PLAY ? COLOR_AMBER : COLOR_TEXT);
@@ -271,12 +276,17 @@ final class TransportDock {
         }
 
         // Back and forward 10 s
-        drawChip(XrShared.DOCK_BACK_X, hot == HOT_BACK, !seekable);
+        drawChip(XrShared.DOCK_BACK_X, XrShared.DOCK_BTN_W, hot == HOT_BACK, !seekable);
         drawSkipIcon(XrShared.DOCK_BACK_X + XrShared.DOCK_BTN_W * 0.5f, bcy, false,
                 !seekable ? COLOR_DISABLED : hot == HOT_BACK ? COLOR_AMBER : COLOR_TEXT);
-        drawChip(XrShared.DOCK_FWD_X, hot == HOT_FWD, !seekable);
+        drawChip(XrShared.DOCK_FWD_X, XrShared.DOCK_BTN_W, hot == HOT_FWD, !seekable);
         drawSkipIcon(XrShared.DOCK_FWD_X + XrShared.DOCK_BTN_W * 0.5f, bcy, true,
                 !seekable ? COLOR_DISABLED : hot == HOT_FWD ? COLOR_AMBER : COLOR_TEXT);
+
+        // Top-right exit / back capsule button ([<]) so immersive playback keeps one-tap exit
+        drawChip(XrShared.DOCK_EXIT_X, XrShared.DOCK_EXIT_W, hot == HOT_EXIT, false);
+        drawExitIcon(XrShared.DOCK_EXIT_X + XrShared.DOCK_EXIT_W * 0.5f, bcy,
+                hot == HOT_EXIT ? COLOR_AMBER : COLOR_TEXT);
 
         // The time, right, the amber one where a drag or the pointer would land
         boolean scrubbing = !Float.isNaN(scrubFrac);
@@ -361,7 +371,7 @@ final class TransportDock {
         paint.setTextSize(32f);
         paint.setTextAlign(Paint.Align.LEFT);
         paint.setColor(COLOR_TEXT);
-        canvas.drawText(fit(reason != null ? reason : "", INFO_X1 - 108f), 108f, cy + 11f, paint);
+        canvas.drawText(fit(reason != null ? reason : "", ERR_TEXT_X1 - 108f), 108f, cy + 11f, paint);
 
         float py0 = XrShared.DOCK_ERR_Y0;
         float py1 = XrShared.DOCK_ERR_Y1;
@@ -430,11 +440,25 @@ final class TransportDock {
         return buf;
     }
 
-    private void drawChip(float x, boolean hot, boolean disabled) {
+    private void drawChip(float x, float width, boolean hot, boolean disabled) {
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(disabled ? 0x08FFFFFF : hot ? COLOR_CHIP_HOVER_BG : COLOR_CHIP_BG);
-        rect.set(x, XrShared.DOCK_BTN_Y0, x + XrShared.DOCK_BTN_W, XrShared.DOCK_BTN_Y1);
+        rect.set(x, XrShared.DOCK_BTN_Y0, x + width, XrShared.DOCK_BTN_Y1);
         canvas.drawRoundRect(rect, CHIP_RADIUS, CHIP_RADIUS, paint);
+    }
+
+    private void drawExitIcon(float cx, float cy, int color) {
+        stroke.setStrokeWidth(6f);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        stroke.setColor(color);
+        path.reset();
+        path.moveTo(cx + 8f, cy - 18f);
+        path.lineTo(cx - 10f, cy);
+        path.lineTo(cx + 8f, cy + 18f);
+        canvas.drawPath(path, stroke);
+        stroke.setStrokeCap(Paint.Cap.BUTT);
+        stroke.setStrokeJoin(Paint.Join.MITER);
     }
 
     // A ring open at the top, turning clockwise (forward) or back, its arrow head at the end of

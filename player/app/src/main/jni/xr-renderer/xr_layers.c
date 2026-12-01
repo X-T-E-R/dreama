@@ -97,6 +97,7 @@ typedef struct {
     // and the colour scale it fades by
     XrCompositionLayerQuad immersiveDim;
     XrCompositionLayerColorScaleBiasKHR immersiveDimScale;
+    XrCompositionLayerPassthroughFB fbPassthrough;
     XrCompositionLayerProjection room;
     XrCompositionLayerProjectionView roomViews[ROOM_EYES];
     XrCompositionLayerQuad dimmer;
@@ -226,7 +227,20 @@ typedef struct {
 } FrameView;
 
 // Maps a pushed FrameLayers pointer to its production drop-ladder slot kind.
-static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
+static int classifyLayerSlot(const XrCtx* ctx, const FrameLayers* layers, const void* layer) {
+    if (layer == &layers->video[0] || layer == &layers->video[1]
+            || layer == &layers->cylinder[0] || layer == &layers->cylinder[1]
+            || layer == &layers->immersiveProj
+            || layer == &layers->immersiveEquirect[0]
+            || layer == &layers->immersiveEquirect[1]
+            || layer == &layers->palette || layer == &layers->dock
+            || layer == &layers->transport || layer == &layers->transportCylinder
+            || layer == &layers->cogPanel || layer == &layers->kbPanel
+            || layer == &layers->picker || layer == &layers->exitPrompt
+            || layer == &layers->report || layer == &layers->hint
+            || layer == &layers->beam || layer == &layers->dot) {
+        return CINEMA_SLOT_PROTECTED;
+    }
     if (layer == &layers->toast) return OVERLAY_SLOT_TOAST;
     if (layer == &layers->overlay) return OVERLAY_SLOT_STATS;
     if (layer == &layers->groundContact) return OVERLAY_SLOT_GROUND_GLOW;
@@ -235,9 +249,38 @@ static int classifyLayerSlot(const FrameLayers* layers, const void* layer) {
     if (layer == &layers->models) {
         return layers->modelsCarryPointer ? OVERLAY_SLOT_MODELS_POINTER : OVERLAY_SLOT_MODELS;
     }
-    if (layer == &layers->cogMark[COG_OPTION_COUNT]) return OVERLAY_SLOT_COG_HOVER;
+    if (layer == &layers->cogMark[COG_OPTION_COUNT]
+            || layer == &layers->kbMark
+            || layer == &layers->outline[0]
+            || layer == &layers->outline[1]) {
+        return OVERLAY_SLOT_COG_HOVER;
+    }
+    if (layer == &layers->cogReadout || layer == &layers->cogMarks) {
+        return CINEMA_SLOT_COG_DECOR;
+    }
+    for (int m = 0; m < COG_OPTION_COUNT; m++) {
+        if (layer == &layers->cogMark[m]) {
+            return CINEMA_SLOT_COG_DECOR;
+        }
+    }
+    const int thumbCap = (int)(sizeof(layers->cogThumb) / sizeof(layers->cogThumb[0]));
+    for (int s = 0; s < thumbCap; s++) {
+        if (layer == &layers->cogThumb[s]) {
+            int active = ctx != NULL && (ctx->cogDragSlider == s
+                    || (ctx->cogHoverSlider == s && ctx->cogHoverStep == 0));
+            return active ? CINEMA_SLOT_COG_THUMB_ACTIVE : CINEMA_SLOT_COG_THUMB;
+        }
+    }
     if (layer == &layers->cogButton) return OVERLAY_SLOT_COG_BUTTON;
     if (layer == &layers->cogClock) return OVERLAY_SLOT_COG_CLOCK;
+    if (layer == &layers->padButton || layer == &layers->aimButton
+            || layer == &layers->rayButton || layer == &layers->stereoButton
+            || layer == &layers->kbButton || layer == &layers->envButton) {
+        return CINEMA_SLOT_LEGACY_CHROME;
+    }
+    if (layer == &layers->glow || layer == &layers->glowCylinder) {
+        return CINEMA_SLOT_SCREEN_GLOW;
+    }
     if (layer == &layers->danmakuShadowQuad || layer == &layers->danmakuShadowCyl) {
         return OVERLAY_SLOT_DANMAKU_SHADOW;
     }
@@ -280,7 +323,7 @@ static void pushLayer(XrCtx* ctx, FrameLayers* layers, const void* layer) {
     }
     uint32_t idx = layers->count++;
     layers->order[idx] = (const XrCompositionLayerBaseHeader*)layer;
-    layers->slotKind[idx] = classifyLayerSlot(layers, layer);
+    layers->slotKind[idx] = classifyLayerSlot(ctx, layers, layer);
 }
 
 // A quad in the given space showing a texW x texH rect of one swapchain
@@ -491,17 +534,24 @@ static void setLayerSettings(XrCtx* ctx, FrameLayers* layers) {
     if (!ctx->layerSettingsSupported) {
         return;
     }
+    int effSharpen = ctx->sharpenMode;
+    int effSupersample = ctx->supersampleMode;
+    int stereoZipActive = (ctx->stereoMode == DEPTH_MODE_MODEL && ctx->stereoLive) ? 1 : 0;
+    layerSettingsGovStep(&ctx->layerGov, ctx->sharpenMode, ctx->supersampleMode,
+                         ctx->lastFrameGpuTotalNs, ctx->displayPeriodNs,
+                         stereoZipActive, &effSharpen, &effSupersample);
+
     XrCompositionLayerSettingsFlagsFB flags = 0;
-    if (ctx->sharpenMode == 1) {
+    if (effSharpen == 1) {
         flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
     }
-    else if (ctx->sharpenMode == 2) {
+    else if (effSharpen == 2) {
         flags |= XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
     }
-    if (ctx->supersampleMode == 1) {
+    if (effSupersample == 1) {
         flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB;
     }
-    else if (ctx->supersampleMode == 2) {
+    else if (effSupersample == 2) {
         flags |= XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
     }
     if (flags != 0) {
@@ -633,14 +683,20 @@ static void addGroundRefLayer(XrCtx* ctx, const FrameView* view, FrameLayers* la
 // depth3d G2: passthrough dimmer ("调暗" environment), mutually exclusive with
 // the 3D room layer and gated on palette sessions so Moonlight streaming is unaffected.
 static void addDimmerLayer(XrCtx* ctx, const FrameView* view, FrameLayers* layers) {
-    if (paletteShowDimmerLayer(sessionHasPalette(ctx), view->roomOn, ctx->passthrough,
-                               ctx->passthroughDim, ctx->dimmerArtReady)
-            && ctx->dimmerSwapchain != XR_NULL_HANDLE) {
+    float alpha = loadAtomicFloat(&ctx->passthroughDimAlphaBits, memory_order_relaxed);
+    if (alpha <= 0.005f && ctx->passthroughDim) {
+        alpha = (float)DIMMER_ALPHA_BYTE / 255.0f;
+    }
+    ctx->passthroughDimAlpha = alpha;
+    int show = (sessionHasPalette(ctx) && !view->roomOn && ctx->passthrough
+                && alpha > 0.005f && ctx->dimmerArtReady) ? 1 : 0;
+    if (show && ctx->dimmerSwapchain != XR_NULL_HANDLE) {
         XrPosef pose;
         memset(&pose, 0, sizeof(pose));
         pose.orientation.w = 1.0f;
         pose.position.z = -1.5f;
-        quadLayer(&layers->dimmer, NULL, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+        const void* next = fadeNext(ctx, layers, FADE_SLOT_DIMMER, 0, alpha);
+        quadLayer(&layers->dimmer, next, XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
                   ctx->dimmerSwapchain, DIMMER_TEX, DIMMER_TEX, ctx->viewSpace, pose,
                   6.0f, 6.0f);
         pushLayer(ctx, layers, &layers->dimmer);
@@ -763,20 +819,17 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
     if (!ctx->swapchainHasFrame) {
         return;
     }
-    int viewCount = view->stereo && ctx->drawnEyes == 2 ? 2 : 1;
+    float ipdOffsetMm = loadAtomicFloat(&ctx->stereoIpdOffsetMmBits, memory_order_relaxed);
+    float ipdOffsetM = ipdOffsetMm * 0.001f;
+    int splitForIpd = fabsf(ipdOffsetM) > 1e-5f;
+    int stereoTwoHalves = view->stereo && ctx->drawnEyes == 2;
+    int viewCount = (stereoTwoHalves || splitForIpd) ? 2 : 1;
     for (int eye = 0; eye < viewCount; eye++) {
         XrSwapchainSubImage subImage;
         subImage.swapchain = ctx->swapchain;
-        // The swap toggle reroutes which half each eye sees. Any stereo
-        // inversion bug found later is then depth or warp, not routing
-        int half = viewCount == 2 && view->eyeSwap ? (1 - eye) : eye;
+        int half = stereoTwoHalves ? (view->eyeSwap ? (1 - eye) : eye) : 0;
         int x = view->stereo ? half * ctx->chainEyeW : 0;
         int w = ctx->chainEyeW;
-        // Both eyes share one chain, side by side, and the compositor's filter
-        // reads a texel past the rectangle it is given, which at the seam is
-        // the other eye's picture. Both ends come in by a texel, so the two
-        // eyes lose the same columns and the crop brings no disparity with it.
-        // The flat picture keeps the same crop, so switching moves nothing.
         if (view->stereo && ctx->seamInset && w > 2 * SEAM_INSET_TEXELS) {
             x += SEAM_INSET_TEXELS;
             w -= 2 * SEAM_INSET_TEXELS;
@@ -789,26 +842,28 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
 
         XrEyeVisibility visibility = viewCount == 1 ? XR_EYE_VISIBILITY_BOTH :
                 (eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT);
+        float eyeShiftX = (viewCount == 2 && splitForIpd)
+                ? ((eye == 0 ? -0.5f : 0.5f) * ipdOffsetM) : 0.0f;
+        XrPosef eyePose = fabsf(eyeShiftX) > 1e-6f
+                ? poseOffset(view->screenPose, (Vec3){ eyeShiftX, 0.0f, 0.0f })
+                : view->screenPose;
+        XrCompositionLayerFlags videoFlags =
+                (ctx->passthrough && ctx->passthroughDimAlpha > 0.01f)
+                        ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
 
         if (view->curve > SCREEN_CURVE_EPS && ctx->cylinderSupported) {
             XrCompositionLayerCylinderKHR* cyl = &layers->cylinder[eye];
             memset(cyl, 0, sizeof(*cyl));
             cyl->type = XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
             cyl->next = layers->videoSettingsChain;
-            // Radius runs from 4x distance (slightly curved) down to the
-            // distance itself (wrapped around the viewer) as curvature rises
+            cyl->layerFlags = videoFlags;
             float radius = ctx->screenRadius;
             cyl->eyeVisibility = visibility;
             cyl->subImage = subImage;
             cyl->space = view->space;
-            // The layer pose is the axis, which sits a radius behind the
-            // surface the placement tracks
             Vec3 axisLocal = { 0.0f, 0.0f, radius };
-            cyl->pose = poseOffset(view->screenPose, axisLocal);
+            cyl->pose = poseOffset(eyePose, axisLocal);
             cyl->radius = radius;
-            // Under a full turn, or the runtime can refuse the frame. The
-            // aspect ratio holds, so a picture that would wrap further comes
-            // out smaller rather than squashed.
             cyl->centralAngle = cylinderAngle(view->screenWidth, radius);
             cyl->aspectRatio = 1.0f / view->aspect;
             int clamped = cyl->centralAngle < view->screenWidth / radius;
@@ -822,8 +877,8 @@ static void addVideoLayers(XrCtx* ctx, const FrameView* view, FrameLayers* layer
         }
         else {
             XrCompositionLayerQuad* quad = &layers->video[eye];
-            quadLayer(quad, layers->videoSettingsChain, 0, ctx->swapchain, ctx->chainEyeW,
-                      ctx->chainEyeH, view->space, view->screenPose, view->screenWidth,
+            quadLayer(quad, layers->videoSettingsChain, videoFlags, ctx->swapchain, ctx->chainEyeW,
+                      ctx->chainEyeH, view->space, eyePose, view->screenWidth,
                       view->screenHeight);
             quad->eyeVisibility = visibility;
             quad->subImage = subImage;
@@ -2228,9 +2283,33 @@ static void addToastLayer(XrCtx* ctx, FrameLayers* layers, int64_t now,
     if (!toastVisible) {
         return;
     }
+    float toastOffsetX = 0.0f;
+    if (ctx->localMedia && !imm) {
+        float scrV = scrVFov > 2.0f ? scrVFov : 28.0f;
+        float belowScreenElev = -scrV * 0.5f - toastHalfH - 1.8f;
+        if (elevDeg < 0.0f) {
+            if (elevDeg > belowScreenElev) {
+                elevDeg = belowScreenElev;
+            }
+            if (elevDeg < -28.0f) {
+                elevDeg = -28.0f;
+                toastOffsetX = toastW * 0.55f;
+            }
+        }
+        else {
+            float aboveScreenElev = scrV * 0.5f + toastHalfH + 1.8f;
+            if (elevDeg < aboveScreenElev) {
+                elevDeg = aboveScreenElev;
+            }
+            if (elevDeg > 28.0f) {
+                elevDeg = 28.0f;
+            }
+        }
+    }
     XrPosef pose;
     memset(&pose, 0, sizeof(pose));
     pose.orientation.w = 1.0f;
+    pose.position.x = toastOffsetX;
     pose.position.y = toastDist * tanf(elevDeg * (float)M_PI / 180.0f);
     pose.position.z = -toastDist;
     quadLayer(&layers->toast, fadeNext(ctx, layers, FADE_SLOT_TOAST, 1, level),
@@ -3031,6 +3110,54 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     else {
         selectWallNs = nowNs() - selectStartNs;
     }
+    // Decoupled 3D cinema room rendering: renders independently of new video frames
+    // so switching into a 3D room while paused or buffering draws immediately; pure
+    // 3DoF head rotation reuses the last roomSwapchain via compositor ATW.
+    if (roomEffective(ctx) > 0 && !ctx->passthrough && !imm && ctx->shouldRender) {
+        prepareRoom(ctx);
+        int dirty = atomic_exchange_explicit(&ctx->roomDirty, 0, memory_order_acq_rel);
+        int needFirst = !ctx->roomRendered || !ctx->roomViewsValid;
+        int hlPlaying = atomic_load_explicit(&ctx->houseLightsPlaying, memory_order_relaxed);
+        float hlTarget = hlPlaying ? 0.0f : 1.0f;
+        int houseLightFading = !roomIsProceduralStyle(ctx->roomBuiltStyle)
+                && fabsf(ctx->houseLights.liftFactor - hlTarget) > 0.002f;
+        int64_t roomNowNs = nowNs();
+        int lakeAnimate = roomIsProceduralStyle(ctx->roomBuiltStyle)
+                && (ctx->roomLastRenderNs == 0
+                    || (roomNowNs - ctx->roomLastRenderNs) >= 33000000LL);
+        int headMovedOver1p5cm = 0;
+        if (ctx->headWorldPoseValid) {
+            if (!ctx->roomLastHeadPosValid) {
+                headMovedOver1p5cm = 1;
+            }
+            else {
+                float dx = ctx->headWorldPose.position.x - ctx->roomLastHeadPos.x;
+                float dy = ctx->headWorldPose.position.y - ctx->roomLastHeadPos.y;
+                float dz = ctx->headWorldPose.position.z - ctx->roomLastHeadPos.z;
+                if (dx * dx + dy * dy + dz * dz > (0.015f * 0.015f)) {
+                    headMovedOver1p5cm = 1;
+                }
+            }
+        }
+        if (dirty || needFirst || didNewVideoFrame || houseLightFading
+                || lakeAnimate || headMovedOver1p5cm) {
+            int64_t roomStartNs = nowNs();
+            renderRoom(ctx);
+            ctx->frameProf.curRoomWallNs += (nowNs() - roomStartNs);
+            if (ctx->roomRendered && ctx->roomViewsValid) {
+                ctx->roomLastRenderNs = roomNowNs;
+                if (ctx->headWorldPoseValid) {
+                    ctx->roomLastHeadPos.x = ctx->headWorldPose.position.x;
+                    ctx->roomLastHeadPos.y = ctx->headWorldPose.position.y;
+                    ctx->roomLastHeadPos.z = ctx->headWorldPose.position.z;
+                    ctx->roomLastHeadPosValid = 1;
+                }
+            }
+            else {
+                atomic_store_explicit(&ctx->roomDirty, 1, memory_order_release);
+            }
+        }
+    }
     // The controller models on every frame, a new picture or not, since a
     // controller moves on its own. After the warp, so the picture never
     // waits on them. The ray and the near panels first, which the pass draws
@@ -3254,14 +3381,22 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // switches from the picker are long past this point.
     // The splash is opaque for as long as it is fully up, so the cameras
     // wait for it to start going, which is also after the first focused frame
-    int wantPassthrough = ctx->passthrough && ctx->alphaBlendSupported;
+    int wantFbPt = ctx->passthrough && !view.roomOn && !imm && ctx->fbPassthroughSupported
+            && ctx->focusedFrames > 0 && !splashUp;
+    syncFbPassthroughState(ctx, wantFbPt);
+    int useFbPtLayer = wantFbPt && ctx->fbPassthroughActive
+            && ctx->fbPassthroughLayer != XR_NULL_HANDLE;
+
+    int wantPassthrough = ctx->passthrough && !useFbPtLayer && ctx->alphaBlendSupported;
     int blendNow = wantPassthrough && ctx->focusedFrames > 0 && !splashUp;
     endInfo.environmentBlendMode = blendNow
             ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    if (blendNow && !ctx->passthroughBlendSaid) {
+    if ((blendNow || useFbPtLayer) && !ctx->passthroughBlendSaid) {
         ctx->passthroughBlendSaid = 1;
-        LOGI("passthrough blend enabled after %d focused frames", ctx->focusedFrames);
-        LOGEV("passthrough blend enabled after %d focused frames", ctx->focusedFrames);
+        LOGI("passthrough %s enabled after %d focused frames",
+             useFbPtLayer ? "XR_FB_passthrough" : "alpha-blend", ctx->focusedFrames);
+        LOGEV("passthrough %s enabled after %d focused frames",
+              useFbPtLayer ? "XR_FB_passthrough" : "alpha-blend", ctx->focusedFrames);
     }
     if (ctx->sessionState == XR_SESSION_STATE_FOCUSED) {
         ctx->focusedFrames++;
@@ -3277,6 +3412,14 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
     // Behind the splash while it is fully up there is nothing to see, so
     // nothing else goes up with it
     if (!splashUp && !imm) {
+        if (useFbPtLayer) {
+            memset(&layers.fbPassthrough, 0, sizeof(layers.fbPassthrough));
+            layers.fbPassthrough.type = XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB;
+            layers.fbPassthrough.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            layers.fbPassthrough.space = XR_NULL_HANDLE;
+            layers.fbPassthrough.layerHandle = ctx->fbPassthroughLayer;
+            pushLayer(ctx, &layers, &layers.fbPassthrough);
+        }
         addRoomLayer(ctx, &view, &layers);
         addDimmerLayer(ctx, &view, &layers);
         addGroundRefLayer(ctx, &view, &layers);
@@ -3357,17 +3500,12 @@ Java_com_limelight_binding_video_XrRenderer_nativeEndFrame(JNIEnv* env, jobject 
         ctx->imm.sphereAlone = 1;
     }
 
-    // Enforce hard <= 16 composition layer limit (OVERLAY_HARD_MAX_LAYERS) using
-    // the shared host-tested production drop ladder: toast -> immersive dim ->
-    // models -> cogHover -> cogButton -> cogClock -> danmaku -> ... -> stick
-    // badge. The ray is never dropped, as its own quads or in the models'
-    // layer carrying it. Never let xrEndFrame receive > 16 layers.
-    int effectiveLimit = ctx->maxLayerCount;
-    if (effectiveLimit <= 0 || effectiveLimit > OVERLAY_HARD_MAX_LAYERS) {
-        effectiveLimit = OVERLAY_HARD_MAX_LAYERS;
-    }
-    int keptCount = overlayApplyLayerBudget(layers.slotKind, (int)layers.count,
-                                            effectiveLimit, keep);
+    // Enforce suite composition layer ceiling: min(runtime max, 13, 16), keeping
+    // video picture, Host session strip, and active pointer protected while dropping
+    // stick badge before danmaku/subtitles under passthrough + dual-eye pressure.
+    int effectiveLimit = cinemaEffectiveSubmitLimit(ctx->maxLayerCount);
+    int keptCount = cinemaApplySubmitLayerBudget(layers.slotKind, (int)layers.count,
+                                                 ctx->maxLayerCount, keep);
     if (keptCount < (int)layers.count) {
         keepLayers(&layers, keep);
     }

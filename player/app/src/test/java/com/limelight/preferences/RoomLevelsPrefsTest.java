@@ -58,20 +58,24 @@ public class RoomLevelsPrefsTest {
     @Test
     public void defaultsComeFromTheRoomTable() {
         // The brightness each room was tuned at in a headset, as the table has it
-        assertEquals(37, PreferenceConfiguration.defaultRoomBrightness(THEATER));
-        assertEquals(21, PreferenceConfiguration.defaultRoomBrightness(GRAND));
+        assertEquals(48, PreferenceConfiguration.defaultRoomBrightness(THEATER));
+        assertEquals(42, PreferenceConfiguration.defaultRoomBrightness(GRAND));
         assertEquals(53, PreferenceConfiguration.defaultRoomBrightness(SYNTHWAVE));
+        assertEquals(38, PreferenceConfiguration.defaultRoomBrightness(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE));
         // The Grand Cinema is dark enough that the glow spoils it
         assertTrue(PreferenceConfiguration.defaultRoomGlow(THEATER));
         assertFalse(PreferenceConfiguration.defaultRoomGlow(GRAND));
         assertTrue(PreferenceConfiguration.defaultRoomGlow(SYNTHWAVE));
+        assertFalse(PreferenceConfiguration.defaultRoomGlow(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE));
         // The Home Theater starts at four fifths of its screen, the others whole
         assertEquals(80, PreferenceConfiguration.defaultRoomScreen(THEATER));
         assertEquals(100, PreferenceConfiguration.defaultRoomScreen(GRAND));
         assertEquals(100, PreferenceConfiguration.defaultRoomScreen(SYNTHWAVE));
+        assertEquals(100, PreferenceConfiguration.defaultRoomScreen(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE));
         assertTrue(PreferenceConfiguration.roomResizable(THEATER));
-        assertFalse(PreferenceConfiguration.roomResizable(GRAND));
+        assertTrue(PreferenceConfiguration.roomResizable(GRAND));
         assertTrue(PreferenceConfiguration.roomResizable(SYNTHWAVE));
+        assertTrue(PreferenceConfiguration.roomResizable(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE));
     }
 
     @Test
@@ -104,9 +108,9 @@ public class RoomLevelsPrefsTest {
     }
 
     @Test
-    public void aRoomThatKeepsItsPictureWholeIsAlwaysAll() {
-        assertEquals(100, PreferenceConfiguration.clampRoomScreen(GRAND, 50));
-        assertEquals(100, PreferenceConfiguration.clampRoomScreen(GRAND, 25));
+    public void aRoomThatAllowsResizingClampsToLaneBounds() {
+        assertEquals(50, PreferenceConfiguration.clampRoomScreen(GRAND, 50));
+        assertEquals(25, PreferenceConfiguration.clampRoomScreen(GRAND, 25));
         assertEquals(100, PreferenceConfiguration.clampRoomScreen(GRAND, 100));
     }
 
@@ -115,7 +119,7 @@ public class RoomLevelsPrefsTest {
         FakePrefs prefs = new FakePrefs();
         PreferenceConfiguration.RoomLevels grand =
                 PreferenceConfiguration.readRoomLevels(prefs, GRAND);
-        assertEquals(21, grand.brightness);
+        assertEquals(42, grand.brightness);
         assertFalse(grand.glow);
         assertEquals(150, grand.light);
         assertEquals(100, grand.screen);
@@ -158,7 +162,7 @@ public class RoomLevelsPrefsTest {
         assertEquals(XrShared.ROOM_BRIGHTNESS_MAX, synthwave.brightness);
         assertEquals(XrShared.ROOM_LIGHT_MIN, synthwave.light);
         assertEquals(XrShared.ROOM_SCREEN_MIN, synthwave.screen);
-        assertEquals(100, PreferenceConfiguration.readRoomLevels(prefs, GRAND).screen);
+        assertEquals(40, PreferenceConfiguration.readRoomLevels(prefs, GRAND).screen);
     }
 
     @Test

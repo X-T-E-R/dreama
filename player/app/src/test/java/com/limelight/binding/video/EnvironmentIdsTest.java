@@ -24,21 +24,25 @@ public class EnvironmentIdsTest {
     public void theNewRoomsTakeTheNextFreeIds() {
         assertEquals(5, PreferenceConfiguration.VR_ENV_GRAND_CINEMA);
         assertEquals(6, PreferenceConfiguration.VR_ENV_SYNTHWAVE);
+        assertEquals(8, PreferenceConfiguration.VR_ENV_MOONLIT_LAKE);
         assertEquals(ENV_CELL_GRAND_CINEMA, EnvironmentIds.cellForId(5));
         assertEquals(ENV_CELL_SYNTHWAVE, EnvironmentIds.cellForId(6));
+        assertEquals(ENV_CELL_MOONLIT_LAKE, EnvironmentIds.cellForId(8));
         assertEquals(5, EnvironmentIds.idForCell(ENV_CELL_GRAND_CINEMA));
         assertEquals(6, EnvironmentIds.idForCell(ENV_CELL_SYNTHWAVE));
+        assertEquals(8, EnvironmentIds.idForCell(ENV_CELL_MOONLIT_LAKE));
     }
 
     @Test
     public void theCellsRunInThePickersOrder() {
-        // Passthrough, void, Home Theater, Grand Cinema, Synthwave, one band
+        // Passthrough, void, Home Theater, Grand Cinema, Synthwave, Moonlit Lake, one band
         assertEquals(0, ENV_CELL_PASSTHROUGH);
         assertEquals(1, ENV_CELL_VOID);
         assertEquals(2, ENV_CELL_HOME_THEATER);
         assertEquals(3, ENV_CELL_GRAND_CINEMA);
         assertEquals(4, ENV_CELL_SYNTHWAVE);
-        assertEquals(5, ENV_CELL_COUNT);
+        assertEquals(5, ENV_CELL_MOONLIT_LAKE);
+        assertEquals(6, ENV_CELL_COUNT);
     }
 
     @Test
@@ -61,7 +65,7 @@ public class EnvironmentIdsTest {
     @Test
     public void aRetiredIdStartsInTheVoid() {
         // Whatever the passthrough checkbox says: it was not what was picked
-        int[] retired = { 2, 3, 100, 101, 102, 103, 104, 99, 7 };
+        int[] retired = { 2, 3, 7, 100, 101, 102, 103, 104, 99, 9 };
         for (int id : retired) {
             assertEquals("id " + id, ENV_CELL_VOID, EnvironmentIds.startCell(id, true));
             assertEquals("id " + id, ENV_CELL_VOID, EnvironmentIds.startCell(id, false));
@@ -132,14 +136,15 @@ public class EnvironmentIdsTest {
         assertTrue(EnvironmentIds.isRoomCell(ENV_CELL_HOME_THEATER));
         assertTrue(EnvironmentIds.isRoomCell(ENV_CELL_GRAND_CINEMA));
         assertTrue(EnvironmentIds.isRoomCell(ENV_CELL_SYNTHWAVE));
+        assertTrue(EnvironmentIds.isRoomCell(ENV_CELL_MOONLIT_LAKE));
     }
 
     @Test
     public void theGridFitsItsCells() {
-        // One band of five square cells with every environment in it and no
+        // One band of six square cells with every environment in it and no
         // blank tile left over
         assertEquals(1, PICKER_ROWS);
-        assertEquals(5, PICKER_COLS);
+        assertEquals(6, PICKER_COLS);
         assertEquals(PICKER_CELL_PX * PICKER_COLS, PICKER_TEX_W);
         assertEquals(PICKER_HEADER_PX + PICKER_CELL_PX, PICKER_TEX_H);
         assertEquals(PICKER_CELLS, ENV_CELL_COUNT);

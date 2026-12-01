@@ -1641,6 +1641,103 @@ class PlaybackSessionController private constructor(
     /** Audio id the committed session was requested with (null = plugin default). */
     val committedAudioId: String? get() = currentAudio
 
+    /**
+     * Delegates the committed HTTP stream (or DASH video + audio tracks with prioritized CDN
+     * failover mirrors), scoped headers, and frame-0 VSR/VFI modes to the user-configured
+     * remote GPU 2D-to-3D offload server without exposing raw URLs outside `local/plugin`.
+     */
+    @JvmOverloads
+    fun startRemoteOffloadSession(
+        host: String?,
+        startMs: Long,
+        engine: String,
+        multiplier: Float,
+        convergence: Float,
+        codec: String = com.limelight.local.remote.RemoteStereoClient.DEFAULT_CODEC,
+        audioTrackIndex: Int = 0,
+        inpaint: Boolean = false,
+        authToken: String? = null,
+        vsrMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+        vfiMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+    ): com.limelight.local.remote.OffloadStartResult {
+        val info = currentInfo
+            ?: return com.limelight.local.remote.OffloadStartResult(false, error = "no_committed_session")
+        val target = resolveRemoteOffloadTarget(
+            info = info,
+            selectedQualityId = currentQuality,
+            selectedAudioId = currentAudio,
+        ) ?: return com.limelight.local.remote.OffloadStartResult(false, error = "non_direct_http_stream")
+        return com.limelight.local.remote.RemoteStereoClient.startSession(
+            host = host,
+            url = target.videoUrl,
+            headers = target.headers,
+            startMs = startMs,
+            engine = engine,
+            multiplier = multiplier,
+            convergence = convergence,
+            codec = codec,
+            audioTrackIndex = audioTrackIndex,
+            inpaint = inpaint,
+            authToken = authToken,
+            vsrMode = vsrMode,
+            vfiMode = vfiMode,
+            backupUrls = target.backupUrls,
+            audioUrl = target.audioUrl,
+            audioBackupUrls = target.audioBackupUrls,
+            audioHeaders = target.audioHeaders,
+        )
+    }
+
+    /**
+     * Seeks an active remote GPU offload session for the currently committed plugin stream
+     * via `/session/<id>/seek`, falling back to `/session/start` with the encapsulated plugin
+     * URL/DASH tracks/headers and VSR/VFI modes if the remote server does not support `/seek`.
+     */
+    @JvmOverloads
+    fun seekRemoteOffloadSession(
+        host: String?,
+        sessionId: String?,
+        positionMs: Long,
+        engine: String,
+        multiplier: Float,
+        convergence: Float,
+        codec: String = com.limelight.local.remote.RemoteStereoClient.DEFAULT_CODEC,
+        audioTrackIndex: Int = 0,
+        inpaint: Boolean = false,
+        authToken: String? = null,
+        vsrMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+        vfiMode: String = com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+    ): com.limelight.local.remote.OffloadStartResult {
+        val info = currentInfo
+        val target = info?.let {
+            resolveRemoteOffloadTarget(
+                info = it,
+                selectedQualityId = currentQuality,
+                selectedAudioId = currentAudio,
+            )
+        }
+        return com.limelight.local.remote.RemoteStereoClient.seekSession(
+            host = host,
+            sessionId = sessionId,
+            positionMs = positionMs,
+            fallbackUrl = target?.videoUrl,
+            fallbackHeaders = target?.headers,
+            fallbackEngine = engine,
+            fallbackMultiplier = multiplier,
+            fallbackConvergence = convergence,
+            fallbackCodec = codec,
+            fallbackAudioTrackIndex = audioTrackIndex,
+            fallbackInpaint = inpaint,
+            authToken = authToken,
+            fallbackVsrMode = vsrMode,
+            fallbackVfiMode = vfiMode,
+            fallbackBackupUrls = target?.backupUrls.orEmpty(),
+            fallbackAudioUrl = target?.audioUrl,
+            fallbackAudioBackupUrls = target?.audioBackupUrls.orEmpty(),
+            fallbackAudioHeaders = target?.audioHeaders,
+        )
+    }
+
     fun isExpired(nowMs: Long = clockMs()): Boolean {
         val threshold = nextRefreshAtMs ?: return false
         return nowMs >= threshold
@@ -1789,9 +1886,185 @@ class PlaybackSessionController private constructor(
         )
     }
 
+    internal data class RemoteOffloadStreamTarget(
+        val videoUrl: String,
+        val backupUrls: List<String> = emptyList(),
+        val audioUrl: String? = null,
+        val audioBackupUrls: List<String> = emptyList(),
+        val headers: Map<String, String> = emptyMap(),
+        val audioHeaders: Map<String, String>? = null,
+    )
+
     companion object {
         /** §11.2: re-fetch 60 seconds before expiry. */
         const val DEFAULT_REFRESH_LEAD_MS = 60_000L
+
+        private val PCDN_XY_HOST_REGEX = Regex("^xy\\d+x.*")
+        private val CREDENTIAL_HEADER_KEYS = setOf(
+            "authorization",
+            "cookie",
+            "x-emby-token",
+            "x-mediabrowser-token",
+            "x-plex-token",
+            "proxy-authorization",
+        )
+
+        private fun isValidHttpUrl(raw: String): Boolean {
+            val parsed = raw.trim().toHttpUrlOrNull() ?: return false
+            return parsed.scheme == "http" || parsed.scheme == "https"
+        }
+
+        private fun stripCredentialHeaders(headers: Map<String, String>): Map<String, String> =
+            headers.filterKeys { it.trim().lowercase(Locale.ROOT) !in CREDENTIAL_HEADER_KEYS }
+
+        private fun headersContainCredentials(headers: Map<String, String>): Boolean =
+            headers.keys.any { it.trim().lowercase(Locale.ROOT) in CREDENTIAL_HEADER_KEYS }
+
+        internal fun cdnMirrorPriority(rawUrl: String): Int {
+            val host = rawUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return 2
+            if (NetworkPolicy.parseAnyIpLiteral(host) != null) return 2
+            if (host.contains(".mcdn.") ||
+                host.startsWith("mcdn.") ||
+                host.contains(".pcdn.") ||
+                host.endsWith(".szbdyd.com") ||
+                PCDN_XY_HOST_REGEX.matches(host)
+            ) {
+                return 2
+            }
+            if (host.startsWith("upos-") || host.contains(".upos.")) {
+                return 0
+            }
+            return 1
+        }
+
+        internal fun prioritizeCdnMirrorUrls(urls: List<String>): List<String> =
+            urls.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && isValidHttpUrl(it) }
+                .distinct()
+                .sortedBy { cdnMirrorPriority(it) }
+                .toList()
+
+        private fun orderTrackMirrorsForHeaders(
+            primaryUrl: String,
+            backupUrls: List<String>,
+            hasCredentials: Boolean,
+        ): List<String> {
+            if (!hasCredentials) {
+                return prioritizeCdnMirrorUrls(listOf(primaryUrl) + backupUrls)
+            }
+            val cleanPrimary = primaryUrl.trim().takeIf { it.isNotEmpty() && isValidHttpUrl(it) }
+            val rankedBackups = prioritizeCdnMirrorUrls(backupUrls).filter { it != cleanPrimary }
+            return if (cleanPrimary != null) listOf(cleanPrimary) + rankedBackups else rankedBackups
+        }
+
+        private fun videoCodecPreferenceRank(codecsStr: String): Int {
+            val lower = codecsStr.lowercase(Locale.ROOT)
+            return when {
+                lower.startsWith("hev") || lower.startsWith("hvc") || lower.contains("hevc") -> 3
+                lower.startsWith("avc") || lower.contains("h264") -> 2
+                lower.startsWith("av01") || lower.contains("av1") -> 1
+                else -> 0
+            }
+        }
+
+        private fun isPreferredAacAudio(codecsStr: String): Boolean {
+            val lower = codecsStr.lowercase(Locale.ROOT)
+            return lower.isEmpty() || lower.startsWith("mp4a") || lower.contains("aac")
+        }
+
+        internal fun resolveRemoteOffloadTarget(
+            info: PlaybackInfo,
+            selectedQualityId: String? = null,
+            selectedAudioId: String? = null,
+        ): RemoteOffloadStreamTarget? {
+            if (info.dash != null) {
+                val dash = info.dash
+                val hasCreds = headersContainCredentials(info.headers)
+                val httpVideos = dash.video.filter { track ->
+                    orderTrackMirrorsForHeaders(track.url, track.backupUrls, hasCreds).isNotEmpty()
+                }
+                if (httpVideos.isEmpty()) return null
+
+                val qualityPool = if (selectedQualityId != null) {
+                    httpVideos.filter { it.quality == selectedQualityId }.ifEmpty { httpVideos }
+                } else {
+                    httpVideos
+                }
+                val chosenVideo = qualityPool.maxWithOrNull(
+                    compareBy<MediaTrack>(
+                        { (it.width ?: 0).toLong() * (it.height ?: 0).toLong() },
+                        { kotlin.math.round(it.frameRate ?: 0.0).toLong() },
+                        { videoCodecPreferenceRank(it.codecs) },
+                        { it.bandwidth },
+                    ),
+                ) ?: qualityPool.first()
+
+                val videoMirrors = orderTrackMirrorsForHeaders(chosenVideo.url, chosenVideo.backupUrls, hasCreds)
+                if (videoMirrors.isEmpty()) return null
+
+                val origVideoOrigin = chosenVideo.url.trim().toHttpUrlOrNull()?.let { NetworkPolicy.originKey(it) }
+                val leadVideoOrigin = videoMirrors.first().toHttpUrlOrNull()?.let { NetworkPolicy.originKey(it) }
+                val videoHeaders = if (hasCreds && (origVideoOrigin == null || origVideoOrigin != leadVideoOrigin)) {
+                    stripCredentialHeaders(info.headers)
+                } else {
+                    info.headers
+                }
+
+                val httpAudios = dash.audio.filter { track ->
+                    orderTrackMirrorsForHeaders(track.url, track.backupUrls, hasCreds).isNotEmpty()
+                }
+                val chosenAudio = when {
+                    httpAudios.isEmpty() -> null
+                    selectedAudioId != null -> httpAudios.firstOrNull { it.id == selectedAudioId }
+                        ?: selectBestOffloadAudioTrack(httpAudios)
+                    else -> selectBestOffloadAudioTrack(httpAudios)
+                }
+                val audioMirrors = chosenAudio?.let {
+                    orderTrackMirrorsForHeaders(it.url, it.backupUrls, hasCreds)
+                }.orEmpty()
+                val audioUrl = audioMirrors.firstOrNull()
+                val audioHeaders = if (audioUrl != null && chosenAudio != null) {
+                    val origAudioOrigin = chosenAudio.url.trim().toHttpUrlOrNull()?.let { NetworkPolicy.originKey(it) }
+                    val leadAudioOrigin = audioUrl.toHttpUrlOrNull()?.let { NetworkPolicy.originKey(it) }
+                    if (hasCreds && (origAudioOrigin == null || origAudioOrigin != leadAudioOrigin)) {
+                        stripCredentialHeaders(info.headers)
+                    } else {
+                        info.headers
+                    }
+                } else {
+                    null
+                }
+
+                return RemoteOffloadStreamTarget(
+                    videoUrl = videoMirrors.first(),
+                    backupUrls = videoMirrors.drop(1),
+                    audioUrl = audioUrl,
+                    audioBackupUrls = audioMirrors.drop(1),
+                    headers = videoHeaders,
+                    audioHeaders = audioHeaders,
+                )
+            }
+
+            if (!info.mpd.isNullOrBlank()) {
+                return null
+            }
+
+            val directUrl = info.url.trim()
+            if (directUrl.isNotEmpty() && isValidHttpUrl(directUrl)) {
+                return RemoteOffloadStreamTarget(
+                    videoUrl = directUrl,
+                    headers = info.headers,
+                )
+            }
+            return null
+        }
+
+        private fun selectBestOffloadAudioTrack(tracks: List<MediaTrack>): MediaTrack {
+            val aacTracks = tracks.filter { isPreferredAacAudio(it.codecs) }
+            val pool = aacTracks.ifEmpty { tracks }
+            return pool.maxByOrNull { it.bandwidth } ?: pool.first()
+        }
 
         /**
          * The quality the returned stream is taken to be (protocol §11.5):

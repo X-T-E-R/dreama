@@ -97,6 +97,7 @@ class PaletteAudioTracksTest {
     private fun palette(vararg tracks: PaletteAudioTrack, saved: String? = null): PaletteController {
         val c = PaletteController(initialVideo = VideoPaletteOverrides(audioId = saved))
         c.selectTab(XrShared.PALETTE_TAB_SUBTITLE)
+        c.stepPage(-1) // Audio track selector lives on Tab 3 Page 1
         c.setTracks(emptyList(), tracks.toList(), defaultAudId = tracks.first { !it.isUnsupported }.id,
             forceResetDefaults = true)
         return c

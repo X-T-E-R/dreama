@@ -345,6 +345,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                 nav.settings,
                 solid = true,
                 onSearch = nav::openSearch,
+                onRemoteConsole = nav::openRemoteConsole,
             )
         }
         return
@@ -615,6 +616,7 @@ fun LibraryScreen(model: WallModel, nav: WallNav) {
                 nav.settings,
                 solid = true,
                 onSearch = nav::openSearch,
+                onRemoteConsole = nav::openRemoteConsole,
             )
         },
         modal = {

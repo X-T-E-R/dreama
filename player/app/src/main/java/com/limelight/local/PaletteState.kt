@@ -91,6 +91,30 @@ enum class PaletteEnvironment {
     }
 }
 
+/** Screen aspect ratio override options (Tab 1 Page 1 Row 2 & :9978 remote). */
+enum class ScreenAspectMode(val wireId: String, val overrideWOverH: Float) {
+    AUTO("AUTO", 0f),
+    RATIO_16_9("16:9", 16f / 9f),
+    RATIO_21_9("21:9", 21f / 9f),
+    RATIO_4_3("4:3", 4f / 3f);
+
+    companion object {
+        @JvmStatic
+        fun fromOrdinal(ord: Int): ScreenAspectMode = entries.getOrElse(ord) { AUTO }
+
+        @JvmStatic
+        fun fromWireId(raw: String?): ScreenAspectMode {
+            val norm = raw?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            return when (norm) {
+                "16:9", "16_9", "RATIO_16_9" -> RATIO_16_9
+                "21:9", "21_9", "RATIO_21_9" -> RATIO_21_9
+                "4:3", "4_3", "RATIO_4_3" -> RATIO_4_3
+                else -> AUTO
+            }
+        }
+    }
+}
+
 /** Danmaku display region (Tab 2 Page 1 Row 1). */
 enum class DanmakuArea {
     FULL,
@@ -160,8 +184,8 @@ data class PaletteStrings(
     val tab3d: String = "3D",
     val tabScreen: String = "屏幕",
     val tabDanmaku: String = "弹幕",
-    val tabSubAudio: String = "字幕音轨",
-    val row3dStrength: String = "强度",
+    val tabSubAudio: String = "画质音字",
+    val row3dStrength: String = "3D 深度",
     val row3dSource: String = "片源",
     val row3dFloat: String = "漂浮感",
     val row3dLayer: String = "层次",
@@ -231,7 +255,7 @@ data class PaletteStrings(
     val toastDanmakuOff: String = "弹幕 已关",
     val screenSizeDisabledInRoom: String = "影院房间里画面固定在银幕上",
     val screenDistDisabledInRoom: String = "影院房间里距离固定",
-    val screenGestureHint: String = "指着画面按住扳机，再推右摇杆：前后调远近 · 左右调大小",
+    val screenGestureHint: String = "按住侧键推拉远近/双侧键缩放 · 左摇杆调3D · L3回正 · R3换座",
     val depthModelUnavailableReason: String = "深度模型不可用，仅支持原生 3D",
     val danmakuGlUnavailableTitle: String = "弹幕渲染不可用",
     val danmakuGlUnavailableSub: String = "图形资源初始化失败，不影响正常看片",
@@ -319,7 +343,69 @@ data class PaletteStrings(
     val handModeHint: String = "开：手代替手柄 · 关：显示手柄",
     // In place of the hint while the 显示 panel has the controller model off
     val handModeModelOffHint: String = "手柄模型已在显示面板关闭，点开或关恢复显示",
-)
+) {
+    val row3dPopout: String = "出屏焦点"
+    val row3d4kStrategy: String = "头显超分"
+    val row3dEngine: String = "渲染端"
+    val strategy4kFusion: String = "SGSR 融合"
+    val strategy4kNative: String = "原生直通"
+    val engineLocal: String = "头显本地"
+    val engineRemoteDav2: String = "远程 · 极速"
+    val engineRemotePro2: String = "远程 · 精细"
+    val tab3dMoreFooter: String = "更多：远程超分 · 2× 插帧 · 片源 ›"
+    val row3dRemoteVsr: String = "超分"
+    val vsrOff: String = "关"
+    val vsrAuto: String = "自动"
+    val vsrFast: String = "极速"
+    val vsrLiveAction: String = "真人"
+    val vsrAnime: String = "番剧"
+    val vsrCg: String = "3D"
+    val row3dRemoteVfi: String = "插帧"
+    val vfiOff: String = "关闭"
+    val vfiRife2x: String = "RIFE 2× 倍帧"
+    val row3dInpaint: String = "空洞修复"
+    val inpaintStandard: String = "标准"
+    val inpaintRefine: String = "Inpaint 精修"
+    val tab3dBackMain: String = "返回"
+    val tab3dMoreSource: String = "片源 · 漂浮 · 层次"
+    val tab3dRemoteRequiredHint: String = "当前为头显本地渲染 · 切至远程引擎后生效"
+    val tab3dBack: String = "返回超分与插帧"
+    val envGrandCinema: String = "巨幕厅"
+    val envHomeTheater: String = "家庭厅"
+    val envMoonlitLake: String = "星夜湖"
+    val envSynthwave: String = "赛博厅"
+    val envDimCompact: String = "暗透视"
+    val envPassthroughBright: String = "亮透视"
+    val rowCinemaHall: String = "影厅"
+    val rowCinemaSeat: String = "座位"
+    val rowBackdrop: String = "背景"
+    val rowAspectRatio: String = "画面比例"
+    val aspectAuto: String = "自适应"
+    val aspect169: String = "16:9"
+    val aspect219: String = "21:9"
+    val aspect43: String = "4:3"
+    val seatCenter: String = "皇帝位"
+    val seatFront: String = "前排"
+    val seatBack: String = "后排"
+    val seatRecline: String = "躺平"
+    val screenRecenterBtn: String = "一键视线回正"
+    val screenKeymapFooter: String = "影厅 · 比例 · 键位 ›"
+    val screenCinemaBack: String = "返回屏幕"
+    val screenKeymapLink: String = "键位速查"
+    val screenKeymapBack: String = "返回影厅设置"
+    val rowVolume: String = "播放音量"
+    val rowSpeedLoop: String = "倍速循环"
+    val speedLoopChip: String = "循环"
+    val tabSubToTracks: String = "音轨与字幕"
+    val tabSubBackQuality: String = "返回画质"
+    val tabSubToStyle: String = "位置 · 背景 · 偏移"
+    val tabSubBackTracks: String = "返回音字"
+    val tabSubToHeight: String = "画面内高度"
+    val tabSubBackStyle: String = "返回样式"
+    val qualityDirectSpecFallback: String = "原画直通"
+    val tab3dLocalSgsrOnHint: String = "本地模式：头显 SGSR 已开 · 远程项切远端生效"
+    val tab3dLocalSgsrOffHint: String = "本地模式：头显 SGSR 已关 · 远程项切远端生效"
+}
 
 /** Localized strings specific to Dreama Host streaming tabs (injected on [PaletteController.hostStrings]). */
 data class DreamaHostPaletteStrings(
@@ -354,6 +440,7 @@ data class DreamaHostPaletteStrings(
 /** Per-video persisted overrides (3D strength/source, subtitle/audio track & subtitle time offset). */
 data class VideoPaletteOverrides(
     val strength: DepthStrength? = null,
+    val depthMultTenths: Int? = null,
     val sourceFormat: StereoSourceFormat? = null,
     val subtitleId: String? = null,
     val audioId: String? = null,
@@ -436,6 +523,17 @@ data class GlobalPaletteSettings(
     // null where none was): what the automatic band's near-screen fallback starts from until
     // native publishes its own. The renderer's to save, never saved from here.
     val screenNearSaved: Boolean? = null,
+    val depthMultTenths: Int = PreferenceConfiguration.DEFAULT_VR_DEPTH_MULT_TENTHS,
+    val popoutOffsetHundredths: Int = PreferenceConfiguration.DEFAULT_VR_POPOUT_OFFSET_HUNDREDTHS,
+    val proxy4kFusion: Boolean = PreferenceConfiguration.DEFAULT_VR_4K_PROXY_FUSION,
+    val renderEngine: String = PreferenceConfiguration.DEFAULT_VR_RENDER_ENGINE,
+    val offloadHost: String = PreferenceConfiguration.DEFAULT_VR_OFFLOAD_HOST,
+    val offloadToken: String = PreferenceConfiguration.DEFAULT_VR_OFFLOAD_TOKEN,
+    val offloadInpaint: Boolean = PreferenceConfiguration.DEFAULT_VR_REMOTE_INPAINT,
+    val offloadVsrMode: String = PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE,
+    val offloadVfiMode: String = PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE,
+    val roomEnvId: Int = PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+    val seatPreset: Int = XrShared.CINEMA_SEAT_PRESET_CENTER,
 ) {
     fun activeDanmakuOverhangDeg(): Float = when (danmakuPosition) {
         DanmakuPosition.CROSS -> dmCrossOverhangDeg
@@ -497,6 +595,9 @@ sealed class PaletteHover {
     data class Tab(val index: Int) : PaletteHover()
     data object Pin : PaletteHover()
     data object SubtitleMoreFooter : PaletteHover()
+    data object Tab3dMoreFooter : PaletteHover()
+    data object ScreenRecenterFooter : PaletteHover()
+    data object ScreenKeymapFooter : PaletteHover()
     data object StoragePermAction : PaletteHover()
     /** The 「手模式 ›」 link at the right of the 屏幕 tab's first page footer. */
     data object ScreenMoreFooter : PaletteHover()
@@ -516,6 +617,10 @@ sealed class PaletteHover {
 data class PaletteActionResult(
     val changed: Boolean = false,
     val stereoChanged: Boolean = false,
+    val proxy4kChanged: Boolean = false,
+    val renderEngineChanged: Boolean = false,
+    val seatPresetChanged: Boolean = false,
+    val offloadParamsChanged: Boolean = false,
     val sourceFormatChanged: Boolean = false,
     val screenChanged: Boolean = false,
     // With screenChanged: the 巨幕 preset went on or off, sent as setLocalScreenGiant (it moves
@@ -552,6 +657,16 @@ data class PaletteActionResult(
     val statsOverlayChanged: Boolean = false,
     /** Dreama Host 串流 tab: user tapped 断开连接. */
     val disconnectRequested: Boolean = false,
+    /** Tab 1 Page 0 「一键视线回正」 clicked. */
+    val recenterRequested: Boolean = false,
+    /** Tab 1 Page 1 「画面比例」 changed. */
+    val aspectRatioChanged: Boolean = false,
+    /** Tab 3 Page 0 「播放音量」 changed. */
+    val volumeChanged: Boolean = false,
+    /** Tab 3 Page 0 「倍速」 changed. */
+    val playbackSpeedChanged: Boolean = false,
+    /** Tab 3 Page 0 「单集循环」 toggled. */
+    val singleLoopChanged: Boolean = false,
 )
 
 /**
@@ -612,6 +727,8 @@ class PaletteController @JvmOverloads constructor(
 
     var activeTab: Int = XrShared.PALETTE_TAB_3D
         private set
+    var tab3dPage: Int = 0
+        private set
     var danmakuPage: Int = 0
         private set
     var subtitlePage: Int = 0
@@ -636,7 +753,11 @@ class PaletteController @JvmOverloads constructor(
      * 「手模式」 page comes after its two pages of sliders.
      */
     fun isHandModePage(page: Int): Boolean =
-        page == if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE
+        page == when {
+            isDreamaHost -> HOST_SCREEN_PAGE_HAND_MODE
+            immersiveActive -> COMFORT_PAGE_HAND_MODE
+            else -> SCREEN_PAGE_HAND_MODE
+        }
     /** The 屏幕 tab (round the viewer the 舒适 tab) is showing its 「手模式」 page. */
     val onHandModePage: Boolean
         get() = activeTab == XrShared.PALETTE_TAB_SCREEN && isHandModePage(activePage)
@@ -658,7 +779,7 @@ class PaletteController @JvmOverloads constructor(
         set(value) {
             field = value
             if (value) {
-                subtitlePage = 0
+                if (subtitlePage > 1) subtitlePage = 1
                 subtitleLoadFailed = false
             }
         }
@@ -680,6 +801,7 @@ class PaletteController @JvmOverloads constructor(
 
     val activePage: Int
         get() = when (activeTab) {
+            XrShared.PALETTE_TAB_3D -> if (isDreamaHost || immersiveActive) 0 else tab3dPage
             XrShared.PALETTE_TAB_DANMAKU -> if (isDreamaHost) 0 else danmakuPage
             XrShared.PALETTE_TAB_SUBTITLE -> if (isDreamaHost) 0 else subtitlePage
             XrShared.PALETTE_TAB_SCREEN -> if (immersiveActive) comfortPage else screenPage
@@ -725,14 +847,36 @@ class PaletteController @JvmOverloads constructor(
     private var sliderDragPage: Int = -1
     private var sliderDragRow: Int = -1
 
+    /** Effective 3D depth multiplier in tenths (0..50 = 0.0x..5.0x, 10 = 1.0x). */
+    val effectiveDepthMultTenths: Int
+        get() {
+            if (effectiveSourceFormat.isImmersive ||
+                (depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO)
+            ) {
+                return 0
+            }
+            val ov = video.depthMultTenths
+            if (ov != null) return ov.coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+            val legacyOv = video.strength
+            if (legacyOv != null) return strengthToMultTenths(legacyOv)
+            return global.depthMultTenths.coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+        }
+
     /** Effective 3D strength (OFF when AI depth model failed in AUTO mode so UI matches actual flat output). */
     val effectiveStrength: DepthStrength
         get() = if (effectiveSourceFormat.isImmersive ||
             depthModelUnavailable && effectiveSourceFormat == StereoSourceFormat.AUTO
         ) {
             DepthStrength.OFF
-        } else {
+        } else if (isDreamaHost) {
             video.strength ?: global.defaultStrength
+        } else {
+            val ov = video.depthMultTenths
+            if (ov != null) {
+                multTenthsToStrength(ov)
+            } else {
+                video.strength ?: multTenthsToStrength(global.depthMultTenths)
+            }
         }
 
     /** Why 3D strength row is disabled right now, or null if adjustable. */
@@ -1001,15 +1145,13 @@ class PaletteController @JvmOverloads constructor(
         get() = !subtitleGlUnavailable && localSidecarPermissionNeeded && subtitleTracks.none { it.isExternal }
 
     val canShowSubtitleMoreFooter: Boolean
-        get() = !isDreamaHost && !qualityLayout && activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
-            subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
-            !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
+        get() = false
 
     /** T6: whether the bottom storage permission hint footer is currently visible on the active tab/page. */
     val activeStoragePermHintVisible: Boolean
         get() = if (isDreamaHost) false else when (activeTab) {
             XrShared.PALETTE_TAB_DANMAKU -> showDanmakuStoragePermHint
-            XrShared.PALETTE_TAB_SUBTITLE -> !qualityLayout && showSubtitleStoragePermHint && (subtitlePage == 1 || !canShowSubtitleMoreFooter)
+            XrShared.PALETTE_TAB_SUBTITLE -> showSubtitleStoragePermHint && subtitlePage == 1
             else -> false
         }
 
@@ -1040,21 +1182,25 @@ class PaletteController @JvmOverloads constructor(
     val selectedAudioTrack: PaletteAudioTrack?
         get() = audioTracks.getOrNull(selectedAudioIndex)
 
-    /** Why screen size is disabled right now (3D theater room fixes screen to wall), or null if enabled. */
+    /** Why screen size is disabled right now, or null if enabled. */
     val screenSizeDisabledMessage: String?
         get() = if (immersiveActive) immersiveStrings.screenReason
-            else if (global.environment == PaletteEnvironment.THEATER) strings.screenSizeDisabledInRoom else null
+            else if (isDreamaHost && global.environment == PaletteEnvironment.THEATER) strings.screenSizeDisabledInRoom else null
 
-    /** Why screen distance is disabled right now (3D theater room fixes screen to wall), or null if enabled. */
+    /** Why screen distance is disabled right now, or null if enabled. */
     val screenDistDisabledMessage: String?
         get() = if (immersiveActive) immersiveStrings.screenReason
-            else if (global.environment == PaletteEnvironment.THEATER) strings.screenDistDisabledInRoom else null
+            else if (isDreamaHost && global.environment == PaletteEnvironment.THEATER) strings.screenDistDisabledInRoom else null
+
+    /** Whether the distance row shows the [巨幕] chip beside a short slider (false inside local 3D theater rooms). */
+    val showGiantChipOnDistRow: Boolean
+        get() = !immersiveActive && (isDreamaHost || global.environment != PaletteEnvironment.THEATER)
 
     /** Why curvature is disabled right now, or null if enabled. */
     val curvatureDisabledMessage: String?
         get() = when {
             immersiveActive -> immersiveStrings.screenReason
-            global.environment == PaletteEnvironment.THEATER -> strings.curveDisabledInRoom
+            isDreamaHost && global.environment == PaletteEnvironment.THEATER -> strings.curveDisabledInRoom
             !cylinderSupported -> strings.curveUnsupportedHeadset
             else -> null
         }
@@ -1160,13 +1306,120 @@ class PaletteController @JvmOverloads constructor(
         quality.markApplying(id)
     }
 
+    // ---- Tab 1 aspect ratio & Tab 3 playback controls (画质音字) ----
+
+    var aspectRatioMode: ScreenAspectMode = ScreenAspectMode.AUTO
+        private set
+
+    var volumePct: Int = 60
+        private set
+
+    var playbackSpeed: Float = 1.0f
+        private set
+
+    var singleLoop: Boolean = false
+        private set
+
+    /** Per-eye decoded video spec (e.g. "1080P · 1920×1080") for non-plugin / single-quality display. */
+    var decodedResolutionSpec: String = ""
+        private set
+
+    fun setDecodedResolution(videoW: Int, videoH: Int) {
+        decodedResolutionSpec = TransportBar.formatResolutionSpec(videoW, videoH, effectiveSourceFormat)
+    }
+
+    fun syncExternalVolumePct(pct: Int) {
+        volumePct = pct.coerceIn(0, 100)
+    }
+
+    fun syncExternalPlaybackSpeed(speed: Float) {
+        playbackSpeed = speed.coerceIn(0.5f, 3.0f)
+    }
+
+    fun syncExternalSingleLoop(enabled: Boolean) {
+        singleLoop = enabled
+    }
+
+    fun syncExternalAspectRatio(mode: ScreenAspectMode) {
+        aspectRatioMode = mode
+    }
+
+    fun setAspectRatioMode(mode: ScreenAspectMode): PaletteActionResult {
+        if (mode == aspectRatioMode) return PaletteActionResult()
+        aspectRatioMode = mode
+        val label = when (mode) {
+            ScreenAspectMode.AUTO -> strings.aspectAuto
+            ScreenAspectMode.RATIO_16_9 -> strings.aspect169
+            ScreenAspectMode.RATIO_21_9 -> strings.aspect219
+            ScreenAspectMode.RATIO_4_3 -> strings.aspect43
+        }
+        return PaletteActionResult(
+            changed = true,
+            aspectRatioChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "画面比例：$label",
+        )
+    }
+
+    fun setVolumePct(pct: Int): PaletteActionResult {
+        val clamped = ((pct / 5f).roundToInt() * 5).coerceIn(0, 100)
+        if (clamped == volumePct) return PaletteActionResult()
+        volumePct = clamped
+        return PaletteActionResult(
+            changed = true,
+            volumeChanged = true,
+            hapticKind = if (clamped == 0 || clamped == 50 || clamped == 100) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+        )
+    }
+
+    private fun stepVolume(steps: Int): PaletteActionResult {
+        val next = (volumePct + steps * 5).coerceIn(0, 100)
+        if (next == volumePct) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+        return setVolumePct(next)
+    }
+
+    fun activeSpeedChipIndex(): Int {
+        for (i in SPEED_CHIP_VALUES.indices) {
+            if (abs(playbackSpeed - SPEED_CHIP_VALUES[i]) < 0.05f) return i
+        }
+        return -1
+    }
+
+    fun setPlaybackSpeed(speed: Float): PaletteActionResult {
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        if (abs(clamped - playbackSpeed) < 0.02f) return PaletteActionResult()
+        playbackSpeed = clamped
+        val lbl = if (abs(clamped - 0.75f) < 0.02f) "0.75x"
+            else if (abs(clamped - 1.25f) < 0.02f) "1.25x"
+            else String.format(Locale.US, "%.1fx", clamped)
+        return PaletteActionResult(
+            changed = true,
+            playbackSpeedChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "倍速：$lbl",
+        )
+    }
+
+    fun toggleSingleLoop(): PaletteActionResult {
+        singleLoop = !singleLoop
+        return PaletteActionResult(
+            changed = true,
+            singleLoopChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = if (singleLoop) "已开启单集循环" else "已切回列表连播",
+        )
+    }
+
     /**
-     * Shows the 清晰度 row (字幕音轨 tab, page 0) with the stepper on the playing quality,
-     * for the error strip's 「切换其他清晰度」 button.
+     * Shows the 清晰度 row (画质音字 tab, page 0) with the stepper on the playing quality,
+     * for both the transport bar resolution capsule and the error strip's quality button.
      */
     fun showQualityRow(): PaletteActionResult {
-        if (!qualityLayout) return PaletteActionResult()
         if (activeTab == XrShared.PALETTE_TAB_DANMAKU) danmakuPage = 0
+        if (activeTab == XrShared.PALETTE_TAB_3D) tab3dPage = 0
         screenPage = 0
         comfortPage = 0
         activeTab = XrShared.PALETTE_TAB_SUBTITLE
@@ -1199,14 +1452,29 @@ class PaletteController @JvmOverloads constructor(
     val qualityRowPending: Boolean
         get() = quality.isSwitching
 
-    /** Reason text when the row is greyed out, or null when it is a stepper. */
+    /** Crisp readout shown on Tab 3 Page 0 Row 0 when there is no multi-quality stepper. */
+    val qualitySpecReadout: String
+        get() {
+            if (qualityLayout && quality.mode == QualityRowMode.LOADING) {
+                return decodedResolutionSpec.ifEmpty { strings.qualityLoadingReason }
+            }
+            if (decodedResolutionSpec.isNotEmpty()) {
+                return decodedResolutionSpec
+            }
+            if (quality.mode == QualityRowMode.SINGLE) {
+                val singleLabel = quality.options.firstOrNull()?.label.orEmpty()
+                if (singleLabel.isNotEmpty()) return singleLabel
+            }
+            return strings.qualityDirectSpecFallback
+        }
+
+    /** Reason text when the row is not a multi-quality stepper, or null when it is a stepper. */
     val qualityDisabledReason: String?
-        get() = when (quality.mode) {
-            QualityRowMode.LOADING -> strings.qualityLoadingReason
-            QualityRowMode.NONE -> strings.qualityNoneReason
-            QualityRowMode.SINGLE -> strings.qualitySingleReason
-            QualityRowMode.UNAVAILABLE -> strings.toastQualityUnavailableNow
-            QualityRowMode.STEPPER -> null
+        get() = when {
+            quality.selectable -> null
+            qualityLayout && quality.mode == QualityRowMode.LOADING -> strings.qualityLoadingReason
+            qualityLayout && quality.mode == QualityRowMode.UNAVAILABLE -> strings.toastQualityUnavailableNow
+            else -> qualitySpecReadout
         }
 
     private fun stepQuality(steps: Int): PaletteActionResult = qualityResult(quality.step(steps))
@@ -1235,9 +1503,9 @@ class PaletteController @JvmOverloads constructor(
         get() = subtitleTracks.isNotEmpty() && selectedSubtitleIndex > 0 &&
             !subtitleLoadFailed && !selectedSubtitleIsUnsupported && !subtitleGlUnavailable
 
-    /** True when the subtitle tab's page-0 row [row] shows 字幕没加载出来 with 重试. */
+    /** True when the subtitle tab's page-1 row 2 shows 字幕没加载出来 with 重试. */
     private fun isSubtitleFailedRow(row: Int): Boolean =
-        activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 0 &&
+        activeTab == XrShared.PALETTE_TAB_SUBTITLE && subtitlePage == 1 &&
             row == SubtitleTabLayout.failedRow(qualityLayout) &&
             !subtitleGlUnavailable && subtitleLoadFailed && selectedSubtitleIndex > 0
 
@@ -1251,10 +1519,12 @@ class PaletteController @JvmOverloads constructor(
     private fun subtitleNavTarget(row: Int, splitSide: Int): Int {
         if (activeTab != XrShared.PALETTE_TAB_SUBTITLE) return -1
         return when (subSlot(subtitlePage, row)) {
-            SubtitleTabLayout.LEGACY_BACK -> 0
-            SubtitleTabLayout.NAV_MORE -> if (subtitleStyleOk) 1 else -1
-            SubtitleTabLayout.NAV_SPLIT -> if (splitSide > 0) 2 else 0
-            SubtitleTabLayout.NAV_BACK -> 1
+            SubtitleTabLayout.NAV_TO_TRACKS -> 1
+            SubtitleTabLayout.NAV_SPLIT_P1 -> if (splitSide > 0) (if (subtitleStyleOk) 2 else -1) else 0
+            SubtitleTabLayout.NAV_SPLIT_P2 -> if (splitSide > 0) {
+                if (subtitleStyleOk && global.subtitlePosition == SubtitlePosition.INSIDE) 3 else -1
+            } else 1
+            SubtitleTabLayout.NAV_BACK_P3 -> 2
             else -> -1
         }
     }
@@ -1303,7 +1573,7 @@ class PaletteController @JvmOverloads constructor(
             audioDefaultCaptured = true
         }
         if (selectedSubtitleIndex <= 0 || selectedSubtitleIsUnsupported) {
-            subtitlePage = 0
+            if (subtitlePage > 1) subtitlePage = 1
         }
     }
 
@@ -1484,33 +1754,217 @@ class PaletteController @JvmOverloads constructor(
 
     /** Computes native 3D warp separation (fraction of frame width), convergence (0..1), and depthLocal. */
     fun computeStereoParams(depthModel: String?): StereoRenderParams {
-        val defaultSepUnits = com.limelight.preferences.PreferenceConfiguration.defaultSeparation(depthModel)
-        val defaultConvPct = com.limelight.preferences.PreferenceConfiguration.defaultConvergence(depthModel)
-        val convPct = if (isDreamaHost) hostConvergencePct else defaultConvPct
-        val strength = effectiveStrength
         val srcFmt = effectiveSourceFormat
+        if (isDreamaHost) {
+            val defaultSepUnits = PreferenceConfiguration.defaultSeparation(depthModel)
+            val convPct = hostConvergencePct
+            val strength = effectiveStrength
+            val on = if (srcFmt.isImmersive) {
+                false
+            } else if (srcFmt != StereoSourceFormat.AUTO) {
+                true
+            } else {
+                !depthModelUnavailable && strength != DepthStrength.OFF
+            }
+            val sepUnits = when (strength) {
+                DepthStrength.OFF -> 0
+                DepthStrength.SOFT -> DepthPresets.value(DepthPresets.COMFORT, defaultSepUnits)
+                DepthStrength.STANDARD -> DepthPresets.value(DepthPresets.BALANCED, defaultSepUnits)
+                DepthStrength.STRONG -> DepthPresets.value(DepthPresets.STRONG, defaultSepUnits)
+            }
+            return StereoRenderParams(
+                on = on,
+                separation = sepUnits / 1000f,
+                convergence = convPct.coerceIn(10, 90) / 100f,
+                depthLocal = global.depthLayer.depthScale / 100f,
+                sourceFormat = srcFmt,
+            )
+        }
+        val multTenths = effectiveDepthMultTenths
         val on = if (srcFmt.isImmersive) {
-            // Round the viewer as the file has it: nothing for the screen's stereo pass to do
             false
         } else if (srcFmt != StereoSourceFormat.AUTO) {
-            // Native SBS/OU never relies on the depth model; stays stereo even if depthGaveUp
             true
         } else {
-            !depthModelUnavailable && strength != DepthStrength.OFF
+            !depthModelUnavailable && multTenths > 0
         }
-        val sepUnits = when (strength) {
-            DepthStrength.OFF -> 0
-            DepthStrength.SOFT -> DepthPresets.value(DepthPresets.COMFORT, defaultSepUnits)
-            DepthStrength.STANDARD -> DepthPresets.value(DepthPresets.BALANCED, defaultSepUnits)
-            DepthStrength.STRONG -> DepthPresets.value(DepthPresets.STRONG, defaultSepUnits)
-        }
+        val separation = if (srcFmt.isImmersive) 0f else (multTenths / 10f) * XrShared.DEPTH_MULT_UNIT_SEP
+        val popout = (global.popoutOffsetHundredths.coerceIn(-100, 100)) / 100f
+        val conv = (0.5f - 0.5f * popout).coerceIn(0f, 1f)
         return StereoRenderParams(
             on = on,
-            separation = sepUnits / 1000f,
-            convergence = convPct.coerceIn(10, 90) / 100f,
+            separation = separation.coerceIn(0f, XrShared.COG_SEP_MAX),
+            convergence = conv,
             depthLocal = global.depthLayer.depthScale / 100f,
-            sourceFormat = effectiveSourceFormat,
+            sourceFormat = srcFmt,
         )
+    }
+
+    /** Formats 3D depth multiplier readout (`0.0x 关`, `1.0x 标准`, `2.0x 强烈`, `3.5x 超强`, `5.0x 出屏`, or `2.2x`). */
+    fun formatDepthMultValue(): String = formatDepthMultLabel(effectiveDepthMultTenths)
+
+    /** Formats popout plane offset (`远凹 -0.50`, `齐平 0.00`, `出屏 +0.50`). */
+    fun formatPopoutOffsetValue(): String {
+        val h = global.popoutOffsetHundredths.coerceIn(-100, 100)
+        return when {
+            h == 0 -> "齐平 0.00"
+            h > 0 -> String.format(Locale.US, "出屏 +%.2f", h / 100f)
+            else -> String.format(Locale.US, "远凹 %.2f", h / 100f)
+        }
+    }
+
+    /** Steps 3D depth multiplier by deltaTenths (+/-1 = +/-0.1x) from Left Stick Y or remote. */
+    fun stepDepthMultiplier(deltaTenths: Int): PaletteActionResult {
+        val cur = effectiveDepthMultTenths
+        val next = (cur + deltaTenths).coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+        if (next == cur) {
+            return PaletteActionResult(
+                hapticKind = XrShared.PALETTE_HAPTIC_LIMIT,
+                toastMessage = "3D 深度: ${formatDepthMultLabel(next)}",
+            )
+        }
+        return setDepthMultiplierTenths(next, showToast = true)
+    }
+
+    fun setDepthMultiplierTenths(tenths: Int, showToast: Boolean = false): PaletteActionResult {
+        val clamped = tenths.coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+        if (clamped == effectiveDepthMultTenths && global.depthMultTenths == clamped) {
+            return PaletteActionResult()
+        }
+        global = global.copy(
+            depthMultTenths = clamped,
+            defaultStrength = multTenthsToStrength(clamped),
+        )
+        video = video.copy(depthMultTenths = null, strength = null)
+        return PaletteActionResult(
+            changed = true,
+            stereoChanged = true,
+            hapticKind = if (clamped in DEPTH_MULT_DETENTS) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+            toastMessage = if (showToast) "3D 深度: ${formatDepthMultLabel(clamped)}" else null,
+            saveGlobalSettings = true,
+            saveVideoOverrides = true,
+        )
+    }
+
+    fun setPopoutOffsetHundredths(hundredths: Int): PaletteActionResult {
+        val quantized = ((hundredths / 5f).roundToInt() * 5).coerceIn(-100, 100)
+        if (quantized == global.popoutOffsetHundredths) return PaletteActionResult()
+        global = global.copy(popoutOffsetHundredths = quantized)
+        return PaletteActionResult(
+            changed = true,
+            stereoChanged = true,
+            hapticKind = if (quantized == 0) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun setProxy4kFusion(enabled: Boolean): PaletteActionResult {
+        if (enabled == global.proxy4kFusion) return PaletteActionResult()
+        global = global.copy(proxy4kFusion = enabled)
+        return PaletteActionResult(
+            changed = true,
+            proxy4kChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = if (enabled) "头显超分：SGSR 融合" else "头显超分：原生直通",
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun setRenderEngine(engine: String): PaletteActionResult {
+        val norm = PreferenceConfiguration.normalizeRenderEngine(engine)
+        if (norm == global.renderEngine) return PaletteActionResult()
+        global = global.copy(renderEngine = norm)
+        return PaletteActionResult(
+            changed = true,
+            renderEngineChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun activeVsrChipIndex(): Int =
+        VSR_MODE_CHIP_ORDER.indexOf(
+            com.limelight.preferences.PreferenceConfiguration.normalizeVsrMode(global.offloadVsrMode),
+        ).let { if (it >= 0) it else 0 }
+
+    fun activeVfiChipIndex(): Int =
+        VFI_MODE_CHIP_ORDER.indexOf(
+            com.limelight.preferences.PreferenceConfiguration.normalizeVfiMode(global.offloadVfiMode),
+        ).let { if (it >= 0) it else 0 }
+
+    fun setOffloadVsrMode(mode: String): PaletteActionResult {
+        val norm = com.limelight.preferences.PreferenceConfiguration.normalizeVsrMode(mode)
+        if (norm == global.offloadVsrMode) return PaletteActionResult()
+        global = global.copy(offloadVsrMode = norm)
+        val remoteActive = com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(global.renderEngine)
+        val suffix = if (!remoteActive && norm != com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE) {
+            "（切至远程引擎生效）"
+        } else {
+            ""
+        }
+        return PaletteActionResult(
+            changed = true,
+            offloadParamsChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "远程超分：${vsrModeLabel(norm, strings)}$suffix",
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun setOffloadVfiMode(mode: String): PaletteActionResult {
+        val norm = com.limelight.preferences.PreferenceConfiguration.normalizeVfiMode(mode)
+        if (norm == global.offloadVfiMode) return PaletteActionResult()
+        global = global.copy(offloadVfiMode = norm)
+        val remoteActive = com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(global.renderEngine)
+        val enabled = norm == "rife_2x"
+        val suffix = if (!remoteActive && enabled) "（切至远程引擎生效）" else ""
+        return PaletteActionResult(
+            changed = true,
+            offloadParamsChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "远程插帧：${if (enabled) strings.vfiRife2x else strings.vfiOff}$suffix",
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun setOffloadInpaint(enabled: Boolean): PaletteActionResult {
+        if (enabled == global.offloadInpaint) return PaletteActionResult()
+        global = global.copy(offloadInpaint = enabled)
+        val remoteActive = com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(global.renderEngine)
+        val suffix = if (!remoteActive && enabled) "（切至远程引擎生效）" else ""
+        return PaletteActionResult(
+            changed = true,
+            offloadParamsChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "空洞修复：${if (enabled) strings.inpaintRefine else strings.inpaintStandard}$suffix",
+            saveGlobalSettings = true,
+        )
+    }
+
+    /** Applies externally saved global settings (e.g. from :9978 Web Console) into live VR state. */
+    fun applyExternalGlobalSettings(updated: GlobalPaletteSettings) {
+        global = updated
+        video = video.copy(depthMultTenths = null)
+    }
+
+    /** Applies an external per-video subtitle offset (e.g. from :9978 Web Console) into live VR state. */
+    fun applyExternalSubtitleOffsetMs(offsetMs: Long) {
+        video = video.copy(subtitleOffsetMs = SubtitleSettings.clampOffsetMs(offsetMs))
+    }
+
+    /** Syncs an external environment switch (e.g. from :9978 remote command) into live palette state. */
+    fun applyRemoteEnvironment(env: PaletteEnvironment, roomEnvId: Int = global.roomEnvId) {
+        val validRoom = if (roomEnvId in CINEMA_ROOM_CHIP_ORDER) {
+            roomEnvId
+        } else {
+            PreferenceConfiguration.VR_ENV_GRAND_CINEMA
+        }
+        global = global.copy(environment = env, roomEnvId = validRoom)
     }
 
     /** Formats the §6.13 percentage float readout (`贴屏` or `35%`, showing effective clamped value). */
@@ -1727,22 +2181,35 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (tab) {
-        XrShared.PALETTE_TAB_3D -> when (row) {
-            0 -> strengthDisabledMessage == null
-            // 3: 层次 on the screen, 显示方式 round the viewer
-            1, 2, 3 -> true
-            else -> false
+        XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+            when (row) {
+                0 -> strengthDisabledMessage == null
+                1, 2, 3 -> true // 1=片源, 2=画面排列, 3=显示方式
+                else -> false
+            }
+        } else when (page) {
+            0 -> when (row) {
+                0 -> strengthDisabledMessage == null
+                1, 2, 3 -> true
+                else -> false
+            }
+            TAB3D_PAGE_ENHANCE -> row in 0..2 // Page 1: Row 0 超分, Row 1 插帧, Row 2 空洞修复, Row 3 split nav
+            else -> row in 0..2               // Page 2: Row 0 片源, Row 1 漂浮感, Row 2 层次, Row 3 返回 nav
         }
         // Round the viewer the 舒适 tab: its three sliders a page, the fourth row the other page;
         // its 「手模式」 page is the 屏幕 tab's
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             row == SCREEN_HAND_MODE_ROW // Rows 1, 2 nothing to adjust; row 3 is "‹ 返回"
-        } else if (immersiveActive) comfortRowAdjustable(page, row) else when (row) {
-            0 -> screenSizeDisabledMessage == null
-            1 -> screenDistDisabledMessage == null
-            2 -> curvatureDisabledMessage == null
-            3 -> environmentDisabledMessage == null
-            else -> false
+        } else if (immersiveActive) comfortRowAdjustable(page, row) else when (page) {
+            0 -> when (row) {
+                0 -> screenSizeDisabledMessage == null
+                1 -> screenDistDisabledMessage == null
+                2 -> curvatureDisabledMessage == null
+                3 -> environmentDisabledMessage == null
+                else -> false
+            }
+            1 -> row in 0..2 // Page 1: Row 0 影厅, Row 1 座位, Row 2 画面比例, Row 3 split nav
+            else -> false    // Page 2: Keymap cheat sheet + Back nav on row 3
         }
         XrShared.PALETTE_TAB_DANMAKU -> when {
             danmakuGlUnavailable || danmakuLoadFailed -> false
@@ -1770,7 +2237,11 @@ class PaletteController @JvmOverloads constructor(
             val lp = slot / 4
             val lr = slot % 4
             if (slot >= SubtitleTabLayout.EXTRA_BASE) {
-                slot == SubtitleTabLayout.QUALITY && quality.selectable
+                when (slot) {
+                    SubtitleTabLayout.QUALITY -> quality.selectable
+                    SubtitleTabLayout.VOLUME, SubtitleTabLayout.SPEED_LOOP -> true
+                    else -> false
+                }
             } else if (lp == 0) {
                 when (lr) {
                     0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
@@ -1827,23 +2298,55 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (tab) {
-        XrShared.PALETTE_TAB_3D -> when (row) {
-            0 -> strengthDisabledMessage == null && effectiveStrength != global.defaultStrength
-            1 -> effectiveSourceFormat != defaultSourceFormat
-            2 -> if (immersiveActive) effectiveImmersiveLayout != defaultImmersiveLayout
-                else !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
-            3 -> if (immersiveActive) global.immersiveOwnPass
-                else global.depthLayer != DepthLayerLevel.OFF
-            else -> false
+        XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+            when (row) {
+                0 -> false
+                1 -> effectiveSourceFormat != defaultSourceFormat
+                2 -> effectiveImmersiveLayout != defaultImmersiveLayout
+                3 -> global.immersiveOwnPass
+                else -> false
+            }
+        } else when (page) {
+            0 -> when (row) {
+                0 -> strengthDisabledMessage == null && effectiveDepthMultTenths != XrShared.DEPTH_MULT_DEFAULT_TENTHS
+                1 -> global.popoutOffsetHundredths != 0
+                2 -> !global.proxy4kFusion
+                3 -> global.renderEngine != PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL
+                else -> false
+            }
+            TAB3D_PAGE_ENHANCE -> when (row) {
+                0 -> com.limelight.preferences.PreferenceConfiguration.normalizeVsrMode(global.offloadVsrMode) !=
+                    com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE
+                1 -> com.limelight.preferences.PreferenceConfiguration.normalizeVfiMode(global.offloadVfiMode) !=
+                    com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE
+                2 -> global.offloadInpaint != com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_INPAINT
+                else -> false
+            }
+            else -> when (row) {
+                0 -> effectiveSourceFormat != defaultSourceFormat
+                1 -> !global.floatAuto || global.floatPct != DanmakuSettings.DEFAULT_FLOAT_PCT
+                2 -> global.depthLayer != DepthLayerLevel.OFF
+                else -> false
+            }
         }
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             // Hands are where a new install starts
             row == SCREEN_HAND_MODE_ROW && !handModeOn
-        } else if (immersiveActive) comfortResetVisible(page, row) else when (row) {
-            0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
-            1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
-            2 -> curvatureDisabledMessage == null && global.screenCurvaturePct != 0
-            3 -> environmentDisabledMessage == null && global.environment != PaletteEnvironment.PASSTHROUGH
+        } else if (immersiveActive) comfortResetVisible(page, row) else when (page) {
+            0 -> when (row) {
+                0 -> screenSizeDisabledMessage == null && abs(global.screenFovDeg - DEFAULT_FOV_DEG) > SIZE_RESET_TOL_DEG
+                1 -> screenDistDisabledMessage == null && abs(global.screenDistM - DEFAULT_DIST_M) > 0.04f
+                2 -> curvatureDisabledMessage == null && global.screenCurvaturePct != 0
+                3 -> environmentDisabledMessage == null && global.environment != PaletteEnvironment.PASSTHROUGH
+                else -> false
+            }
+            1 -> when (row) {
+                0 -> global.environment != PaletteEnvironment.THEATER ||
+                    global.roomEnvId != PreferenceConfiguration.VR_ENV_GRAND_CINEMA
+                1 -> global.seatPreset != XrShared.CINEMA_SEAT_PRESET_CENTER
+                2 -> aspectRatioMode != ScreenAspectMode.AUTO
+                else -> false
+            }
             else -> false
         }
         XrShared.PALETTE_TAB_DANMAKU -> when {
@@ -1888,7 +2391,11 @@ class PaletteController @JvmOverloads constructor(
             val lp = slot / 4
             val lr = slot % 4
             if (slot >= SubtitleTabLayout.EXTRA_BASE) {
-                slot == SubtitleTabLayout.QUALITY && quality.resetVisible
+                when (slot) {
+                    SubtitleTabLayout.QUALITY -> quality.resetVisible
+                    SubtitleTabLayout.SPEED_LOOP -> abs(playbackSpeed - 1.0f) > 0.04f || singleLoop
+                    else -> false
+                }
             } else if (lp == 0) {
                 when (lr) {
                     0 -> subtitleTracks.isNotEmpty() && !subtitleGlUnavailable
@@ -1920,6 +2427,9 @@ class PaletteController @JvmOverloads constructor(
     fun selectTab(tabIndex: Int): PaletteActionResult {
         val clamped = tabIndex.coerceIn(0, XrShared.PALETTE_TAB_COUNT - 1)
         if (clamped == activeTab) return PaletteActionResult()
+        if (activeTab == XrShared.PALETTE_TAB_3D && clamped != XrShared.PALETTE_TAB_3D) {
+            tab3dPage = 0
+        }
         if (activeTab == XrShared.PALETTE_TAB_DANMAKU && clamped != XrShared.PALETTE_TAB_DANMAKU) {
             danmakuPage = 0
         }
@@ -1957,7 +2467,11 @@ class PaletteController @JvmOverloads constructor(
     fun stepPage(dir: Int): PaletteActionResult {
         if (dir == 0) return PaletteActionResult()
         if (activeTab == XrShared.PALETTE_TAB_SCREEN) {
-            val last = if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE
+            val last = when {
+                isDreamaHost -> HOST_SCREEN_PAGE_HAND_MODE
+                immersiveActive -> COMFORT_PAGE_HAND_MODE
+                else -> SCREEN_PAGE_HAND_MODE
+            }
             val cur = activePage
             val target = (cur + if (dir < 0) 1 else -1).coerceIn(0, last)
             if (target == cur) {
@@ -1968,6 +2482,13 @@ class PaletteController @JvmOverloads constructor(
         if (isDreamaHost) {
             // Only the 屏幕 tab has a second page (手模式 & 影院房间) in Dreama Host.
             return PaletteActionResult()
+        }
+        if (activeTab == XrShared.PALETTE_TAB_3D) {
+            if (immersiveActive) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            val target = (tab3dPage + if (dir < 0) 1 else -1).coerceIn(0, TAB3D_PAGE_SOURCE)
+            if (target == tab3dPage) return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+            tab3dPage = target
+            return PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
         }
         if (activeTab == XrShared.PALETTE_TAB_DANMAKU) {
             if (!danmakuControlsEnabled) {
@@ -1985,12 +2506,11 @@ class PaletteController @JvmOverloads constructor(
             )
         }
         if (activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
-            if (subtitleTracks.isEmpty() || selectedSubtitleIndex <= 0 ||
-                subtitleLoadFailed || selectedSubtitleIsUnsupported || subtitleGlUnavailable
-            ) {
-                return PaletteActionResult()
+            val lastPage = when {
+                !subtitleStyleOk -> 1
+                global.subtitlePosition == SubtitlePosition.INSIDE -> 3
+                else -> 2
             }
-            val lastPage = SubtitleTabLayout.pageCount(qualityLayout) - 1
             val target = (subtitlePage + if (dir < 0) 1 else -1).coerceIn(0, lastPage)
             if (target == subtitlePage) {
                 return PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
@@ -2089,25 +2609,32 @@ class PaletteController @JvmOverloads constructor(
             }
             return PaletteHover.None
         }
-        // Subtitle Tab Page 0 footer ("更多：背景 · 偏移 · 深度 ›") at y = 714..764
-        if (canShowSubtitleMoreFooter && py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
-            px >= XrShared.PALETTE_ROW_X && px <= XrShared.PALETTE_ROW_X + XrShared.PALETTE_ROW_W
-        ) {
-            return PaletteHover.SubtitleMoreFooter
-        }
         // T6: Android 11+ local sidecar All Files Access action button at y = 714..764 (ONLY when declared)
         if (canClickStoragePermAction && py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
             px >= STORAGE_PERM_BTN_X0 && px <= STORAGE_PERM_BTN_X1
         ) {
             return PaletteHover.StoragePermAction
         }
-        // 屏幕 tab page 0: the 「手模式 ›」 link at the right of the gesture hint strip (round the
-        // viewer the 舒适 tab's first page, under its 更多 row)
-        if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 &&
+        // Tab 0 Page 0 footer ("更多：远程超分 · 2× 插帧 · 片源 ›") when local & flat
+        if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == 0 &&
             py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1 &&
-            px >= SCREEN_MORE_BTN_X0 && px <= SCREEN_MORE_BTN_X1
+            px >= XrShared.PALETTE_ROW_X && px <= XrShared.PALETTE_ROW_X + XrShared.PALETTE_ROW_W
         ) {
-            return PaletteHover.ScreenMoreFooter
+            return PaletteHover.Tab3dMoreFooter
+        }
+        // Tab 1 Page 0 footer: right pill ("手模式 ›") in all sessions; left pill ("一键视线回正") + middle pill ("影厅 · 比例 · 键位 ›") in local flat
+        if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0 &&
+            py >= SUB_MORE_FOOTER_Y0 && py <= SUB_MORE_FOOTER_Y1
+        ) {
+            if (px >= SCREEN_MORE_BTN_X0 && px <= SCREEN_MORE_BTN_X1) {
+                return PaletteHover.ScreenMoreFooter
+            }
+            if (!isDreamaHost && !immersiveActive && px >= XrShared.PALETTE_ROW_X && px <= SCREEN_RECENTER_BTN_X1) {
+                return PaletteHover.ScreenRecenterFooter
+            }
+            if (!isDreamaHost && !immersiveActive && px > SCREEN_RECENTER_BTN_X1 && px < SCREEN_MORE_BTN_X0) {
+                return PaletteHover.ScreenKeymapFooter
+            }
         }
         // Rows 0..3
         val rx = XrShared.PALETTE_ROW_X.toFloat()
@@ -2146,22 +2673,44 @@ class PaletteController @JvmOverloads constructor(
             return PaletteHover.Row(index = row, onRetry = onRetry)
         }
 
-        // Special nav rows (More / Split Back+Look / Back)
+        // Special nav rows (More / Split Back+More / Back)
         if (!isDreamaHost && activeTab == XrShared.PALETTE_TAB_DANMAKU && !danmakuGlUnavailable && !danmakuLoadFailed && row == 3) {
             val side = if (danmakuPage == 1) {
                 if (localX < rw * 0.5f) -1 else 1
             } else 0
             return PaletteHover.Row(index = row, splitSide = side)
         }
-        if (isScreenBackRow(row)) {
+        if ((!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == TAB3D_PAGE_SOURCE && row == 3) ||
+            (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 2 && row == 3) ||
+            isScreenBackRow(row) ||
+            (immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && !onHandModePage && row == ImmersiveComfortRow.NAV_ROW)
+        ) {
             return PaletteHover.Row(index = row)
+        }
+        if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == TAB3D_PAGE_ENHANCE && row == 3) {
+            val side = if (localX < rw * 0.5f) -1 else 1
+            return PaletteHover.Row(index = row, splitSide = side)
+        }
+        if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 1 && row == 3) {
+            val side = if (localX < rw * 0.5f) -1 else 1
+            return PaletteHover.Row(index = row, splitSide = side)
         }
         if (!isDreamaHost && activeTab == XrShared.PALETTE_TAB_SUBTITLE) {
             when (subSlot(subtitlePage, row)) {
-                SubtitleTabLayout.LEGACY_BACK, SubtitleTabLayout.NAV_BACK, SubtitleTabLayout.NAV_MORE ->
+                SubtitleTabLayout.NAV_TO_TRACKS, SubtitleTabLayout.NAV_BACK_P3 ->
                     return PaletteHover.Row(index = row)
-                SubtitleTabLayout.NAV_SPLIT ->
-                    return PaletteHover.Row(index = row, splitSide = if (localX < rw * 0.5f) -1 else 1)
+                SubtitleTabLayout.NAV_SPLIT_P1 -> {
+                    val side = if (subtitleStyleOk) {
+                        if (localX < rw * 0.5f) -1 else 1
+                    } else -1
+                    return PaletteHover.Row(index = row, splitSide = side)
+                }
+                SubtitleTabLayout.NAV_SPLIT_P2 -> {
+                    val side = if (subtitleStyleOk && global.subtitlePosition == SubtitlePosition.INSIDE) {
+                        if (localX < rw * 0.5f) -1 else 1
+                    } else -1
+                    return PaletteHover.Row(index = row, splitSide = side)
+                }
             }
         }
 
@@ -2273,6 +2822,16 @@ class PaletteController @JvmOverloads constructor(
 
     private fun handleClick(target: PaletteHover, px: Float): PaletteActionResult = when (target) {
         is PaletteHover.Tab -> selectTab(target.index)
+        PaletteHover.ScreenRecenterFooter -> {
+            if (!isDreamaHost && !immersiveActive) {
+                PaletteActionResult(
+                    changed = true,
+                    recenterRequested = true,
+                    hapticKind = XrShared.PALETTE_HAPTIC_DETENT,
+                    clickSound = true,
+                )
+            } else PaletteActionResult()
+        }
         PaletteHover.SubtitleMoreFooter -> {
             if (canShowSubtitleMoreFooter) {
                 setSubtitlePageResettingCursor(1)
@@ -2297,9 +2856,31 @@ class PaletteController @JvmOverloads constructor(
                 PaletteActionResult()
             }
         }
+        PaletteHover.Tab3dMoreFooter -> {
+            if (!isDreamaHost && !immersiveActive) {
+                tab3dPage = TAB3D_PAGE_ENHANCE
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else {
+                PaletteActionResult()
+            }
+        }
+        PaletteHover.ScreenKeymapFooter -> {
+            if (!isDreamaHost && !immersiveActive) {
+                screenPage = 1
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else {
+                PaletteActionResult()
+            }
+        }
         PaletteHover.ScreenMoreFooter -> {
             if (activeTab == XrShared.PALETTE_TAB_SCREEN && activePage == 0) {
-                setScreenPage(if (immersiveActive) COMFORT_PAGE_HAND_MODE else SCREEN_PAGE_HAND_MODE)
+                setScreenPage(
+                    when {
+                        isDreamaHost -> HOST_SCREEN_PAGE_HAND_MODE
+                        immersiveActive -> COMFORT_PAGE_HAND_MODE
+                        else -> SCREEN_PAGE_HAND_MODE
+                    },
+                )
             } else {
                 PaletteActionResult()
             }
@@ -2334,6 +2915,24 @@ class PaletteController @JvmOverloads constructor(
                         clickSound = true,
                     )
                 }
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == TAB3D_PAGE_ENHANCE && row == 3) {
+                tab3dPage = if (target.splitSide > 0) TAB3D_PAGE_SOURCE else 0
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == TAB3D_PAGE_SOURCE && row == 3) {
+                tab3dPage = TAB3D_PAGE_ENHANCE
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else if (isScreenBackRow(row)) {
+                setScreenPage(0)
+            } else if (activeTab == XrShared.PALETTE_TAB_SCREEN && immersiveActive && !onHandModePage &&
+                row == ImmersiveComfortRow.NAV_ROW
+            ) {
+                setScreenPage(if (comfortPage == 0) 1 else 0)
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 1 && row == 3) {
+                screenPage = if (target.splitSide > 0) 2 else 0
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 2 && row == 3) {
+                screenPage = 1
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
             } else if (!isDreamaHost && activeTab == XrShared.PALETTE_TAB_DANMAKU && danmakuControlsEnabled && row == 3) {
                 danmakuPage = when (danmakuPage) {
                     0 -> 1
@@ -2345,6 +2944,15 @@ class PaletteController @JvmOverloads constructor(
                     hapticKind = XrShared.PALETTE_HAPTIC_TICK,
                     clickSound = true,
                 )
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_3D && tab3dPage == 1 && row == 3) {
+                tab3dPage = 0
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 1 && row == 3) {
+                screenPage = if (target.splitSide > 0) 2 else 0
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
+            } else if (!isDreamaHost && !immersiveActive && activeTab == XrShared.PALETTE_TAB_SCREEN && screenPage == 2 && row == 3) {
+                screenPage = 1
+                PaletteActionResult(changed = true, hapticKind = XrShared.PALETTE_HAPTIC_TICK, clickSound = true)
             } else if (isScreenBackRow(row)) {
                 setScreenPage(0)
             } else if (!isDreamaHost && subtitleNavTarget(row, target.splitSide) >= 0) {
@@ -2418,28 +3026,61 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (activeTab) {
-            XrShared.PALETTE_TAB_3D -> when (row) {
-                0 -> setStrength(DepthStrength.entries.getOrElse(chipIdx) { DepthStrength.STANDARD })
-                1 -> setSourceFormat(StereoSourceFormat.entries.getOrElse(chipIdx) { StereoSourceFormat.AUTO })
-                2 -> if (immersiveActive) {
-                    setImmersiveLayout(ImmersiveLayout.entries.getOrElse(chipIdx) { ImmersiveLayout.MONO })
-                } else {
-                    PaletteActionResult()
+            XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+                when (row) {
+                    1 -> setSourceFormat(StereoSourceFormat.entries.getOrElse(chipIdx) { StereoSourceFormat.AUTO })
+                    2 -> setImmersiveLayout(ImmersiveLayout.entries.getOrElse(chipIdx) { ImmersiveLayout.MONO })
+                    3 -> setImmersiveOwnPass(chipIdx == 1)
+                    else -> PaletteActionResult()
                 }
-                3 -> if (immersiveActive) {
-                    setImmersiveOwnPass(chipIdx == 1)
-                } else {
-                    setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+            } else if (tab3dPage == 0) {
+                when (row) {
+                    2 -> setProxy4kFusion(chipIdx == 0)
+                    3 -> setRenderEngine(
+                        ENGINE_CHIP_ORDER.getOrElse(chipIdx) {
+                            PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL
+                        },
+                    )
+                    else -> PaletteActionResult()
                 }
-                else -> PaletteActionResult()
+            } else if (tab3dPage == TAB3D_PAGE_ENHANCE) {
+                when (row) {
+                    0 -> setOffloadVsrMode(VSR_MODE_CHIP_ORDER.getOrElse(chipIdx) {
+                        com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE
+                    })
+                    1 -> setOffloadVfiMode(VFI_MODE_CHIP_ORDER.getOrElse(chipIdx) {
+                        com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE
+                    })
+                    2 -> setOffloadInpaint(chipIdx == 1)
+                    else -> PaletteActionResult()
+                }
+            } else {
+                when (row) {
+                    0 -> setSourceFormat(StereoSourceFormat.entries.getOrElse(chipIdx) { StereoSourceFormat.AUTO })
+                    2 -> setDepthLayer(DepthLayerLevel.fromOrdinal(chipIdx))
+                    else -> PaletteActionResult()
+                }
             }
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
                 // [开] then [关]
                 if (row == SCREEN_HAND_MODE_ROW) setHandMode(chipIdx == 0) else PaletteActionResult()
-            } else if (row == 3) {
-                setEnvironment(PaletteEnvironment.fromOrdinal(chipIdx))
-            } else {
+            } else if (immersiveActive) {
                 PaletteActionResult()
+            } else when (screenPage) {
+                0 -> if (row == 3) selectDirectScreenEnvChip(chipIdx) else PaletteActionResult()
+                1 -> when (row) {
+                    0 -> setCinemaRoom(
+                        CINEMA_ROOM_CHIP_ORDER.getOrElse(chipIdx) {
+                            PreferenceConfiguration.VR_ENV_GRAND_CINEMA
+                        },
+                    )
+                    1 -> setSeatPreset(
+                        SEAT_CHIP_ORDER.getOrElse(chipIdx) { XrShared.CINEMA_SEAT_PRESET_CENTER },
+                    )
+                    2 -> setAspectRatioMode(ScreenAspectMode.fromOrdinal(chipIdx))
+                    else -> PaletteActionResult()
+                }
+                else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
                 0 -> when (row) {
@@ -2461,7 +3102,17 @@ class PaletteController @JvmOverloads constructor(
                 }
             }
             XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
-                PaletteActionResult()
+                if (subSlot(subtitlePage, row) == SubtitleTabLayout.SPEED_LOOP) {
+                    if (chipIdx in SPEED_CHIP_VALUES.indices) {
+                        setPlaybackSpeed(SPEED_CHIP_VALUES[chipIdx])
+                    } else if (chipIdx == SPEED_CHIP_VALUES.size) {
+                        toggleSingleLoop()
+                    } else {
+                        PaletteActionResult()
+                    }
+                } else {
+                    PaletteActionResult()
+                }
             } else if (subSlot(subtitlePage, row) / 4 == 0) {
                 when (subSlot(subtitlePage, row) % 4) {
                     2 -> if (!selectedSubtitleIsBitmap) {
@@ -2553,39 +3204,78 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (activeTab) {
-            XrShared.PALETTE_TAB_3D -> when (row) {
-                0 -> {
-                    val cur = effectiveStrength.ordinal
-                    val next = (cur + steps).coerceIn(0, DepthStrength.entries.lastIndex)
-                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setStrength(DepthStrength.entries[next])
+            XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+                when (row) {
+                    1 -> {
+                        val cur = effectiveSourceFormat.ordinal
+                        val next = (cur + steps).coerceIn(0, StereoSourceFormat.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setSourceFormat(StereoSourceFormat.entries[next])
+                    }
+                    2 -> {
+                        val cur = effectiveImmersiveLayout.ordinal
+                        val next = (cur + steps).coerceIn(0, ImmersiveLayout.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setImmersiveLayout(ImmersiveLayout.entries[next])
+                    }
+                    3 -> {
+                        val want = steps > 0
+                        if (want == global.immersiveOwnPass) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setImmersiveOwnPass(want)
+                    }
+                    else -> PaletteActionResult()
                 }
-                1 -> {
-                    val cur = effectiveSourceFormat.ordinal
-                    val next = (cur + steps).coerceIn(0, StereoSourceFormat.entries.lastIndex)
-                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setSourceFormat(StereoSourceFormat.entries[next])
+            } else if (tab3dPage == 0) {
+                when (row) {
+                    0 -> stepDepthMultiplier(steps)
+                    1 -> setPopoutOffsetHundredths(global.popoutOffsetHundredths + steps * 5)
+                    2 -> setProxy4kFusion(steps < 0)
+                    3 -> {
+                        val cur = ENGINE_CHIP_ORDER.indexOf(global.renderEngine).coerceAtLeast(0)
+                        val next = (cur + steps).coerceIn(0, ENGINE_CHIP_ORDER.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setRenderEngine(ENGINE_CHIP_ORDER[next])
+                    }
+                    else -> PaletteActionResult()
                 }
-                2 -> if (immersiveActive) {
-                    val cur = effectiveImmersiveLayout.ordinal
-                    val next = (cur + steps).coerceIn(0, ImmersiveLayout.entries.lastIndex)
-                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setImmersiveLayout(ImmersiveLayout.entries[next])
-                } else {
-                    stepFloatSlider(steps)
+            } else if (tab3dPage == TAB3D_PAGE_ENHANCE) {
+                when (row) {
+                    0 -> {
+                        val cur = activeVsrChipIndex()
+                        val next = (cur + steps).coerceIn(0, VSR_MODE_CHIP_ORDER.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setOffloadVsrMode(VSR_MODE_CHIP_ORDER[next])
+                    }
+                    1 -> {
+                        val cur = activeVfiChipIndex()
+                        val next = (cur + steps).coerceIn(0, VFI_MODE_CHIP_ORDER.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setOffloadVfiMode(VFI_MODE_CHIP_ORDER[next])
+                    }
+                    2 -> {
+                        val want = steps > 0
+                        if (want == global.offloadInpaint) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setOffloadInpaint(want)
+                    }
+                    else -> PaletteActionResult()
                 }
-                3 -> if (immersiveActive) {
-                    // 标准 on the left, 兼容 on the right
-                    val want = steps > 0
-                    if (want == global.immersiveOwnPass) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setImmersiveOwnPass(want)
-                } else {
-                    val cur = global.depthLayer.ordinal
-                    val next = (cur + steps).coerceIn(0, DepthLayerLevel.entries.lastIndex)
-                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setDepthLayer(DepthLayerLevel.entries[next])
+            } else {
+                when (row) {
+                    0 -> {
+                        val cur = effectiveSourceFormat.ordinal
+                        val next = (cur + steps).coerceIn(0, StereoSourceFormat.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setSourceFormat(StereoSourceFormat.entries[next])
+                    }
+                    1 -> stepFloatSlider(steps)
+                    2 -> {
+                        val cur = global.depthLayer.ordinal
+                        val next = (cur + steps).coerceIn(0, DepthLayerLevel.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setDepthLayer(DepthLayerLevel.entries[next])
+                    }
+                    else -> PaletteActionResult()
                 }
-                else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
                 if (row == SCREEN_HAND_MODE_ROW) {
@@ -2595,15 +3285,45 @@ class PaletteController @JvmOverloads constructor(
                 } else {
                     PaletteActionResult()
                 }
-            } else if (immersiveActive) stepComfort(activePage, row, steps) else when (row) {
-                0 -> stepScreenFov(steps)
-                1 -> stepScreenDist(steps)
-                2 -> stepScreenCurvature(steps)
-                3 -> {
-                    val cur = global.environment.ordinal
-                    val next = (cur + steps).coerceIn(0, PaletteEnvironment.entries.lastIndex)
-                    if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
-                    else setEnvironment(PaletteEnvironment.entries[next])
+            } else if (immersiveActive) stepComfort(activePage, row, steps) else when (screenPage) {
+                0 -> when (row) {
+                    0 -> stepScreenFov(steps)
+                    1 -> stepScreenDist(steps)
+                    2 -> stepScreenCurvature(steps)
+                    3 -> {
+                        val cur = activeScreenEnvChipIndex().let { if (it < 0) 0 else it }
+                        val next = (cur + steps).coerceIn(0, DIRECT_SCREEN_ENV_CHIP_COUNT - 1)
+                        if (next == cur && activeScreenEnvChipIndex() >= 0) {
+                            PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        } else {
+                            selectDirectScreenEnvChip(next)
+                        }
+                    }
+                    else -> PaletteActionResult()
+                }
+                1 -> when (row) {
+                    0 -> {
+                        val cur = activeCinemaHallChipIndex().let { if (it < 0) 0 else it }
+                        val next = (cur + steps).coerceIn(0, CINEMA_ROOM_CHIP_ORDER.lastIndex)
+                        if (next == cur && activeCinemaHallChipIndex() >= 0) {
+                            PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        } else {
+                            setCinemaRoom(CINEMA_ROOM_CHIP_ORDER[next])
+                        }
+                    }
+                    1 -> {
+                        val cur = activeSeatChipIndex()
+                        val next = (cur + steps).coerceIn(0, SEAT_CHIP_ORDER.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setSeatPreset(SEAT_CHIP_ORDER[next])
+                    }
+                    2 -> {
+                        val cur = aspectRatioMode.ordinal
+                        val next = (cur + steps).coerceIn(0, ScreenAspectMode.entries.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setAspectRatioMode(ScreenAspectMode.entries[next])
+                    }
+                    else -> PaletteActionResult()
                 }
                 else -> PaletteActionResult()
             }
@@ -2653,7 +3373,17 @@ class PaletteController @JvmOverloads constructor(
                 }
             }
             XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
-                if (subSlot(subtitlePage, row) == SubtitleTabLayout.QUALITY) stepQuality(steps) else PaletteActionResult()
+                when (subSlot(subtitlePage, row)) {
+                    SubtitleTabLayout.QUALITY -> stepQuality(steps)
+                    SubtitleTabLayout.VOLUME -> stepVolume(steps)
+                    SubtitleTabLayout.SPEED_LOOP -> {
+                        val cur = activeSpeedChipIndex().let { if (it >= 0) it else 1 }
+                        val next = (cur + steps).coerceIn(0, SPEED_CHIP_VALUES.lastIndex)
+                        if (next == cur) PaletteActionResult(hapticKind = XrShared.PALETTE_HAPTIC_LIMIT)
+                        else setPlaybackSpeed(SPEED_CHIP_VALUES[next])
+                    }
+                    else -> PaletteActionResult()
+                }
             } else if (subSlot(subtitlePage, row) / 4 == 0) {
                 when (subSlot(subtitlePage, row) % 4) {
                     0 -> stepSubtitleTrack(steps)
@@ -2723,17 +3453,25 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (activeTab) {
-            XrShared.PALETTE_TAB_3D -> if (row == 2 && !immersiveActive) {
-                val frac = ((localX - XrShared.PALETTE_FLOAT_SLIDER_OFFSET_X) /
-                    XrShared.PALETTE_FLOAT_SLIDER_W.toFloat()).coerceIn(0f, 1f)
+            XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+                PaletteActionResult()
+            } else if (tab3dPage == 0) {
+                val frac = sliderFrac(localX)
+                when (row) {
+                    0 -> setDepthMultiplierTenths(sliderPosToMultTenths(frac))
+                    1 -> setPopoutOffsetHundredths(-100 + (frac * 40f).roundToInt() * 5)
+                    else -> PaletteActionResult()
+                }
+            } else if (tab3dPage == TAB3D_PAGE_SOURCE && row == 1) {
+                val frac = floatSliderFrac(localX)
                 setFloatSliderNormalized(frac)
             } else PaletteActionResult()
             // The 「手模式」 page has no track
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) PaletteActionResult() else if (immersiveActive) {
                 setComfortAt(activePage, row, sliderFrac(localX))
             } else {
-                // The distance track sits after the 巨幕 chip, where the 3D page's float track does
-                val frac = if (row == 1) floatSliderFrac(localX) else sliderFrac(localX)
+                // The distance track sits after the 巨幕 chip when outside 3D theater rooms
+                val frac = if (row == 1 && showGiantChipOnDistRow) floatSliderFrac(localX) else sliderFrac(localX)
                 when (row) {
                     0 -> dragScreenSize(frac)
                     1 -> {
@@ -2770,7 +3508,12 @@ class PaletteController @JvmOverloads constructor(
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
-                PaletteActionResult()
+                if (subSlot(subtitlePage, row) == SubtitleTabLayout.VOLUME) {
+                    val frac = sliderFrac(localX)
+                    setVolumePct((frac * 20f).roundToInt() * 5)
+                } else {
+                    PaletteActionResult()
+                }
             } else if (subSlot(subtitlePage, row) / 4 == 0) {
                 val frac = sliderFrac(localX)
                 when (subSlot(subtitlePage, row) % 4) {
@@ -2833,63 +3576,95 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (activeTab) {
-            XrShared.PALETTE_TAB_3D -> when (row) {
-                0 -> {
-                    video = video.copy(strength = null)
-                    PaletteActionResult(
-                        changed = true,
-                        stereoChanged = true,
-                        hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                        clickSound = true,
-                        saveVideoOverrides = true,
-                    )
+            XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+                when (row) {
+                    1 -> {
+                        video = video.copy(sourceFormat = null)
+                        PaletteActionResult(
+                            changed = true,
+                            sourceFormatChanged = true,
+                            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                            clickSound = true,
+                            saveVideoOverrides = true,
+                        )
+                    }
+                    2 -> {
+                        video = video.copy(immersiveLayout = null)
+                        PaletteActionResult(
+                            changed = true,
+                            sourceFormatChanged = true,
+                            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                            clickSound = true,
+                            saveVideoOverrides = true,
+                        )
+                    }
+                    3 -> setImmersiveOwnPass(false)
+                    else -> PaletteActionResult()
                 }
-                1 -> {
-                    video = video.copy(sourceFormat = null)
-                    PaletteActionResult(
-                        changed = true,
-                        sourceFormatChanged = true,
-                        hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                        clickSound = true,
-                        saveVideoOverrides = true,
-                    )
+            } else if (tab3dPage == 0) {
+                when (row) {
+                    0 -> setDepthMultiplierTenths(XrShared.DEPTH_MULT_DEFAULT_TENTHS)
+                    1 -> setPopoutOffsetHundredths(0)
+                    2 -> setProxy4kFusion(true)
+                    3 -> setRenderEngine(PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL)
+                    else -> PaletteActionResult()
                 }
-                2 -> if (immersiveActive) {
-                    video = video.copy(immersiveLayout = null)
-                    PaletteActionResult(
-                        changed = true,
-                        sourceFormatChanged = true,
-                        hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                        clickSound = true,
-                        saveVideoOverrides = true,
-                    )
-                } else {
-                    global = global.copy(
-                        floatAuto = true,
-                        floatPct = DanmakuSettings.DEFAULT_FLOAT_PCT,
-                        floatAutoOffsetSteps = 0,
-                        floatFixedSteps = 0,
-                    )
-                    PaletteActionResult(
-                        changed = true,
-                        danmakuChanged = true,
-                        floatOrLayerChanged = true,
-                        hapticKind = XrShared.PALETTE_HAPTIC_TICK,
-                        clickSound = true,
-                        toastMessage = formatFloatToast(),
-                        saveGlobalSettings = true,
-                    )
+            } else if (tab3dPage == TAB3D_PAGE_ENHANCE) {
+                when (row) {
+                    0 -> setOffloadVsrMode(com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VSR_MODE)
+                    1 -> setOffloadVfiMode(com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_VFI_MODE)
+                    2 -> setOffloadInpaint(com.limelight.preferences.PreferenceConfiguration.DEFAULT_VR_REMOTE_INPAINT)
+                    else -> PaletteActionResult()
                 }
-                3 -> if (immersiveActive) setImmersiveOwnPass(false) else setDepthLayer(DepthLayerLevel.OFF)
-                else -> PaletteActionResult()
+            } else {
+                when (row) {
+                    0 -> {
+                        video = video.copy(sourceFormat = null)
+                        PaletteActionResult(
+                            changed = true,
+                            sourceFormatChanged = true,
+                            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                            clickSound = true,
+                            saveVideoOverrides = true,
+                        )
+                    }
+                    1 -> {
+                        global = global.copy(
+                            floatAuto = true,
+                            floatPct = DanmakuSettings.DEFAULT_FLOAT_PCT,
+                            floatAutoOffsetSteps = 0,
+                            floatFixedSteps = 0,
+                        )
+                        PaletteActionResult(
+                            changed = true,
+                            danmakuChanged = true,
+                            floatOrLayerChanged = true,
+                            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                            clickSound = true,
+                            toastMessage = formatFloatToast(),
+                            saveGlobalSettings = true,
+                        )
+                    }
+                    2 -> setDepthLayer(DepthLayerLevel.OFF)
+                    else -> PaletteActionResult()
+                }
             }
             XrShared.PALETTE_TAB_SCREEN -> if (onHandModePage) {
                 if (row == SCREEN_HAND_MODE_ROW) setHandMode(true) else PaletteActionResult()
-            } else if (immersiveActive) resetComfort(activePage, row) else when (row) {
-                0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
-                1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
-                2 -> if (curvatureDisabledMessage == null) setScreenCurvature(0) else PaletteActionResult()
-                3 -> if (environmentDisabledMessage == null) setEnvironment(PaletteEnvironment.PASSTHROUGH) else PaletteActionResult()
+            } else if (immersiveActive) resetComfort(activePage, row) else when (screenPage) {
+                0 -> when (row) {
+                    0 -> if (screenSizeDisabledMessage == null) setScreenFov(DEFAULT_FOV_DEG, hitDetent = true) else PaletteActionResult()
+                    1 -> if (screenDistDisabledMessage == null) resetScreenDist() else PaletteActionResult()
+                    2 -> if (curvatureDisabledMessage == null) setScreenCurvature(0) else PaletteActionResult()
+                    3 -> if (environmentDisabledMessage == null) setEnvironment(PaletteEnvironment.PASSTHROUGH) else PaletteActionResult()
+                    else -> PaletteActionResult()
+                }
+                1 -> when (row) {
+                    0 -> setCinemaRoom(PreferenceConfiguration.VR_ENV_GRAND_CINEMA)
+                    1 -> setSeatPreset(XrShared.CINEMA_SEAT_PRESET_CENTER)
+                    2 -> setAspectRatioMode(ScreenAspectMode.AUTO)
+                    else -> PaletteActionResult()
+                }
                 else -> PaletteActionResult()
             }
             XrShared.PALETTE_TAB_DANMAKU -> when (danmakuPage) {
@@ -2931,14 +3706,35 @@ class PaletteController @JvmOverloads constructor(
                 }
             }
             XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(subtitlePage, row) >= SubtitleTabLayout.EXTRA_BASE) {
-                if (subSlot(subtitlePage, row) == SubtitleTabLayout.QUALITY) resetQuality() else PaletteActionResult()
+                when (subSlot(subtitlePage, row)) {
+                    SubtitleTabLayout.QUALITY -> resetQuality()
+                    SubtitleTabLayout.SPEED_LOOP -> {
+                        val speedChanged = abs(playbackSpeed - 1.0f) > 0.04f
+                        val loopChanged = singleLoop
+                        if (!speedChanged && !loopChanged) {
+                            PaletteActionResult()
+                        } else {
+                            playbackSpeed = 1.0f
+                            singleLoop = false
+                            PaletteActionResult(
+                                changed = true,
+                                playbackSpeedChanged = speedChanged,
+                                singleLoopChanged = loopChanged,
+                                hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+                                clickSound = true,
+                                toastMessage = "已恢复 1.0x · 列表连播",
+                            )
+                        }
+                    }
+                    else -> PaletteActionResult()
+                }
             } else if (subSlot(subtitlePage, row) / 4 == 0) {
                 when (subSlot(subtitlePage, row) % 4) {
                     0 -> {
                         video = video.copy(subtitleId = null)
                         subtitleLoadFailed = false
                         if (selectedSubtitleIndex <= 0 || selectedSubtitleIsUnsupported) {
-                            subtitlePage = 0
+                            if (subtitlePage > 1) subtitlePage = 1
                         }
                         PaletteActionResult(
                             changed = true,
@@ -3377,7 +4173,7 @@ class PaletteController @JvmOverloads constructor(
      * when nothing moved it since). The curve is left as it is.
      */
     fun toggleScreenGiant(): PaletteActionResult {
-        if (screenDistDisabledMessage != null) return PaletteActionResult()
+        if (screenDistDisabledMessage != null || !showGiantChipOnDistRow) return PaletteActionResult()
         global = if (!global.screenGiant) {
             global.copy(
                 screenGiant = true,
@@ -3428,6 +4224,80 @@ class PaletteController @JvmOverloads constructor(
             changed = true,
             screenChanged = true,
             hapticKind = if (q == 0) XrShared.PALETTE_HAPTIC_DETENT else XrShared.PALETTE_HAPTIC_TICK,
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun activeScreenEnvChipIndex(): Int = when (global.environment) {
+        PaletteEnvironment.THEATER -> CINEMA_ROOM_CHIP_ORDER.indexOf(global.roomEnvId).let { if (it >= 0) it else 0 }
+        PaletteEnvironment.DIM -> 4
+        PaletteEnvironment.VOID -> 5
+        PaletteEnvironment.PASSTHROUGH -> -1
+    }
+
+    fun activeCinemaHallChipIndex(): Int =
+        if (global.environment == PaletteEnvironment.THEATER) {
+            CINEMA_ROOM_CHIP_ORDER.indexOf(global.roomEnvId).let { if (it >= 0) it else 0 }
+        } else {
+            -1
+        }
+
+    fun activeSeatChipIndex(): Int =
+        SEAT_CHIP_ORDER.indexOf(global.seatPreset).let { if (it >= 0) it else 0 }
+
+    fun activeBackdropChipIndex(): Int = when (global.environment) {
+        PaletteEnvironment.PASSTHROUGH -> 0
+        PaletteEnvironment.DIM -> 1
+        PaletteEnvironment.VOID -> 2
+        PaletteEnvironment.THEATER -> -1
+    }
+
+    fun syncExternalSeatPreset(preset: Int) {
+        val clamped = preset.coerceIn(0, 3)
+        if (global.seatPreset != clamped) {
+            global = global.copy(seatPreset = clamped)
+        }
+    }
+
+    private fun selectDirectScreenEnvChip(chipIdx: Int): PaletteActionResult = when (chipIdx) {
+        0 -> setCinemaRoom(PreferenceConfiguration.VR_ENV_GRAND_CINEMA)
+        1 -> setCinemaRoom(PreferenceConfiguration.VR_ENV_HOME_THEATER)
+        2 -> setCinemaRoom(PreferenceConfiguration.VR_ENV_MOONLIT_LAKE)
+        3 -> setCinemaRoom(PreferenceConfiguration.VR_ENV_SYNTHWAVE)
+        4 -> setEnvironment(PaletteEnvironment.DIM)
+        5 -> setEnvironment(PaletteEnvironment.VOID)
+        else -> PaletteActionResult()
+    }
+
+    fun setCinemaRoom(envId: Int): PaletteActionResult {
+        val valid = if (PreferenceConfiguration.isRoomEnvironment(envId)) {
+            envId
+        } else {
+            PreferenceConfiguration.VR_ENV_GRAND_CINEMA
+        }
+        if (global.environment == PaletteEnvironment.THEATER && global.roomEnvId == valid) {
+            return PaletteActionResult()
+        }
+        global = global.copy(environment = PaletteEnvironment.THEATER, roomEnvId = valid)
+        return PaletteActionResult(
+            changed = true,
+            environmentChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            saveGlobalSettings = true,
+        )
+    }
+
+    fun setSeatPreset(preset: Int): PaletteActionResult {
+        val clamped = preset.coerceIn(0, 3)
+        if (clamped == global.seatPreset) return PaletteActionResult()
+        global = global.copy(seatPreset = clamped)
+        return PaletteActionResult(
+            changed = true,
+            seatPresetChanged = true,
+            hapticKind = XrShared.PALETTE_HAPTIC_TICK,
+            clickSound = true,
+            toastMessage = "影院座位：${seatLabel(clamped, strings)}",
             saveGlobalSettings = true,
         )
     }
@@ -3694,7 +4564,7 @@ class PaletteController @JvmOverloads constructor(
         video = video.copy(subtitleId = if (id == naturalDef) null else id)
         subtitleLoadFailed = false
         if (next == 0 || selectedSubtitleIsUnsupported) {
-            subtitlePage = 0
+            if (subtitlePage > 1) subtitlePage = 1
         }
         return PaletteActionResult(
             changed = true,
@@ -3858,7 +4728,15 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (tab) {
-        XrShared.PALETTE_TAB_3D -> if (row == 2) {
+        XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+            0f
+        } else if (page == 0) {
+            when (row) {
+                0 -> multToSliderPos(effectiveDepthMultTenths / 10f)
+                1 -> ((global.popoutOffsetHundredths + 100) / 200f).coerceIn(0f, 1f)
+                else -> 0f
+            }
+        } else if (page == TAB3D_PAGE_SOURCE && row == 1) {
             (global.floatPct / 50f).coerceIn(0f, 1f)
         } else 0f
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) 0f
@@ -3889,7 +4767,7 @@ class PaletteController @JvmOverloads constructor(
             else -> 0f
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
-            0f
+            if (subSlot(page, row) == SubtitleTabLayout.VOLUME) (volumePct / 100f).coerceIn(0f, 1f) else 0f
         } else if (subSlot(page, row) / 4 == 0) {
             when (subSlot(page, row) % 4) {
                 2 -> (global.subtitleBitmapScalePct - 70) / 80f
@@ -3928,6 +4806,7 @@ class PaletteController @JvmOverloads constructor(
 
         mixInt(sessionKind.ordinal)
         mixInt(activeTab)
+        mixInt(tab3dPage)
         mixInt(danmakuPage)
         mixInt(subtitlePage)
         mixInt(comfortPage)
@@ -3966,7 +4845,10 @@ class PaletteController @JvmOverloads constructor(
             }
             PaletteHover.SubtitleMoreFooter -> mixInt(4)
             PaletteHover.StoragePermAction -> mixInt(5)
-            PaletteHover.ScreenMoreFooter -> mixInt(6)
+            PaletteHover.Tab3dMoreFooter -> mixInt(6)
+            PaletteHover.ScreenKeymapFooter -> mixInt(7)
+            PaletteHover.ScreenMoreFooter -> mixInt(8)
+            PaletteHover.ScreenRecenterFooter -> mixInt(9)
         }
 
         if (isDreamaHost) {
@@ -4010,6 +4892,14 @@ class PaletteController @JvmOverloads constructor(
         when (activeTab) {
             XrShared.PALETTE_TAB_3D -> {
                 mixInt(effectiveStrength.ordinal)
+                mixInt(effectiveDepthMultTenths)
+                mixInt(global.popoutOffsetHundredths)
+                mixBool(global.proxy4kFusion)
+                mixInt(ENGINE_CHIP_ORDER.indexOf(global.renderEngine))
+                mixBool(com.limelight.preferences.PreferenceConfiguration.isRemoteRenderEngine(global.renderEngine))
+                mixInt(activeVsrChipIndex())
+                mixInt(activeVfiChipIndex())
+                mixBool(global.offloadInpaint)
                 mixInt(effectiveSourceFormat.ordinal)
                 mixInt(defaultSourceFormat.ordinal)
                 mixInt(effectiveImmersiveLayout.ordinal)
@@ -4038,6 +4928,9 @@ class PaletteController @JvmOverloads constructor(
                 mixInt(global.screenCurvaturePct)
                 mixBool(global.screenGiant)
                 mixInt(global.environment.ordinal)
+                mixInt(global.roomEnvId)
+                mixInt(global.seatPreset)
+                mixInt(aspectRatioMode.ordinal)
             }
             XrShared.PALETTE_TAB_DANMAKU -> {
                 mixBool(global.danmakuOn)
@@ -4092,9 +4985,11 @@ class PaletteController @JvmOverloads constructor(
                 mixInt(defaultSubtitleId?.hashCode() ?: 0)
                 mixInt(defaultAudioId?.hashCode() ?: 0)
                 mixBool(qualityLayout)
-                if (qualityLayout) {
-                    mixInt(quality.revision)
-                }
+                mixInt(quality.revision)
+                mixInt(volumePct)
+                mixInt((playbackSpeed * 100f).roundToInt())
+                mixBool(singleLoop)
+                mixInt(decodedResolutionSpec.hashCode())
             }
         }
         out[0] = h1
@@ -4133,19 +5028,42 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (tab) {
-        XrShared.PALETTE_TAB_3D -> when (row) {
-            0, 1, 3 -> RowControlKind.CHIPS
-            2 -> if (immersiveActive) RowControlKind.CHIPS else RowControlKind.FLOAT_SLIDER
-            else -> RowControlKind.NONE
+        XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+            when (row) {
+                1, 2, 3 -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
+        } else when (page) {
+            0 -> when (row) {
+                0, 1 -> RowControlKind.SLIDER
+                2, 3 -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
+            TAB3D_PAGE_ENHANCE -> when (row) {
+                0, 1, 2 -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
+            else -> when (row) {
+                0, 2 -> RowControlKind.CHIPS
+                1 -> RowControlKind.FLOAT_SLIDER
+                else -> RowControlKind.NONE
+            }
         }
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             if (row == SCREEN_HAND_MODE_ROW) RowControlKind.CHIPS else RowControlKind.NONE // [开] [关]
         } else if (immersiveActive) {
             if (ImmersiveComfortRow.at(page, row) != null) RowControlKind.SLIDER else RowControlKind.NONE
-        } else when (row) {
-            0, 2 -> RowControlKind.SLIDER
-            1 -> RowControlKind.FLOAT_SLIDER // [巨幕] chip, then the distance track
-            3 -> RowControlKind.CHIPS
+        } else when (page) {
+            0 -> when (row) {
+                0, 2 -> RowControlKind.SLIDER
+                1 -> if (showGiantChipOnDistRow) RowControlKind.FLOAT_SLIDER else RowControlKind.SLIDER
+                3 -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
+            1 -> when (row) {
+                0, 1, 2 -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
             else -> RowControlKind.NONE
         }
         XrShared.PALETTE_TAB_DANMAKU -> if (danmakuGlUnavailable || danmakuLoadFailed) {
@@ -4175,7 +5093,12 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
-            if (subSlot(page, row) == SubtitleTabLayout.QUALITY) RowControlKind.STEPPER else RowControlKind.NONE
+            when (subSlot(page, row)) {
+                SubtitleTabLayout.QUALITY -> RowControlKind.STEPPER
+                SubtitleTabLayout.VOLUME -> RowControlKind.SLIDER
+                SubtitleTabLayout.SPEED_LOOP -> RowControlKind.CHIPS
+                else -> RowControlKind.NONE
+            }
         } else if (subSlot(page, row) / 4 == 0) {
             when (subSlot(page, row) % 4) {
                 0 -> if (subtitleGlUnavailable) RowControlKind.NONE else RowControlKind.STEPPER
@@ -4216,16 +5139,45 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         return when (tab) {
-        XrShared.PALETTE_TAB_3D -> when (row) {
-            0 -> 4
-            1 -> StereoSourceFormat.entries.size // 自动 / 左右 / 上下 / 180° / 360°
-            3 -> if (immersiveActive) 2 else 4 // 标准 / 兼容, or the four 层次
-            2 -> if (immersiveActive) ImmersiveLayout.entries.size else 0 // 单眼 / 左右 / 上下
-            else -> 0
+        XrShared.PALETTE_TAB_3D -> if (immersiveActive) {
+            when (row) {
+                1 -> StereoSourceFormat.entries.size // 自动 / 左右 / 上下 / 180° / 360°
+                2 -> ImmersiveLayout.entries.size    // 单眼 / 左右 / 上下
+                3 -> 2                               // 标准 / 兼容
+                else -> 0
+            }
+        } else when (page) {
+            0 -> when (row) {
+                2 -> 2
+                3 -> 3
+                else -> 0
+            }
+            TAB3D_PAGE_ENHANCE -> when (row) {
+                0 -> VSR_MODE_CHIP_ORDER.size
+                1 -> VFI_MODE_CHIP_ORDER.size
+                2 -> 2
+                else -> 0
+            }
+            else -> when (row) {
+                0 -> StereoSourceFormat.entries.size // 自动 / 左右 / 上下 / 180° / 360°
+                2 -> 4
+                else -> 0
+            }
         }
         XrShared.PALETTE_TAB_SCREEN -> if (isHandModePage(page)) {
             if (row == SCREEN_HAND_MODE_ROW) 2 else 0
-        } else if (row == 3 && !immersiveActive) 4 else 0
+        } else if (immersiveActive) {
+            0
+        } else when (page) {
+            0 -> if (row == 3) DIRECT_SCREEN_ENV_CHIP_COUNT else 0
+            1 -> when (row) {
+                0 -> CINEMA_ROOM_CHIP_ORDER.size
+                1 -> SEAT_CHIP_ORDER.size
+                2 -> ScreenAspectMode.entries.size
+                else -> 0
+            }
+            else -> 0
+        }
         XrShared.PALETTE_TAB_DANMAKU -> when (page) {
             0 -> when (row) {
                 0 -> DANMAKU_POS_CHIP_ORDER.size // 上方 / 下方 / 环绕 / 跨屏 / 屏内
@@ -4240,7 +5192,7 @@ class PaletteController @JvmOverloads constructor(
             }
         }
         XrShared.PALETTE_TAB_SUBTITLE -> if (subSlot(page, row) >= SubtitleTabLayout.EXTRA_BASE) {
-            0
+            if (subSlot(page, row) == SubtitleTabLayout.SPEED_LOOP) SPEED_CHIP_VALUES.size + 1 else 0
         } else if (subSlot(page, row) / 4 == 0) {
             when (subSlot(page, row) % 4) {
                 2 -> if (!selectedSubtitleIsBitmap && !subtitleLoadFailed &&
@@ -4297,12 +5249,23 @@ class PaletteController @JvmOverloads constructor(
         fun danmakuPositionToChipIndex(pos: DanmakuPosition): Int =
             DANMAKU_POS_CHIP_ORDER.indexOf(pos).takeIf { it >= 0 } ?: 0
 
-        /** Effective per-eye display aspect (width / height), matching native paletteVideoHeightOverWidth. */
+        /** Effective per-eye display aspect (width / height), matching native screenHOverW. */
         @JvmStatic
-        fun effectiveVideoAspect(videoW: Int, videoH: Int, format: StereoSourceFormat): Float {
-            // A round picture has no screen: the subtitles and the bar go by a 16:9 panel nobody
-            // sees, the one the renderer places them against (screenHOverW)
-            if (videoW <= 0 || videoH <= 0 || format.isImmersive) return 16f / 9f
+        fun effectiveVideoAspect(videoW: Int, videoH: Int, format: StereoSourceFormat): Float =
+            effectiveVideoAspect(videoW, videoH, format, ScreenAspectMode.AUTO)
+
+        @JvmStatic
+        fun effectiveVideoAspect(
+            videoW: Int,
+            videoH: Int,
+            format: StereoSourceFormat,
+            aspectOverride: ScreenAspectMode,
+        ): Float {
+            if (format.isImmersive) return 16f / 9f
+            if (aspectOverride != ScreenAspectMode.AUTO && aspectOverride.overrideWOverH > 0f) {
+                return aspectOverride.overrideWOverH
+            }
+            if (videoW <= 0 || videoH <= 0) return 16f / 9f
             val raw = videoW.toFloat() / videoH.toFloat()
             return when {
                 format == StereoSourceFormat.SBS && raw >= FULL_SBS_MIN_RATIO -> raw * 0.5f
@@ -4331,15 +5294,20 @@ class PaletteController @JvmOverloads constructor(
         const val STEPPER_BTN_W = 84f
         const val RETRY_BTN_LOCAL_X = 636f
         const val RETRY_BTN_W = 180f
-        const val SUB_MORE_FOOTER_Y0 = 714f
+        const val SUB_MORE_FOOTER_Y0 = 706f
         const val SUB_MORE_FOOTER_Y1 = 764f
         const val STORAGE_PERM_BTN_X0 = 804f
         const val STORAGE_PERM_BTN_X1 = 984f
-        // 屏幕 tab page 0: the 「手模式 ›」 link, in the strip under 环境 where 去授权 sits elsewhere
+        // 屏幕 tab page 0 footer pills: left "一键视线回正", middle "影厅 · 比例 · 键位 ›", right "手模式 ›"
+        const val SCREEN_RECENTER_BTN_X1 = 336f
         const val SCREEN_MORE_BTN_X0 = 804f
         const val SCREEN_MORE_BTN_X1 = 984f
-        /** The 屏幕 tab's second page and its one row: 「手模式」 [开] [关]. */
-        const val SCREEN_PAGE_HAND_MODE = 1
+        val SPEED_CHIP_VALUES = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val SPEED_CHIP_LABELS = arrayOf("0.75x", "1.0x", "1.25x", "1.5x", "2.0x")
+        /** Flat Screen Tab hand-mode page (after Page 0 main, Page 1 cinema/seats, Page 2 keymap). */
+        const val SCREEN_PAGE_HAND_MODE = 3
+        /** Dreama Host Screen Tab hand-mode & room page. */
+        const val HOST_SCREEN_PAGE_HAND_MODE = 1
         const val SCREEN_HAND_MODE_ROW = 0
         /** Dreama Host 屏幕 page 1 row 2: 「影院房间」 (家庭影院 / 巨幕影厅 / 霓虹空间). */
         const val HOST_SCREEN_ROOM_ROW = 2
@@ -4406,10 +5374,159 @@ class PaletteController @JvmOverloads constructor(
 
         fun logDistFraction(distM: Float): Float = ScreenReadout.distNorm(distM)
 
+        const val DIRECT_SCREEN_ENV_CHIP_COUNT = 6
+
+        @JvmField
+        val CINEMA_ROOM_CHIP_ORDER = intArrayOf(
+            PreferenceConfiguration.VR_ENV_GRAND_CINEMA,
+            PreferenceConfiguration.VR_ENV_HOME_THEATER,
+            PreferenceConfiguration.VR_ENV_MOONLIT_LAKE,
+            PreferenceConfiguration.VR_ENV_SYNTHWAVE,
+        )
+
+        @JvmField
+        val SEAT_CHIP_ORDER = intArrayOf(
+            XrShared.CINEMA_SEAT_PRESET_CENTER,
+            XrShared.CINEMA_SEAT_PRESET_FRONT,
+            XrShared.CINEMA_SEAT_PRESET_BACK,
+            XrShared.CINEMA_SEAT_PRESET_RECLINE,
+        )
+
+        @JvmStatic
+        fun seatLabel(preset: Int, s: PaletteStrings = PaletteStrings()): String = when (preset) {
+            XrShared.CINEMA_SEAT_PRESET_FRONT -> s.seatFront
+            XrShared.CINEMA_SEAT_PRESET_BACK -> s.seatBack
+            XrShared.CINEMA_SEAT_PRESET_RECLINE -> s.seatRecline
+            else -> s.seatCenter
+        }
+
+        /** Flat Tab 0 subpages: Page 0 main 3D, Page 1 VSR/VFI/Inpaint, Page 2 source/float/layer. */
+        const val TAB3D_PAGE_ENHANCE = 1
+        const val TAB3D_PAGE_SOURCE = 2
+
+        @JvmField
+        val VSR_MODE_CHIP_ORDER = arrayOf(
+            "off",
+            "auto",
+            "fast",
+            "live_action",
+            "anime",
+            "cg",
+        )
+
+        @JvmField
+        val VFI_MODE_CHIP_ORDER = arrayOf(
+            "off",
+            "rife_2x",
+        )
+
+        @JvmStatic
+        fun vsrModeChipLabels(s: PaletteStrings = PaletteStrings()): Array<String> = arrayOf(
+            s.vsrOff,
+            s.vsrAuto,
+            s.vsrFast,
+            s.vsrLiveAction,
+            s.vsrAnime,
+            s.vsrCg,
+        )
+
+        @JvmStatic
+        fun vsrModeLabel(mode: String, s: PaletteStrings = PaletteStrings()): String = when (
+            com.limelight.preferences.PreferenceConfiguration.normalizeVsrMode(mode)
+        ) {
+            "auto" -> s.vsrAuto
+            "fast" -> s.vsrFast
+            "live_action" -> s.vsrLiveAction
+            "anime" -> s.vsrAnime
+            "cg" -> s.vsrCg
+            else -> s.vsrOff
+        }
+
+        val ENGINE_CHIP_ORDER = arrayOf(
+            PreferenceConfiguration.VR_RENDER_ENGINE_LOCAL,
+            PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_DAV2,
+            PreferenceConfiguration.VR_RENDER_ENGINE_REMOTE_PRO2,
+        )
+        val DEPTH_MULT_DETENTS = intArrayOf(0, 5, 10, 15, 20, 30, 50)
+        // Nonlinear slider curve: [0..0.60] -> [0.0x..1.5x] fine zone; (0.60..1.00] -> (1.5x..5.0x] power 1.65
+        const val DEPTH_SLIDER_FINE_SPLIT = 0.60f
+        const val DEPTH_SLIDER_FINE_MAX_MULT = 1.5f
+        const val DEPTH_SLIDER_MAX_MULT = 5.0f
+        const val DEPTH_SLIDER_GAMMA = 1.65f
+        const val DEPTH_SLIDER_SNAP_RADIUS = 0.016f
+
+        val DEPTH_MULT_TICKS: FloatArray = FloatArray(DEPTH_MULT_DETENTS.size) { i ->
+            multToSliderPos(DEPTH_MULT_DETENTS[i] / 10f)
+        }
+
+        fun multToSliderPos(mult: Float): Float {
+            val m = mult.coerceIn(0f, DEPTH_SLIDER_MAX_MULT)
+            if (m <= DEPTH_SLIDER_FINE_MAX_MULT) {
+                return (m / (DEPTH_SLIDER_FINE_MAX_MULT / DEPTH_SLIDER_FINE_SPLIT)).coerceIn(0f, DEPTH_SLIDER_FINE_SPLIT)
+            }
+            val frac = ((m - DEPTH_SLIDER_FINE_MAX_MULT) / (DEPTH_SLIDER_MAX_MULT - DEPTH_SLIDER_FINE_MAX_MULT))
+                .coerceIn(0f, 1f)
+            return (DEPTH_SLIDER_FINE_SPLIT + (1f - DEPTH_SLIDER_FINE_SPLIT) * frac.toDouble().pow(1.0 / DEPTH_SLIDER_GAMMA).toFloat())
+                .coerceIn(0f, 1f)
+        }
+
+        fun sliderPosToMult(u: Float): Float {
+            val clamped = u.coerceIn(0f, 1f)
+            for (d in DEPTH_MULT_DETENTS) {
+                val du = multToSliderPos(d / 10f)
+                if (abs(clamped - du) <= DEPTH_SLIDER_SNAP_RADIUS) {
+                    return d / 10f
+                }
+            }
+            return if (clamped <= DEPTH_SLIDER_FINE_SPLIT) {
+                (2.5f * clamped).coerceIn(0f, DEPTH_SLIDER_FINE_MAX_MULT)
+            } else {
+                val t = ((clamped - DEPTH_SLIDER_FINE_SPLIT) / (1f - DEPTH_SLIDER_FINE_SPLIT)).coerceIn(0f, 1f)
+                (DEPTH_SLIDER_FINE_MAX_MULT + (DEPTH_SLIDER_MAX_MULT - DEPTH_SLIDER_FINE_MAX_MULT) *
+                    t.toDouble().pow(DEPTH_SLIDER_GAMMA.toDouble()).toFloat()).coerceIn(0f, DEPTH_SLIDER_MAX_MULT)
+            }
+        }
+
+        fun sliderPosToMultTenths(u: Float): Int =
+            (sliderPosToMult(u) * 10f).roundToInt().coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+
+        fun strengthToMultTenths(s: DepthStrength): Int = when (s) {
+            DepthStrength.OFF -> 0
+            DepthStrength.SOFT -> 5
+            DepthStrength.STANDARD -> 10
+            DepthStrength.STRONG -> 20
+        }
+
+        fun multTenthsToStrength(tenths: Int): DepthStrength = when {
+            tenths <= 0 -> DepthStrength.OFF
+            tenths <= 6 -> DepthStrength.SOFT
+            tenths <= 14 -> DepthStrength.STANDARD
+            else -> DepthStrength.STRONG
+        }
+
+        fun formatDepthMultLabel(tenths: Int): String {
+            val c = tenths.coerceIn(0, XrShared.DEPTH_MULT_MAX_TENTHS)
+            val num = String.format(Locale.US, "%.1fx", c / 10f)
+            return when (c) {
+                0 -> "$num 关"
+                5 -> "$num 柔和"
+                10 -> "$num 标准"
+                15 -> "$num 增强"
+                20 -> "$num 强烈"
+                30 -> "$num 超强"
+                50 -> "$num 出屏"
+                else -> num
+            }
+        }
+
         private fun merge(a: PaletteActionResult, b: PaletteActionResult): PaletteActionResult =
             PaletteActionResult(
                 changed = a.changed || b.changed,
                 stereoChanged = a.stereoChanged || b.stereoChanged,
+                proxy4kChanged = a.proxy4kChanged || b.proxy4kChanged,
+                renderEngineChanged = a.renderEngineChanged || b.renderEngineChanged,
+                seatPresetChanged = a.seatPresetChanged || b.seatPresetChanged,
+                offloadParamsChanged = a.offloadParamsChanged || b.offloadParamsChanged,
                 sourceFormatChanged = a.sourceFormatChanged || b.sourceFormatChanged,
                 screenChanged = a.screenChanged || b.screenChanged,
                 screenGiantChanged = a.screenGiantChanged || b.screenGiantChanged,
@@ -4434,6 +5551,11 @@ class PaletteController @JvmOverloads constructor(
                 depthAlignChanged = a.depthAlignChanged || b.depthAlignChanged,
                 statsOverlayChanged = a.statsOverlayChanged || b.statsOverlayChanged,
                 disconnectRequested = a.disconnectRequested || b.disconnectRequested,
+                recenterRequested = a.recenterRequested || b.recenterRequested,
+                aspectRatioChanged = a.aspectRatioChanged || b.aspectRatioChanged,
+                volumeChanged = a.volumeChanged || b.volumeChanged,
+                playbackSpeedChanged = a.playbackSpeedChanged || b.playbackSpeedChanged,
+                singleLoopChanged = a.singleLoopChanged || b.singleLoopChanged,
             )
     }
 }

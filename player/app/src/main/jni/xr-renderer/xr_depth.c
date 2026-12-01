@@ -26,8 +26,10 @@ int initDepthModel(XrCtx* ctx) {
     }
     ctx->downscaleTexMatrixUniform = glGetUniformLocation(ctx->downscaleProgram, "u_texmatrix");
     ctx->downscaleCropUniform = glGetUniformLocation(ctx->downscaleProgram, "u_crop");
+    ctx->downscaleHdrTransferUniform = glGetUniformLocation(ctx->downscaleProgram, "u_hdrTransfer");
     glUseProgram(ctx->downscaleProgram);
     glUniform1i(glGetUniformLocation(ctx->downscaleProgram, "u_texture"), 0);
+    glUniform1i(ctx->downscaleHdrTransferUniform, XR_VIDEO_TRANSFER_SDR);
     // One destination texel on each axis, so the box filter spans one texel
     // of the map at any size. Fixed for the session, so set once here.
     glUniform2f(glGetUniformLocation(ctx->downscaleProgram, "u_texel"),
@@ -284,6 +286,8 @@ static jlong captureDepthInputImpl(XrCtx* ctx, const float* texMatrix, int pair,
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
     glUniformMatrix4fv(ctx->downscaleTexMatrixUniform, 1, GL_FALSE, texMatrix);
     glUniform4f(ctx->downscaleCropUniform, crop.x0, crop.y0, crop.w, crop.h);
+    glUniform1i(ctx->downscaleHdrTransferUniform,
+                atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed));
 
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);
     glEnableVertexAttribArray(0);
@@ -1926,6 +1930,8 @@ static void copyOesIntoAlignSlot(XrCtx* ctx, const float* texMatrix, int slot) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, ctx->oesTexture);
     glUniformMatrix4fv(ctx->copyOesTexMatrixUniform, 1, GL_FALSE, texMatrix);
+    glUniform1i(ctx->copyOesHdrTransferUniform,
+                atomic_load_explicit(&ctx->videoHdrTransfer, memory_order_relaxed));
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, VERTEX_DATA);

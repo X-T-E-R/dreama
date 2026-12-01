@@ -18,9 +18,14 @@
 // Centralized here so headset tuning modifies a single header.
 // ============================================================================
 
-// Physical panel size (metres): 20 x 15 cm (ux-spec.md §6.3, 51.2 texel/cm at 1024x768)
+// Physical panel size (metres): 20 x 15 cm hand-mounted; 32 x 24 cm steady front-floating
 #define PALETTE_W_M                         0.20f
 #define PALETTE_H_M                         0.15f
+#define PALETTE_STEADY_DIST_M               0.62f
+#define PALETTE_STEADY_DROP_DEG             12.0f
+#define PALETTE_STEADY_SCALE                1.60f
+#define PALETTE_STEADY_W_M                  (PALETTE_W_M * PALETTE_STEADY_SCALE)
+#define PALETTE_STEADY_H_M                  (PALETTE_H_M * PALETTE_STEADY_SCALE)
 
 // Default side-held hand-mount geometry in controller GRIP space (matching
 // xr_hand.c and xr_controller.c; falls back to aim space only if grip is unavailable):
@@ -787,6 +792,11 @@ void paletteGlueMirrorSticks(const PaletteState* st, const int profileIsControll
                              float rightX, float rightY, int rightStickClick,
                              float* outOpX, float* outOpY, int* outOpStickClick,
                              float* outPalX, float* outPalY);
+
+// Steady front-floating Quick Console (0.62 m ahead of eyes, -12 deg down, 32 x 24 cm,
+// always facing the viewer with zero wrist wobble).
+XrPosef paletteComputeSteadyFrontPose(XrPosef headPose, float distM);
+void paletteToggleSteadyFront(PaletteState* st, XrPosef headPose, int handTracking, int64_t nowNs);
 
 // Applies a local-playback B-button decision to the palette: pinned -> fly back to hand if tracked
 // (or stay pinned + toast if untracked, matching ≡); hand-mounted -> ignored. Returns 1 if handled.

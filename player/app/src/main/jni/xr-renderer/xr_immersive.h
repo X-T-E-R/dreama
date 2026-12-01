@@ -139,6 +139,7 @@ typedef struct {
     GLint meshWrap;
     GLint meshGradeOn;
     GLint meshGrade;
+    GLint meshHdrTransfer;
     GLint meshDim;
 
     // Whether something is up to point at (immersiveUiStep), which the ray

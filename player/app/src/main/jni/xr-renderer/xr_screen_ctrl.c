@@ -2953,6 +2953,43 @@ static void stepHandAdjust(ScreenInputState* st, const ScreenInputFrame* in,
     }
 }
 
+float screenClampRoomDist(float distM) {
+    return clampf(distM, 0.80f, 22.0f);
+}
+
+float screenClampWideFov(float fovDeg) {
+    return clampf(fovDeg, 30.0f, 105.0f);
+}
+
+float screenGripPullDistEx(float startScreenDistM, float startHandDistM, float curHandDistM,
+                           float stickY, float dtSec, int inRoom) {
+    float base = inRoom ? screenClampRoomDist(startScreenDistM) : screenClampDist(startScreenDistM);
+    float dHand = (isfinite(curHandDistM) && isfinite(startHandDistM))
+            ? (curHandDistM - startHandDistM) : 0.0f;
+    float target = base + dHand * 3.5f;
+    if (isfinite(stickY) && fabsf(stickY) > SCREEN_STICK_DEADZONE && isfinite(dtSec) && dtSec > 0.0f) {
+        float norm = (fabsf(stickY) - SCREEN_STICK_DEADZONE) / (1.0f - SCREEN_STICK_DEADZONE);
+        float sign = stickY > 0.0f ? 1.0f : -1.0f;
+        float speed = 0.70f * norm;
+        target *= expf(sign * speed * dtSec);
+    }
+    return inRoom ? screenClampRoomDist(target) : screenClampDist(target);
+}
+
+float screenGripPullDist(float startScreenDistM, float startHandDistM, float curHandDistM,
+                         float stickY, float dtSec) {
+    return screenGripPullDistEx(startScreenDistM, startHandDistM, curHandDistM, stickY, dtSec, 1);
+}
+
+float screenDualGripScaleFov(float startFovDeg, float startHandSepM, float curHandSepM) {
+    float base = screenClampWideFov(startFovDeg);
+    if (!isfinite(startHandSepM) || !isfinite(curHandSepM) || startHandSepM < 0.08f) {
+        return base;
+    }
+    float ratio = curHandSepM / startHandSepM;
+    return screenClampWideFov(base * ratio);
+}
+
 static int isControlTarget(int target) {
     return target == SCREEN_TARGET_CONTROL
             || target == SCREEN_TARGET_PALETTE_ROW
@@ -2966,8 +3003,10 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     out->sizePresetIdx = SCREEN_PRESET_NONE;
 
     if (!st->adjustActive && !st->adjustGliding) {
-        st->adjustFovDeg = screenClampDistFov(in->curFovDeg);
-        st->adjustDistM = screenClampDist(in->curDistM);
+        st->adjustFovDeg = (in->inRoom && in->allowRoomAdjust) ? screenClampWideFov(in->curFovDeg)
+                : screenClampDistFov(in->curFovDeg);
+        st->adjustDistM = (in->inRoom && in->allowRoomAdjust) ? screenClampRoomDist(in->curDistM)
+                : screenClampDist(in->curDistM);
         st->adjustNominalW = screenKeptNominalWidth(in->curNominalWidthM, st->adjustFovDeg,
                                                     st->adjustDistM);
     }
@@ -3011,9 +3050,18 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         st->prevGrip = in->gripDown ? 1 : 0;
         st->prevA = in->btnA ? 1 : 0;
         st->prevB = in->btnB ? 1 : 0;
+        st->prevX = in->btnX ? 1 : 0;
         st->prevY = in->btnY ? 1 : 0;
         st->prevMenu = in->btnMenu ? 1 : 0;
         st->prevRStickClick = in->rStickClick ? 1 : 0;
+        st->prevLStickClick = in->lStickClick ? 1 : 0;
+        st->trigOnEmpty = 0;
+        st->idleLStickXLatched = 0;
+        st->idleLStickYDir = 0;
+        st->aDownNs = 0;
+        st->aBoostActive = 0;
+        st->stickRBoostActive = 0;
+        st->stickYDir = 0;
         return;
     }
 
@@ -3022,11 +3070,15 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     int gripEdge = in->gripDown && !st->prevGrip;
     int gripRelease = !in->gripDown && st->prevGrip;
     int aEdge = in->btnA && !st->prevA;
+    int aRelease = !in->btnA && st->prevA;
     int bEdge = in->btnB && !st->prevB;
+    int xEdge = in->btnX && !st->prevX;
     int yEdge = in->btnY && !st->prevY;
     int menuEdge = in->btnMenu && !st->prevMenu;
     int menuRelease = !in->btnMenu && st->prevMenu;
     int rClickEdge = in->rStickClick && !st->prevRStickClick;
+    int lClickEdge = in->lStickClick && !st->prevLStickClick;
+    int roomBlocksAdjust = (in->inRoom && !in->allowRoomAdjust) ? 1 : 0;
 
     float rx = in->rStickX;
     float ry = in->rStickY;
@@ -3086,6 +3138,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         }
         else if (in->target == SCREEN_TARGET_SCREEN) {
             st->trigState = SCREEN_HOLD_ON_SCREEN;
+            st->trigOnEmpty = 0;
             st->trigDownNs = in->nowNs;
             st->trigStickLeftDz = rStickMax > SCREEN_STICK_DEADZONE;
             st->trigPrePushed = rStickMax > SCREEN_STICK_DEADZONE;
@@ -3095,6 +3148,15 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         }
         else {
             st->trigState = SCREEN_HOLD_CANCELLED;
+            st->trigOnEmpty = (in->target == SCREEN_TARGET_NONE) ? 1 : 0;
+            st->trigDownNs = in->nowNs;
+            st->trigStickLeftDz = rStickMax > SCREEN_STICK_DEADZONE;
+        }
+    }
+
+    if (in->triggerDown && st->trigOnEmpty) {
+        if (in->target != SCREEN_TARGET_NONE || rStickMax > SCREEN_STICK_DEADZONE) {
+            st->trigOnEmpty = 0;
         }
     }
 
@@ -3109,7 +3171,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             if (drift > st->trigMaxDriftDeg) {
                 st->trigMaxDriftDeg = drift;
             }
-            if (in->triggerAdjustEnabled && !in->inRoom && !st->adjustActive
+            if (in->triggerAdjustEnabled && !roomBlocksAdjust && !st->adjustActive
                     && (in->nowNs - st->trigDownNs) >= SCREEN_CLICK_HOLD_NS) {
                 if (st->trigMaxDriftDeg < SCREEN_HAND_DRIFT_MAX_DEG) {
                     if (landGlideBeforeAdjust(st, out)) {
@@ -3133,7 +3195,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
                 // Rule 5: stick returned to deadzone; next push enters adjust
                 st->trigPrePushed = 0;
             }
-            if (in->triggerAdjustEnabled && !in->inRoom && !st->adjustActive
+            if (in->triggerAdjustEnabled && !roomBlocksAdjust && !st->adjustActive
                     && !st->trigPrePushed) {
                 if (rStickMax > SCREEN_STICK_DEADZONE) {
                     // F4d: enter adjust as soon as stick leaves deadzone (0.25)
@@ -3171,16 +3233,35 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             // stick staying inside deadzone.
             if ((in->nowNs - st->trigDownNs) < SCREEN_CLICK_HOLD_NS
                     && !st->trigStickLeftDz) {
-                out->playPause = 1;
+                if (in->antiMisclickCanvasTap) {
+                    if (!in->hudVisible) {
+                        out->wakeHud = 1;
+                    }
+                    else {
+                        out->dismissHud = 1;
+                    }
+                }
+                else {
+                    out->playPause = 1;
+                }
             }
         }
+        else if (st->trigOnEmpty && in->target == SCREEN_TARGET_NONE
+                 && (in->nowNs - st->trigDownNs) < SCREEN_CLICK_HOLD_NS
+                 && !st->trigStickLeftDz) {
+            out->summonPalette = 1;
+        }
+        st->trigOnEmpty = 0;
         st->trigState = SCREEN_HOLD_IDLE;
     }
 
     // 3. Grip handling: sphere drag or grip + stick screen adjust (works even
-    //    when triggerAdjustEnabled == 0 per Rule 12)
+    //    when triggerAdjustEnabled == 0 per Rule 12; unlocked in 3D rooms when allowRoomAdjust != 0).
     if (gripEdge && !in->isHandTracking) {
-        if (in->target == SCREEN_TARGET_SCREEN && !in->inRoom && !st->adjustActive) {
+        int canGrip = in->allowRoomAdjust
+                ? (!isControlTarget(in->target) && !st->adjustActive)
+                : (in->target == SCREEN_TARGET_SCREEN && !in->inRoom && !st->adjustActive);
+        if (canGrip) {
             st->gripState = SCREEN_GRIP_SPHERE;
             st->gripPrePushed = rStickMax > SCREEN_STICK_DEADZONE;
         }
@@ -3215,6 +3296,10 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     if (st->adjustActive) {
         st->menuDownNs = 0;
         st->menuLongFired = 0;
+        st->aDownNs = 0;
+        st->aBoostActive = 0;
+        st->stickRBoostActive = 0;
+        st->stickYDir = 0;
         if (st->adjustByHand) {
             stepHandAdjust(st, in, out);
             // The hand sets the angle and the distance each as itself: the width shown is the
@@ -3232,9 +3317,32 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             stepStickAdjust(st, in, out, 0);
             glideSettleOrFinish(st, out);
         }
-        // 5. Non-adjust buttons (A, Y, Menu, Right stick click, Left stick, Right stick X)
-        if (aEdge) {
-            // §6.4: A toggles play/pause in every column except "adjusting"
+        // 5. Non-adjust buttons (A, X, Y, Menu, L3, R3, Left stick, Right stick X/Y)
+        if (in->speedBoostEnabled) {
+            if (aEdge) {
+                st->aDownNs = in->nowNs;
+                st->aBoostActive = 0;
+            }
+            if (in->btnA && st->aDownNs != 0
+                    && (in->nowNs - st->aDownNs) >= SCREEN_SPEED_BOOST_HOLD_NS) {
+                st->aBoostActive = 1;
+            }
+            if (aRelease) {
+                if (!st->aBoostActive && st->aDownNs != 0) {
+                    out->playPause = 1;
+                }
+                st->aDownNs = 0;
+                st->aBoostActive = 0;
+            }
+        }
+        else {
+            st->aDownNs = 0;
+            st->aBoostActive = 0;
+            if (aEdge) {
+                out->playPause = 1;
+            }
+        }
+        if (xEdge) {
             out->playPause = 1;
         }
         if (yEdge) {
@@ -3256,12 +3364,23 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             st->menuDownNs = 0;
             st->menuLongFired = 0;
         }
-        if (rClickEdge && in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_ROW) {
-            out->paletteRowReset = 1;
+        if (lClickEdge) {
+            out->recenterRequested = 1;
+        }
+        if (rClickEdge) {
+            if (in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_ROW) {
+                out->paletteRowReset = 1;
+            }
+            else if (!in->paletteOpen && in->cardKind == SCREEN_CARD_NONE) {
+                out->cycleSeatRequested = 1;
+            }
         }
 
-        // Left stick: palette tabs (X) and page scroll (Y) only while palette is open
+        // Left stick: palette tabs/pages while palette is open;
+        // when palette is closed: Y steps 3D depth (+/-0.1x), X switches prev/next episode.
         if (in->paletteOpen) {
+            st->idleLStickXLatched = 0;
+            st->idleLStickYDir = 0;
             float alx = fabsf(in->lStickX);
             float aly = fabsf(in->lStickY);
             if (alx <= SCREEN_STICK_DEADZONE) {
@@ -3290,68 +3409,128 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
         else {
             st->lStickXLatched = 0;
             st->lStickYDir = 0;
+            if (st->gripState != SCREEN_GRIP_SPHERE && in->cardKind == SCREEN_CARD_NONE) {
+                float alx = fabsf(in->lStickX);
+                float aly = fabsf(in->lStickY);
+                if (alx <= SCREEN_STICK_DEADZONE) {
+                    st->idleLStickXLatched = 0;
+                }
+                else if (!st->idleLStickXLatched && alx > SCREEN_STICK_ENGAGE && alx > aly) {
+                    st->idleLStickXLatched = 1;
+                    out->episodeStep = in->lStickX > 0.0f ? 1 : -1;
+                }
+                if (aly <= SCREEN_STICK_DEADZONE) {
+                    st->idleLStickYDir = 0;
+                }
+                else if (aly > SCREEN_STICK_ENGAGE && aly >= alx) {
+                    int dir = in->lStickY > 0.0f ? 1 : -1;
+                    if (st->idleLStickYDir != dir) {
+                        st->idleLStickYDir = dir;
+                        st->idleLStickYNextNs = in->nowNs + 150000000LL;
+                        out->depthStep = dir;
+                    }
+                    else if (in->nowNs >= st->idleLStickYNextNs) {
+                        st->idleLStickYNextNs = in->nowNs + 150000000LL;
+                        out->depthStep = dir;
+                    }
+                }
+            }
+            else {
+                st->idleLStickXLatched = 0;
+                st->idleLStickYDir = 0;
+            }
         }
 
-        // Right stick X outside adjust (Rule 8: intent locked until return to deadzone;
-        // Rule 11: right stick Y has no action outside adjust).
-        // After adjust ends (save or B-undo), stay locked in NOOP until BOTH axes
-        // return inside deadzone so a still-deflected stick never fires seek.
+        // Right stick outside adjust: Y adjusts volume (+/-5%), X seeks / steps palette / 2x boost
         float arx = fabsf(rx);
         float ary = fabsf(ry);
         if (st->stickPostAdjustLock) {
+            st->stickRBoostActive = 0;
+            st->stickYDir = 0;
             if (rStickMax <= SCREEN_STICK_DEADZONE) {
                 st->stickPostAdjustLock = 0;
                 st->stickXIntent = SCREEN_STICK_INTENT_NONE;
                 st->stickXDir = 0;
             }
         }
-        else if (arx <= SCREEN_STICK_DEADZONE) {
-            st->stickXIntent = SCREEN_STICK_INTENT_NONE;
-            st->stickXDir = 0;
-        }
-        else if (st->stickXIntent == SCREEN_STICK_INTENT_NONE) {
-            if (arx > SCREEN_STICK_ENGAGE && arx >= ary) {
-                int dir = rx > 0.0f ? 1 : -1;
-                st->stickXDir = dir;
-                st->stickXStartNs = in->nowNs;
-                st->stickXNextRepeatNs = in->nowNs + SCREEN_SEEK_REPEAT_NS;
-                if (in->cardKind != SCREEN_CARD_NONE) {
+        else {
+            if (ary <= SCREEN_STICK_DEADZONE || in->paletteOpen || in->cardKind != SCREEN_CARD_NONE) {
+                st->stickYDir = 0;
+            }
+            else if (ary > SCREEN_STICK_ENGAGE && ary > arx) {
+                int vDir = ry > 0.0f ? 1 : -1;
+                if (st->stickYDir != vDir) {
+                    st->stickYDir = vDir;
+                    st->stickYNextRepeatNs = in->nowNs + SCREEN_VOL_REPEAT_NS;
+                    out->volumeDeltaPct = vDir * SCREEN_VOL_STEP_PCT;
+                }
+                else if (in->nowNs >= st->stickYNextRepeatNs) {
+                    st->stickYNextRepeatNs = in->nowNs + SCREEN_VOL_REPEAT_NS;
+                    out->volumeDeltaPct = vDir * SCREEN_VOL_STEP_PCT;
+                }
+            }
+
+            if (arx <= SCREEN_STICK_DEADZONE) {
+                if (st->stickXIntent == SCREEN_STICK_INTENT_SEEK
+                        && in->speedBoostEnabled && st->stickXDir > 0 && !st->stickRBoostActive) {
+                    out->seekDeltaSec = SCREEN_SEEK_STEP_SEC;
+                }
+                st->stickXIntent = SCREEN_STICK_INTENT_NONE;
+                st->stickXDir = 0;
+                st->stickRBoostActive = 0;
+            }
+            else if (st->stickXIntent == SCREEN_STICK_INTENT_NONE) {
+                if (arx > SCREEN_STICK_ENGAGE && arx >= ary) {
+                    int dir = rx > 0.0f ? 1 : -1;
+                    st->stickXDir = dir;
+                    st->stickXStartNs = in->nowNs;
+                    st->stickXNextRepeatNs = in->nowNs + SCREEN_SEEK_REPEAT_NS;
+                    st->stickRBoostActive = 0;
+                    if (in->cardKind != SCREEN_CARD_NONE) {
+                        st->stickXIntent = SCREEN_STICK_INTENT_NOOP;
+                    }
+                    else if (in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_ROW) {
+                        st->stickXIntent = SCREEN_STICK_INTENT_PALETTE_ROW;
+                        st->stickXNextRepeatNs = in->nowNs + SCREEN_PALETTE_REPEAT_DELAY_NS;
+                        out->paletteRowStep = dir;
+                    }
+                    else if (in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_OTHER) {
+                        st->stickXIntent = SCREEN_STICK_INTENT_NOOP;
+                    }
+                    else {
+                        st->stickXIntent = SCREEN_STICK_INTENT_SEEK;
+                        if (!(in->speedBoostEnabled && dir > 0)) {
+                            out->seekDeltaSec = dir * SCREEN_SEEK_STEP_SEC;
+                        }
+                    }
+                }
+            }
+            else if (st->stickXIntent == SCREEN_STICK_INTENT_PALETTE_ROW) {
+                if (!in->paletteOpen || in->target != SCREEN_TARGET_PALETTE_ROW) {
                     st->stickXIntent = SCREEN_STICK_INTENT_NOOP;
                 }
-                else if (in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_ROW) {
-                    st->stickXIntent = SCREEN_STICK_INTENT_PALETTE_ROW;
-                    st->stickXNextRepeatNs = in->nowNs + SCREEN_PALETTE_REPEAT_DELAY_NS;
+                else if (arx > SCREEN_STICK_ENGAGE && in->nowNs >= st->stickXNextRepeatNs) {
+                    int dir = rx > 0.0f ? 1 : -1;
+                    st->stickXNextRepeatNs = in->nowNs + SCREEN_PALETTE_REPEAT_INTERVAL_NS;
                     out->paletteRowStep = dir;
                 }
-                else if (in->paletteOpen && in->target == SCREEN_TARGET_PALETTE_OTHER) {
-                    st->stickXIntent = SCREEN_STICK_INTENT_NOOP;
+            }
+            else if (st->stickXIntent == SCREEN_STICK_INTENT_SEEK) {
+                if (in->speedBoostEnabled && st->stickXDir > 0 && rx > SCREEN_STICK_ENGAGE) {
+                    if ((in->nowNs - st->stickXStartNs) >= SCREEN_SPEED_BOOST_HOLD_NS) {
+                        st->stickRBoostActive = 1;
+                    }
                 }
-                else {
-                    st->stickXIntent = SCREEN_STICK_INTENT_SEEK;
-                    out->seekDeltaSec = dir * SCREEN_SEEK_STEP_SEC;
+                else if (arx > SCREEN_STICK_ENGAGE && in->nowNs >= st->stickXNextRepeatNs) {
+                    int dir = rx > 0.0f ? 1 : -1;
+                    int step = (in->nowNs - st->stickXStartNs) >= SCREEN_SEEK_FAST_HOLD_NS
+                            ? SCREEN_SEEK_FAST_SEC : SCREEN_SEEK_STEP_SEC;
+                    st->stickXNextRepeatNs = in->nowNs + SCREEN_SEEK_REPEAT_NS;
+                    out->seekDeltaSec = dir * step;
                 }
             }
         }
-        else if (st->stickXIntent == SCREEN_STICK_INTENT_PALETTE_ROW) {
-            if (!in->paletteOpen || in->target != SCREEN_TARGET_PALETTE_ROW) {
-                // Rule 8: sliding off row stops repeat without becoming seek
-                st->stickXIntent = SCREEN_STICK_INTENT_NOOP;
-            }
-            else if (arx > SCREEN_STICK_ENGAGE && in->nowNs >= st->stickXNextRepeatNs) {
-                int dir = rx > 0.0f ? 1 : -1;
-                st->stickXNextRepeatNs = in->nowNs + SCREEN_PALETTE_REPEAT_INTERVAL_NS;
-                out->paletteRowStep = dir;
-            }
-        }
-        else if (st->stickXIntent == SCREEN_STICK_INTENT_SEEK) {
-            if (arx > SCREEN_STICK_ENGAGE && in->nowNs >= st->stickXNextRepeatNs) {
-                int dir = rx > 0.0f ? 1 : -1;
-                int step = (in->nowNs - st->stickXStartNs) >= SCREEN_SEEK_FAST_HOLD_NS
-                        ? SCREEN_SEEK_FAST_SEC : SCREEN_SEEK_STEP_SEC;
-                st->stickXNextRepeatNs = in->nowNs + SCREEN_SEEK_REPEAT_NS;
-                out->seekDeltaSec = dir * step;
-            }
-        }
+        out->speedBoost2x = (st->aBoostActive || st->stickRBoostActive) ? 1 : 0;
     }
 
     // The grip held through a trigger adjust's release takes the screen as a drag again: the
@@ -3385,7 +3564,7 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
             && !st->trigHandMode && !st->trigPrePushed;
     int gripArmed = (st->gripState == SCREEN_GRIP_SPHERE) && !st->gripPrePushed;
     int adjByCtrl = st->adjustActive && !st->adjustByHand;
-    int badgeArmed = (!in->inRoom && !in->isHandTracking
+    int badgeArmed = (!roomBlocksAdjust && !in->isHandTracking
                       && (adjByCtrl || (!in->externalGrabActive && (trigArmed || gripArmed))))
             ? 1 : 0;
     float badgeFov = st->adjustActive ? st->adjustFovDeg
@@ -3406,9 +3585,11 @@ void screenInputStep(ScreenInputState* st, const ScreenInputFrame* in,
     st->prevGrip = in->gripDown ? 1 : 0;
     st->prevA = in->btnA ? 1 : 0;
     st->prevB = in->btnB ? 1 : 0;
+    st->prevX = in->btnX ? 1 : 0;
     st->prevY = in->btnY ? 1 : 0;
     st->prevMenu = in->btnMenu ? 1 : 0;
     st->prevRStickClick = in->rStickClick ? 1 : 0;
+    st->prevLStickClick = in->lStickClick ? 1 : 0;
 }
 
 XrPosef screenGiantPose(XrPosef current, Vec3 head, Vec3 faceRef, float distM, float elevDeg,
@@ -3493,4 +3674,231 @@ XrPosef screenGiantToggle(ScreenGiantSnap* snap, int on, XrPosef current, Vec3* 
 
 int screenLocalCmdGiantFirst(uint32_t dimsSeq, uint32_t giantSeq) {
     return (int32_t)(giantSeq - dimsSeq) < 0 ? 1 : 0;
+}
+
+void screenGripArbInit(ScreenGripArb* st) {
+    if (st == NULL) {
+        return;
+    }
+    memset(st, 0, sizeof(*st));
+    st->singleHand = -1;
+    st->lastClickHand = -1;
+}
+
+void screenGripArbStep(ScreenGripArb* st, const ScreenGripArbIn* in, ScreenGripArbOut* out) {
+    memset(out, 0, sizeof(*out));
+    out->singlePullHand = -1;
+    if (st == NULL || in == NULL) {
+        return;
+    }
+
+    int rawDown[2] = { in->gripDown[0] ? 1 : 0, in->gripDown[1] ? 1 : 0 };
+    int immersiveChanged = (in->immersiveActive ? 1 : 0) != st->lastImmersive;
+    int blocked = in->isHandTracking || in->externalGrabActive || in->modalOpen
+            || in->immersiveActive || in->uiCaptured;
+
+    for (int h = 0; h < 2; h++) {
+        if (!rawDown[h]) {
+            st->disarmed[h] = 0;
+        }
+    }
+
+    if (immersiveChanged || blocked) {
+        if (st->dualActive || st->singleActive) {
+            out->clearGrab = 1;
+        }
+        st->dualActive = 0;
+        st->dualChordUsed = 0;
+        st->singleActive = 0;
+        st->singleHand = -1;
+        st->lastClickNs = 0;
+        st->lastClickHand = -1;
+        for (int h = 0; h < 2; h++) {
+            if (rawDown[h]) {
+                st->disarmed[h] = 1;
+            }
+            st->prevDown[h] = 0;
+        }
+        out->uiHasPriority = in->uiCaptured ? 1 : 0;
+        st->lastImmersive = in->immersiveActive ? 1 : 0;
+        st->lastPaletteOpen = in->paletteOpen ? 1 : 0;
+        return;
+    }
+
+    for (int h = 0; h < 2; h++) {
+        if (!in->aimValid[h]) {
+            if (st->dualActive) {
+                out->clearGrab = 1;
+                st->dualActive = 0;
+                st->singleActive = 0;
+                st->singleHand = -1;
+                st->lastClickNs = 0;
+                st->lastClickHand = -1;
+                for (int k = 0; k < 2; k++) {
+                    if (rawDown[k]) {
+                        st->disarmed[k] = 1;
+                    }
+                }
+            }
+            else if (st->singleActive && st->singleHand == h) {
+                out->clearGrab = 1;
+                st->singleActive = 0;
+                st->singleHand = -1;
+                st->lastClickNs = 0;
+                st->lastClickHand = -1;
+            }
+            if (rawDown[h]) {
+                st->disarmed[h] = 1;
+            }
+        }
+    }
+
+    if ((in->paletteOpen ? 1 : 0) != st->lastPaletteOpen) {
+        if (st->dualActive || st->singleActive) {
+            out->clearGrab = 1;
+        }
+        st->dualActive = 0;
+        st->singleActive = 0;
+        st->singleHand = -1;
+        st->lastClickNs = 0;
+        st->lastClickHand = -1;
+        for (int h = 0; h < 2; h++) {
+            if (rawDown[h]) {
+                st->disarmed[h] = 1;
+            }
+        }
+    }
+
+    int effDown[2] = {
+        (rawDown[0] && in->aimValid[0] && !st->disarmed[0]) ? 1 : 0,
+        (rawDown[1] && in->aimValid[1] && !st->disarmed[1]) ? 1 : 0,
+    };
+    int effEdge[2] = {
+        (effDown[0] && !st->prevDown[0]) ? 1 : 0,
+        (effDown[1] && !st->prevDown[1]) ? 1 : 0,
+    };
+
+    if (!rawDown[0] && !rawDown[1]) {
+        st->dualChordUsed = 0;
+    }
+
+    int canDual = !in->paletteOpen && !in->paletteHit && effDown[0] && effDown[1];
+    if (canDual) {
+        if (st->singleActive) {
+            out->clearGrab = 1;
+        }
+        st->dualActive = 1;
+        st->dualChordUsed = 1;
+        st->singleActive = 0;
+        st->singleHand = -1;
+        st->lastClickNs = 0;
+        st->lastClickHand = -1;
+        out->dualScaleActive = 1;
+        st->prevDown[0] = effDown[0];
+        st->prevDown[1] = effDown[1];
+        st->lastImmersive = in->immersiveActive ? 1 : 0;
+        st->lastPaletteOpen = in->paletteOpen ? 1 : 0;
+        return;
+    }
+    if (st->dualActive) {
+        st->dualActive = 0;
+        st->lastClickNs = 0;
+        st->lastClickHand = -1;
+        out->clearGrab = 1;
+        for (int h = 0; h < 2; h++) {
+            if (rawDown[h]) {
+                st->disarmed[h] = 1;
+                effDown[h] = 0;
+                effEdge[h] = 0;
+            }
+        }
+    }
+
+    if (!st->dualChordUsed && !in->paletteOpen && !in->paletteHit
+            && (effEdge[0] ^ effEdge[1])) {
+        int h = effEdge[1] ? 1 : 0;
+        if (st->lastClickNs != 0 && st->lastClickHand == h
+                && (in->nowNs - st->lastClickNs) < SCREEN_GRIP_DOUBLE_CLICK_NS) {
+            out->doubleClickReset = 1;
+            out->clearGrab = 1;
+            st->lastClickNs = 0;
+            st->lastClickHand = -1;
+            st->singleActive = 0;
+            st->singleHand = -1;
+            st->disarmed[h] = 1;
+            st->prevDown[0] = effDown[0];
+            st->prevDown[1] = effDown[1];
+            st->lastImmersive = in->immersiveActive ? 1 : 0;
+            st->lastPaletteOpen = in->paletteOpen ? 1 : 0;
+            return;
+        }
+        st->lastClickNs = in->nowNs;
+        st->lastClickHand = h;
+    }
+
+    if (st->singleActive) {
+        int other = 1 - st->singleHand;
+        if (effEdge[other]) {
+            out->clearGrab = 1;
+            st->singleActive = 0;
+            st->singleHand = -1;
+            st->lastClickNs = 0;
+            st->lastClickHand = -1;
+            st->disarmed[other] = 1;
+            effDown[other] = 0;
+        }
+        else if (!effDown[st->singleHand]) {
+            out->clearGrab = 1;
+            st->singleActive = 0;
+            st->singleHand = -1;
+        }
+    }
+    else if ((effDown[0] ^ effDown[1]) && in->screenHit && !in->paletteHit) {
+        int h = effDown[1] ? 1 : 0;
+        st->singleActive = 1;
+        st->singleHand = h;
+    }
+
+    if (st->singleActive) {
+        out->singlePullActive = 1;
+        out->singlePullHand = st->singleHand;
+    }
+
+    st->prevDown[0] = effDown[0];
+    st->prevDown[1] = effDown[1];
+    st->lastImmersive = in->immersiveActive ? 1 : 0;
+    st->lastPaletteOpen = in->paletteOpen ? 1 : 0;
+}
+
+int screenApplyCeilingLyingLock(XrPosef* ioHeadPose, int locked,
+                                float* ioLockedYawRad, int* ioYawLatched) {
+    if (ioHeadPose == NULL || !locked) {
+        if (ioYawLatched != NULL) {
+            *ioYawLatched = 0;
+        }
+        return 0;
+    }
+    XrQuaternionf q = quatNorm(ioHeadPose->orientation);
+    Vec3 fwd = quatRotate(q, (Vec3){ 0.0f, 0.0f, -1.0f });
+    float pitchRad = asinf(clampf(fwd.y, -1.0f, 1.0f));
+    float pitchDeg = pitchRad * (180.0f / (float)M_PI);
+    if (pitchDeg <= SCREEN_CEILING_LYING_PITCH_DEG) {
+        if (ioYawLatched != NULL) {
+            *ioYawLatched = 0;
+        }
+        return 0;
+    }
+
+    Vec3 right = quatRotate(q, (Vec3){ 1.0f, 0.0f, 0.0f });
+    float curYaw = atan2f(-right.z, right.x);
+    if (ioYawLatched != NULL && ioLockedYawRad != NULL) {
+        if (!(*ioYawLatched)) {
+            *ioLockedYawRad = curYaw;
+            *ioYawLatched = 1;
+        }
+        float deltaYaw = (*ioLockedYawRad) - curYaw;
+        XrQuaternionf yawFix = axisAngleQuat((Vec3){ 0.0f, 1.0f, 0.0f }, deltaYaw);
+        ioHeadPose->orientation = quatNorm(quatMul(yawFix, q));
+    }
+    return 1;
 }

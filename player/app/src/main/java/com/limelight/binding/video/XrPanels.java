@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -335,7 +336,12 @@ final class XrPanels {
         this.streamBitrateMbps = prefs != null ? Math.max(1, Math.round(prefs.bitrate / 1000f)) : 0;
         this.streamAbsoluteMouse = prefs != null && prefs.absoluteMouseMode;
         pickerHeaders = words(PICKER_HEADERS);
-        pickerNames = words(PICKER_NAMES);
+        String[] basePickerNames = words(PICKER_NAMES);
+        pickerNames = new String[Math.max(basePickerNames.length, ENV_CELL_COUNT)];
+        System.arraycopy(basePickerNames, 0, pickerNames, 0, basePickerNames.length);
+        if (ENV_CELL_MOONLIT_LAKE < pickerNames.length && pickerNames[ENV_CELL_MOONLIT_LAKE] == null) {
+            pickerNames[ENV_CELL_MOONLIT_LAKE] = "Moonlit Lake";
+        }
         cogTabs = words(COG_TABS);
         if (streamingMode && cogTabs.length > COG_TAB_ABOUT) {
             cogTabs[COG_TAB_ABOUT] = context.getString(R.string.vr_stream_tab_title);
@@ -500,6 +506,13 @@ final class XrPanels {
             else if (cell == ENV_CELL_SYNTHWAVE) {
                 thumb = decodeRoomThumb(SYNTHWAVE_THUMB);
                 paint.setColor(0xFF140B20);
+            }
+            else if (cell == ENV_CELL_MOONLIT_LAKE) {
+                paint.setShader(new LinearGradient(
+                        tile.left, tile.top, tile.left, tile.bottom,
+                        new int[] { 0xFF060E20, 0xFF0E2144, 0xFF0A1D38, 0xFF040914 },
+                        new float[] { 0.0f, 0.48f, 0.56f, 1.0f },
+                        Shader.TileMode.CLAMP));
             }
             else {
                 continue;
