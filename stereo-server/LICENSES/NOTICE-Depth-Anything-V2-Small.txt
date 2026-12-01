@@ -1,0 +1,21 @@
+Depth Anything V2 Small (ViT-S) & DINOv2 Backbone Attribution Notice
+
+1. DINOv2 Vision Transformer Backbone
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+   Source: https://github.com/facebookresearch/dinov2 (rev 7764ea0f912e53c92e82eb78a2a1631e92725fc8)
+   License: Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt)
+
+2. Depth Anything V2 (Small / vits Architecture & DPT Head)
+   Copyright (c) the Depth Anything V2 authors: Lihe Yang, Bingyi Kang, Zilong Huang,
+   Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao.
+   Source: https://github.com/DepthAnything/Depth-Anything-V2 (rev a561b849ebae10a6f5ef49e26c83cbbcd36c71bf)
+   Weights (user-supplied, not bundled): https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf
+   License: Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt)
+
+Modifications in stereo_server/dav2_vits.py:
+- Replaced xFormers memory-efficient attention with native PyTorch 2.x
+  `torch.nn.functional.scaled_dot_product_attention` (SDPA) and removed
+  OpenCV preprocessing dependencies for cross-platform CUDA/MPS/CPU inference.
+- Restricted default architecture to ViT-Small (`vits`, embed_dim=384) only.
+  Base / Large / Giant checkpoints are CC-BY-NC-4.0 and are not downloaded
+  or bundled by this project.

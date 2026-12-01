@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dreama-stereo-server"
+version = "1.0.0"
+description = "Open-source hardware-portable remote GPU 2D-to-3D stereo streaming server for Dreama"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "LICENSE-THIRD-PARTY.md", "LICENSES/*"]
+requires-python = ">=3.11"
+dependencies = [
+    "av>=12.0.0",
+    "fastapi>=0.115.0",
+    "httpcore>=1.0.0",
+    "httpx>=0.27.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.7.0",
+    "safetensors>=0.4.3",
+    "torch>=2.2.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+dreama-stereo-server = "stereo_server.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["stereo_server*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
