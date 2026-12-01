@@ -9,6 +9,7 @@ import { FetchGateway, FetchRequestTooLargeError, MAX_FETCH_META_JSON_BYTES, MAX
 import { PluginLocale } from './locale.js';
 import { MAX_LOG_MESSAGE_BYTES, PluginLogger, truncateUtf8 } from './logger.js';
 import { NetworkPolicy, extractUserHosts } from './network-policy.js';
+import { decodeBiliDmSeg, decodeProtobufToWireJson } from './protobuf.js';
 import { SCHEMA_DIR } from './schema.js';
 import { PluginStorage } from './storage.js';
 
@@ -795,6 +796,76 @@ export class QuickJsPluginHost {
       this.cookieJar.clear();
     });
 
+    const readBinaryHandle = (argHandle) => {
+      if (!argHandle) return Buffer.alloc(0);
+      const t = vm.typeof(argHandle);
+      if (t === 'undefined') return Buffer.alloc(0);
+      if (t === 'string') return Buffer.from(vm.getString(argHandle), 'base64');
+      // Support both TypedArray (e.g. Uint8Array with .buffer/.byteOffset/.byteLength) and bare ArrayBuffer
+      const bufProp = vm.getProp(argHandle, 'buffer');
+      try {
+        if (vm.typeof(bufProp) === 'object') {
+          const offProp = vm.getProp(argHandle, 'byteOffset');
+          const lenProp = vm.getProp(argHandle, 'byteLength');
+          try {
+            const byteOffset = vm.typeof(offProp) === 'number' ? vm.getNumber(offProp) : 0;
+            const byteLength = vm.typeof(lenProp) === 'number' ? vm.getNumber(lenProp) : null;
+            const ab = vm.getArrayBuffer(bufProp);
+            try {
+              const view = byteLength !== null
+                ? ab.value.subarray(byteOffset, byteOffset + byteLength)
+                : ab.value.subarray(byteOffset);
+              return Buffer.from(view);
+            } finally {
+              ab.dispose();
+            }
+          } finally {
+            offProp.dispose();
+            lenProp.dispose();
+          }
+        }
+      } finally {
+        bufProp.dispose();
+      }
+      const ab = vm.getArrayBuffer(argHandle);
+      try {
+        return Buffer.from(ab.value);
+      } finally {
+        ab.dispose();
+      }
+    };
+
+    const addBinarySync = (name, fn) => {
+      const h = vm.newFunction(name, (...argHandles) => {
+        try {
+          if (argHandles.length === 0 || vm.dump(argHandles[0]) !== expectedToken) {
+            throw new Error('Unauthorized host bridge call');
+          }
+          if (this.deadlineMs !== Infinity && Date.now() > this.deadlineMs) {
+            this._lastCallTimedOut = true;
+            throw new DomTimeoutError(`宿主调用已超时（${name}）`);
+          }
+          if (typeof this._bridgeFaultInjectorForTesting === 'function') {
+            this._bridgeFaultInjectorForTesting(name);
+          }
+          const buf = readBinaryHandle(argHandles[1]);
+          const out = fn(buf);
+          return toHandle(vm, out).handle;
+        } catch (err) {
+          if (err instanceof DomTimeoutError) {
+            this._lastCallTimedOut = true;
+          }
+          if (err instanceof RangeError) {
+            this.logger.log('ERROR', `Host bridge '${name}' trapped RangeError: ${err.message}`);
+            throw new Error(`宿主函数调用栈或范围溢出（${name}）：${err.message}`);
+          }
+          throw err;
+        }
+      });
+      vm.setProp(hostObj, name, h);
+      h.dispose();
+    };
+
     addSync('cryptoHash', (algo, b64) => {
       const buf = Buffer.from(b64, 'base64');
       if (algo === 'md5') return pluginCrypto.md5(buf);
@@ -802,6 +873,13 @@ export class QuickJsPluginHost {
       if (algo === 'sha256') return pluginCrypto.sha256(buf);
       throw new Error(`Unsupported hash: ${algo}`);
     });
+    addBinarySync('cryptoMd5Bytes', (buf) => pluginCrypto.md5Bytes(buf));
+    addBinarySync('cryptoSha256Base64', (buf) => pluginCrypto.sha256Base64(buf));
+    addBinarySync('cryptoInflateRaw', (buf) => pluginCrypto.inflateRaw(buf));
+    addBinarySync('cryptoInflateZlib', (buf) => pluginCrypto.inflateZlib(buf));
+    addBinarySync('cryptoGunzip', (buf) => pluginCrypto.gunzip(buf));
+    addBinarySync('protobufDecode', (buf) => decodeProtobufToWireJson(buf));
+    addBinarySync('protobufDecodeBiliDmSeg', (buf) => JSON.stringify(decodeBiliDmSeg(buf)));
     addSync('cryptoHmac', (algo, keyB64, dataB64) =>
       pluginCrypto.hmac(algo, Buffer.from(keyB64, 'base64'), Buffer.from(dataB64, 'base64')));
     addSync('cryptoAes', (encrypt, mode, keyB64, ivB64, dataB64, aadB64) => {

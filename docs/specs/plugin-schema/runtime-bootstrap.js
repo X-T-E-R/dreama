@@ -133,6 +133,17 @@
     return bytesToBase64(utf8Encode(input ?? ''));
   }
 
+  function toBinaryInputBytes(input) {
+    if (input instanceof Uint8Array) return input;
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (ArrayBuffer.isView(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (typeof input === 'string') return utf8Encode(input);
+    if (input === null || input === undefined) return new Uint8Array(0);
+    throw new TypeError('Expected Uint8Array, ArrayBuffer, or string');
+  }
+
   if (typeof globalThis.TextEncoder === 'undefined') {
     globalThis.TextEncoder = class TextEncoder {
       encode(s) { return utf8Encode(s); }
@@ -530,8 +541,19 @@
 
       crypto: Object.freeze({
         md5(data) { return host.cryptoHash(BRIDGE_TOKEN, 'md5', toInputBase64(data)); },
+        md5Bytes(data) { return host.cryptoMd5Bytes(BRIDGE_TOKEN, toBinaryInputBytes(data)); },
         sha1(data) { return host.cryptoHash(BRIDGE_TOKEN, 'sha1', toInputBase64(data)); },
         sha256(data) { return host.cryptoHash(BRIDGE_TOKEN, 'sha256', toInputBase64(data)); },
+        sha256Base64(data) { return host.cryptoSha256Base64(BRIDGE_TOKEN, toBinaryInputBytes(data)); },
+        inflateRaw(data) {
+          return new Uint8Array(toArrayBuffer(host.cryptoInflateRaw(BRIDGE_TOKEN, toBinaryInputBytes(data))));
+        },
+        inflateZlib(data) {
+          return new Uint8Array(toArrayBuffer(host.cryptoInflateZlib(BRIDGE_TOKEN, toBinaryInputBytes(data))));
+        },
+        gunzip(data) {
+          return new Uint8Array(toArrayBuffer(host.cryptoGunzip(BRIDGE_TOKEN, toBinaryInputBytes(data))));
+        },
         hmac(algo, key, data) {
           return host.cryptoHmac(BRIDGE_TOKEN, String(algo), toInputBase64(key), toInputBase64(data));
         },
@@ -606,6 +628,21 @@
             return base64ToBytes(host.cryptoHexDecode(BRIDGE_TOKEN, String(str)));
           },
         }),
+      }),
+
+      protobuf: Object.freeze({
+        decode(bytes) {
+          const raw = JSON.parse(host.protobufDecode(BRIDGE_TOKEN, toBinaryInputBytes(bytes)));
+          return raw.map((item) => {
+            if (item.wireType === 2) {
+              return { field: item.field, wireType: 2, value: base64ToBytes(item.valueBase64 || '') };
+            }
+            return { field: item.field, wireType: item.wireType, value: item.value };
+          });
+        },
+        decodeBiliDmSeg(bytes) {
+          return JSON.parse(host.protobufDecodeBiliDmSeg(BRIDGE_TOKEN, toBinaryInputBytes(bytes)));
+        },
       }),
 
       parse: Object.freeze({

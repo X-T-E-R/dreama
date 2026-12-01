@@ -10,6 +10,7 @@ import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.source.MediaSource as ExoMediaSource
 import com.limelight.LimeLog
 import com.limelight.R
+import com.limelight.headset.Headsets
 import com.limelight.local.media.ContainerSupport
 import com.limelight.local.media.ItemNotFoundException
 import com.limelight.local.media.PlaybackFormatErrors
@@ -93,6 +94,11 @@ object PluginPlayerLaunch {
             .putExtra(LocalPlayerXR.EXTRA_SOURCE_ID, sourceId)
             .putExtra(LocalPlayerXR.EXTRA_ITEM_ID, itemId)
             .putExtra(LocalPlayerXR.EXTRA_START_MS, startMs.coerceAtLeast(0L))
+        for (category in Headsets.VR_LAUNCH_CATEGORIES) {
+            intent.addCategory(category)
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        com.limelight.local.privacy.PrivacyLaunchGate.stamp(intent)
         if (!title.isNullOrBlank()) {
             intent.putExtra(LocalPlayerXR.EXTRA_TITLE, title)
         }

@@ -23,6 +23,48 @@
         }
       ]
     },
+    "FilterValue": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      ]
+    },
+    "FilterSelectionMap": {
+      "type": ["object", "null"],
+      "additionalProperties": { "$ref": "#/$defs/FilterValue" }
+    },
+    "ScopedAction": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": true,
+      "properties": {
+        "kind": { "type": "string", "enum": ["browse", "search"] },
+        "categoryId": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "query": { "type": ["string", "null"] },
+        "sort": { "type": ["string", "null"] },
+        "filters": { "$ref": "#/$defs/FilterSelectionMap" }
+      }
+    },
+    "ActionChip": {
+      "type": "object",
+      "required": ["label"],
+      "additionalProperties": true,
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "value": { "type": ["string", "null"] },
+        "action": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/ScopedAction" }
+          ]
+        }
+      }
+    },
     "Person": {
       "type": "object",
       "required": ["name"],
@@ -31,7 +73,13 @@
         "name": { "type": "string", "minLength": 1 },
         "role": { "type": ["string", "null"] },
         "image": { "$ref": "#/$defs/Image" },
-        "id": { "type": ["string", "null"] }
+        "id": { "type": ["string", "null"] },
+        "action": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/ScopedAction" }
+          ]
+        }
       }
     },
     "ExtraField": {
@@ -40,7 +88,13 @@
       "additionalProperties": true,
       "properties": {
         "label": { "type": "string", "minLength": 1 },
-        "value": { "type": "string" }
+        "value": { "type": "string" },
+        "action": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/ScopedAction" }
+          ]
+        }
       }
     },
     "Item": {
@@ -90,10 +144,16 @@
           "type": ["array", "null"],
           "items": { "type": "string" }
         },
+        "tags": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/ActionChip" }
+        },
         "extra": {
           "type": ["array", "null"],
           "items": { "$ref": "#/$defs/ExtraField" }
-        }
+        },
+        "sizeBytes": { "type": ["number", "null"] },
+        "modifiedAtMs": { "type": ["number", "null"] }
       }
     },
     "Shelf": {
@@ -202,6 +262,42 @@
         "lang": { "type": ["string", "null"] }
       }
     },
+    "Chapter": {
+      "type": "object",
+      "required": ["title", "startMs"],
+      "additionalProperties": true,
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "startMs": { "type": "number", "minimum": 0 },
+        "endMs": { "type": ["number", "null"], "minimum": 0 },
+        "kind": { "type": ["string", "null"] }
+      }
+    },
+    "LiveDanmakuHost": {
+      "type": "object",
+      "required": ["host"],
+      "additionalProperties": true,
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "wssPort": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "LiveDanmaku": {
+      "type": "object",
+      "required": ["provider", "roomId"],
+      "additionalProperties": true,
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "roomId": { "type": "integer", "minimum": 1 },
+        "token": { "type": ["string", "null"] },
+        "hostList": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/LiveDanmakuHost" }
+        },
+        "uid": { "type": ["integer", "null"], "minimum": 0 },
+        "buvid": { "type": ["string", "null"] }
+      }
+    },
     "PlaybackInfo": {
       "type": "object",
       "additionalProperties": true,
@@ -257,6 +353,16 @@
           "type": ["array", "null"],
           "items": { "$ref": "#/$defs/AudioOption" }
         },
+        "chapters": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/Chapter" }
+        },
+        "liveDanmaku": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/LiveDanmaku" }
+          ]
+        },
         "startMs": { "type": ["number", "null"] },
         "live": { "type": ["boolean", "null"] },
         "expiresAt": { "type": ["number", "null"] },
@@ -271,7 +377,42 @@
       "additionalProperties": true,
       "properties": {
         "value": { "type": "string" },
-        "label": { "type": "string", "minLength": 1 }
+        "label": { "type": "string", "minLength": 1 },
+        "count": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "FilterSection": {
+      "type": "object",
+      "required": ["id", "label", "options"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Option" }
+        }
+      }
+    },
+    "PairedToggle": {
+      "type": "object",
+      "required": ["key", "label"],
+      "additionalProperties": true,
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "hint": { "type": ["string", "null"] },
+        "onValue": { "type": ["string", "null"] },
+        "defaultOn": { "type": ["boolean", "null"] }
+      }
+    },
+    "YearRange": {
+      "type": "object",
+      "required": ["min", "max"],
+      "additionalProperties": true,
+      "properties": {
+        "min": { "type": "integer", "minimum": 1800, "maximum": 3000 },
+        "max": { "type": "integer", "minimum": 1800, "maximum": 3000 }
       }
     },
     "FilterGroup": {
@@ -284,7 +425,33 @@
         "options": {
           "type": "array",
           "items": { "$ref": "#/$defs/Option" }
-        }
+        },
+        "kind": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "enum": ["select", "multi", "toggle", "year_month"] }
+          ]
+        },
+        "searchable": { "type": ["boolean", "null"] },
+        "sections": {
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/FilterSection" }
+        },
+        "pairedToggle": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/PairedToggle" }
+          ]
+        },
+        "yearRange": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/YearRange" }
+          ]
+        },
+        "allowMonth": { "type": ["boolean", "null"] },
+        "defaultValue": { "$ref": "#/$defs/FilterValue" },
+        "onValue": { "type": ["string", "null"] }
       }
     },
     "FiltersResult": {
@@ -299,7 +466,12 @@
         "filters": {
           "type": "array",
           "items": { "$ref": "#/$defs/FilterGroup" }
-        }
+        },
+        "defaultSort": { "type": ["string", "null"] },
+        "supportsSearchWithFilters": { "type": ["boolean", "null"] },
+        "supportsBrowseQuery": { "type": ["boolean", "null"] },
+        "supportsHideWatched": { "type": ["boolean", "null"] },
+        "presetFilters": { "$ref": "#/$defs/FilterSelectionMap" }
       }
     },
     "DanmakuItem": {

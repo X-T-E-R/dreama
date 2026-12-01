@@ -128,6 +128,174 @@ export function validatePlaybackResult(playbackInfo, policy, errors) {
     }
   }
   (playbackInfo.subtitles || []).forEach((s, i) => check(`subtitles[${i}].url`, s.url));
+  if (Array.isArray(playbackInfo.chapters)) {
+    playbackInfo.chapters.forEach((ch, i) => {
+      if (ch && typeof ch === 'object' && typeof ch.endMs === 'number' && typeof ch.startMs === 'number' && ch.endMs < ch.startMs) {
+        errors.push(`playback chapters[${i}].endMs (${ch.endMs}) must be >= startMs (${ch.startMs})`);
+      }
+    });
+  }
+  if (playbackInfo.liveDanmaku && typeof playbackInfo.liveDanmaku === 'object') {
+    const provider = typeof playbackInfo.liveDanmaku.provider === 'string' ? playbackInfo.liveDanmaku.provider : '';
+    const hosts = playbackInfo.liveDanmaku.hostList;
+    if (Array.isArray(hosts)) {
+      hosts.forEach((h, i) => {
+        if (h && typeof h.host === 'string' && h.host.trim()) {
+          const port = Number.isInteger(h.wssPort) ? h.wssPort : 443;
+          const hostStr = h.host.includes(':') && !h.host.startsWith('[') ? `[${h.host.trim()}]` : h.host.trim();
+          try {
+            policy.validateLiveDanmakuHostPrecheck(`https://${hostStr}:${port}/sub`, provider);
+          } catch (e) {
+            errors.push(`playback liveDanmaku.hostList[${i}] rejected by network policy: ${e.message}`);
+          }
+        }
+      });
+    }
+  }
+}
+
+export function validateFiltersSemantics(fl, errors) {
+  if (!fl || typeof fl !== 'object') return;
+  const groups = Array.isArray(fl.filters) ? fl.filters : [];
+  const sorts = Array.isArray(fl.sorts) ? fl.sorts : [];
+  const groupKeys = new Set();
+  const groupByKey = new Map();
+  const pairedKeys = new Set();
+
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (!g || typeof g !== 'object') continue;
+    if (typeof g.key === 'string' && g.key.length > 0) {
+      if (groupKeys.has(g.key)) {
+        errors.push(`filters().filters[${i}]: duplicate group key '${g.key}'`);
+      }
+      groupKeys.add(g.key);
+      groupByKey.set(g.key, g);
+    }
+    const kind = g.kind ?? 'select';
+    if (Array.isArray(g.sections)) {
+      const seenSec = new Set();
+      for (let j = 0; j < g.sections.length; j++) {
+        const sec = g.sections[j];
+        if (!sec || typeof sec !== 'object') continue;
+        if (typeof sec.id === 'string' && sec.id.length > 0) {
+          if (seenSec.has(sec.id)) {
+            errors.push(`filters().filters[${i}].sections[${j}]: duplicate section id '${sec.id}'`);
+          }
+          seenSec.add(sec.id);
+        }
+      }
+    }
+    if (g.yearRange && typeof g.yearRange === 'object') {
+      if (typeof g.yearRange.min === 'number' && typeof g.yearRange.max === 'number' && g.yearRange.min > g.yearRange.max) {
+        errors.push(`filters().filters[${i}].yearRange: min (${g.yearRange.min}) must be <= max (${g.yearRange.max})`);
+      }
+    }
+    if (g.pairedToggle && typeof g.pairedToggle === 'object' && typeof g.pairedToggle.key === 'string') {
+      const ptKey = g.pairedToggle.key;
+      if (pairedKeys.has(ptKey)) {
+        errors.push(`filters().filters[${i}].pairedToggle: duplicate key '${ptKey}'`);
+      }
+      pairedKeys.add(ptKey);
+    }
+    if (g.defaultValue !== undefined && g.defaultValue !== null) {
+      if (kind !== 'multi' && Array.isArray(g.defaultValue)) {
+        errors.push(`filters().filters[${i}].defaultValue must not be an array when kind='${kind}'`);
+      }
+    }
+  }
+
+  for (const ptKey of pairedKeys) {
+    if (groupKeys.has(ptKey)) {
+      errors.push(`filters(): pairedToggle key '${ptKey}' collides with FilterGroup key`);
+    }
+  }
+
+  if (typeof fl.defaultSort === 'string' && fl.defaultSort.length > 0 && sorts.length > 0) {
+    if (!sorts.some((s) => s && s.value === fl.defaultSort)) {
+      errors.push(`filters().defaultSort '${fl.defaultSort}' does not match any sorts[].value`);
+    }
+  }
+
+  if (fl.presetFilters && typeof fl.presetFilters === 'object' && !Array.isArray(fl.presetFilters)) {
+    for (const [k, v] of Object.entries(fl.presetFilters)) {
+      if (v === null || v === undefined) continue;
+      const grp = groupByKey.get(k);
+      if (grp) {
+        const kind = grp.kind ?? 'select';
+        if (kind !== 'multi' && Array.isArray(v)) {
+          errors.push(`filters().presetFilters.${k} must not be an array for kind='${kind}'`);
+        }
+      } else if (pairedKeys.has(k)) {
+        if (Array.isArray(v)) {
+          errors.push(`filters().presetFilters.${k} must be a string for pairedToggle`);
+        }
+      } else {
+        errors.push(`filters().presetFilters.${k} references undeclared filter key '${k}'`);
+      }
+    }
+  }
+}
+
+export function isV11FiltersResult(fl) {
+  if (!fl || typeof fl !== 'object') return false;
+  if (fl.defaultSort != null || fl.supportsSearchWithFilters === true || fl.supportsBrowseQuery === true || fl.presetFilters != null) {
+    return true;
+  }
+  return Array.isArray(fl.filters) && fl.filters.some((g) => (
+    g && typeof g === 'object' && (
+      g.kind != null ||
+      g.searchable === true ||
+      (Array.isArray(g.sections) && g.sections.length > 0) ||
+      g.pairedToggle != null ||
+      g.yearRange != null ||
+      g.defaultValue != null
+    )
+  ));
+}
+
+export function buildProbeFilterArgs(fl) {
+  const sorts = Array.isArray(fl?.sorts) ? fl.sorts : [];
+  const groups = Array.isArray(fl?.filters) ? fl.filters : [];
+  const firstSort = sorts.find((s) => s && typeof s.value === 'string' && s.value.length > 0)?.value || null;
+  const filters = {};
+  for (const g of groups) {
+    if (!g || typeof g !== 'object' || typeof g.key !== 'string' || !g.key) continue;
+    const kind = g.kind ?? 'select';
+    const allOpts = [
+      ...(Array.isArray(g.sections) ? g.sections.flatMap((s) => (Array.isArray(s?.options) ? s.options : [])) : []),
+      ...(Array.isArray(g.options) ? g.options : []),
+    ].filter((o) => o && typeof o.value === 'string' && o.value.length > 0);
+
+    if (kind === 'multi') {
+      const picked = [];
+      for (const o of allOpts) {
+        if (!picked.includes(o.value)) picked.push(o.value);
+        if (picked.length >= 2) break;
+      }
+      if (picked.length > 0) {
+        filters[g.key] = picked;
+        if (g.pairedToggle && typeof g.pairedToggle.key === 'string' && g.pairedToggle.key) {
+          filters[g.pairedToggle.key] = g.pairedToggle.onValue || 'on';
+        }
+        break;
+      }
+    } else if (kind === 'toggle') {
+      filters[g.key] = g.onValue || 'true';
+      break;
+    } else if (kind === 'year_month') {
+      if (allOpts.length > 0) {
+        filters[g.key] = allOpts[0].value;
+      } else if (g.yearRange && typeof g.yearRange.max === 'number') {
+        filters[g.key] = String(g.yearRange.max);
+      }
+      if (filters[g.key]) break;
+    } else if (allOpts.length > 0) {
+      filters[g.key] = allOpts[0].value;
+      break;
+    }
+  }
+  return { sort: firstSort, filters };
 }
 
 export function validateMethodResult(method, result, manifest, policy) {
@@ -169,6 +337,8 @@ export function validateMethodResult(method, result, manifest, policy) {
     result.items.forEach((it, ii) => validateItemUrls(`${method}.items[${ii}]`, it, policy, errors));
   } else if (method === 'detail' && result) {
     validateItemUrls('detail', result, policy, errors);
+  } else if (method === 'filters' && result) {
+    validateFiltersSemantics(result, errors);
   } else if (method === 'playback' && result) {
     validatePlaybackResult(result, policy, errors);
   } else if (method === 'login' && result?.user?.avatar) {
@@ -228,13 +398,24 @@ export async function checkPlugin(targetPath, opts = {}) {
   checks.push('manifest schema & semantics');
 
   // 2. Load inside real QuickJS runtime and inspect exports
+  const failClosedTransport = opts.offline && !opts.transportOverride
+    ? async ({ url }) => {
+        throw new Error(`Offline check mode blocked outbound request to ${String(url)}`);
+      }
+    : (opts.transportOverride || null);
+  const failClosedDns = opts.offline && !opts.dnsResolver
+    ? async (host) => {
+        throw new Error(`Offline check mode blocked DNS lookup for ${host}`);
+      }
+    : (opts.dnsResolver || null);
+
   const host = new QuickJsPluginHost({
     manifest,
     mainJs,
     config: opts.config || {},
     locale,
-    dnsResolver: opts.dnsResolver || null,
-    transportOverride: opts.transportOverride || null,
+    dnsResolver: failClosedDns,
+    transportOverride: failClosedTransport,
     logSink: () => {},
   });
 
@@ -307,6 +488,9 @@ export async function checkPlugin(targetPath, opts = {}) {
       try {
         let allItems = [];
         let playable = null;
+        let probeQuery = typeof opts.probeQuery === 'string' && opts.probeQuery.trim()
+          ? opts.probeQuery.trim()
+          : 'test';
 
         if (!isMetadataOnly) {
           const shelves = await host.invoke('home');
@@ -361,7 +545,6 @@ export async function checkPlugin(targetPath, opts = {}) {
           }
 
           // 2. Standard query (+ fallback token derived from home/browse titles to exercise pagination)
-          let probeQuery = 'test';
           let sr = await host.invoke('search', { query: probeQuery });
           let sErrs = validateMethodResult('search', sr, manifest, host.networkPolicy);
           if (sErrs.length) errors.push(...sErrs);
@@ -464,10 +647,55 @@ export async function checkPlugin(targetPath, opts = {}) {
           }
         }
         if (caps.has('filters')) {
-          const fl = await host.invoke('filters', { categoryId: '' });
+          const filterCategoryId = typeof opts.filterCategoryId === 'string' ? opts.filterCategoryId : '';
+          const fl = await host.invoke('filters', { categoryId: filterCategoryId });
           const fErrs = validateMethodResult('filters', fl, manifest, host.networkPolicy);
-          if (fErrs.length) errors.push(...fErrs);
-          else checks.push('filters() schema');
+          if (fErrs.length) {
+            errors.push(...fErrs);
+          } else {
+            checks.push('filters() schema');
+            if (opts.verifyFilters === true || isV11FiltersResult(fl)) {
+              const probe = buildProbeFilterArgs(fl);
+              const browseArg = { categoryId: filterCategoryId };
+              if (probe.sort) browseArg.sort = probe.sort;
+              if (Object.keys(probe.filters).length > 0) browseArg.filters = probe.filters;
+              const fb = await host.invoke('browse', browseArg);
+              const fbErrs = validateMethodResult('browse', fb, manifest, host.networkPolicy);
+              if (fbErrs.length) {
+                errors.push(...fbErrs.map((e) => `browse(filtered): ${e}`));
+              } else {
+                checks.push('filters() -> browse(sort, filters) contract');
+                if (fb?.next) {
+                  const fbNext = await host.invoke('browse', { ...browseArg, cursor: fb.next });
+                  const fbnErrs = validateMethodResult('browse', fbNext, manifest, host.networkPolicy);
+                  if (fbnErrs.length) {
+                    errors.push(...fbnErrs.map((e) => `browse(filtered page2): ${e}`));
+                  } else if (fbNext?.next && fbNext.next === fb.next) {
+                    errors.push(`browse(filtered) pagination cursor repeated '${fb.next}'`);
+                  } else {
+                    checks.push('filters() -> browse(filtered) page2 cursor progression');
+                  }
+                }
+              }
+
+              if (fl.supportsBrowseQuery === true) {
+                const bq = await host.invoke('browse', { categoryId: filterCategoryId, query: probeQuery });
+                const bqErrs = validateMethodResult('browse', bq, manifest, host.networkPolicy);
+                if (bqErrs.length) errors.push(...bqErrs.map((e) => `browse(query): ${e}`));
+                else checks.push('filters() -> browse(query) contract');
+              }
+
+              if (caps.has('search') && fl.supportsSearchWithFilters === true) {
+                const searchArg = { query: probeQuery };
+                if (probe.sort) searchArg.sort = probe.sort;
+                if (Object.keys(probe.filters).length > 0) searchArg.filters = probe.filters;
+                const sf = await host.invoke('search', searchArg);
+                const sfErrs = validateMethodResult('search', sf, manifest, host.networkPolicy);
+                if (sfErrs.length) errors.push(...sfErrs.map((e) => `search(filtered): ${e}`));
+                else checks.push('filters() -> search(query, sort, filters) contract');
+              }
+            }
+          }
         }
         if (caps.has('danmaku') && playable) {
           const dm = await host.invoke('danmaku', { itemId: playable.id, fromMs: 0, toMs: 60000 });

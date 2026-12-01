@@ -1,24 +1,32 @@
 package com.limelight.local.plugin
 
 import android.content.Context
+import com.limelight.local.media.ActionChip
 import com.limelight.local.media.Artwork
 import com.limelight.local.media.AudioTrackOption
 import com.limelight.local.media.Category
 import com.limelight.local.media.DashStream
 import com.limelight.local.media.ExtraField
+import com.limelight.local.media.FilterGroupKind
+import com.limelight.local.media.FilterSection
+import com.limelight.local.media.FilterSelection
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaTrack
 import com.limelight.local.media.Page
+import com.limelight.local.media.PairedToggle
 import com.limelight.local.media.PersonCredit
 import com.limelight.local.media.PlaybackInfo
 import com.limelight.local.media.QualityOption
+import com.limelight.local.media.ScopedActionKind
+import com.limelight.local.media.ScopedBrowseOrSearchAction
 import com.limelight.local.media.Shelf
 import com.limelight.local.media.ShelfStyle
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.StereoHint
 import com.limelight.local.media.SubtitleFormat
 import com.limelight.local.media.SubtitleTrack
+import com.limelight.local.media.YearRange
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -31,21 +39,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.Locale
 
-data class FilterOption(
-    val value: String,
-    val label: String,
-)
-
-data class FilterGroup(
-    val key: String,
-    val label: String,
-    val options: List<FilterOption>,
-)
-
-data class FiltersSpec(
-    val sorts: List<FilterOption>,
-    val filters: List<FilterGroup>,
-)
+typealias FilterOption = com.limelight.local.media.FilterOption
+typealias FilterGroup = com.limelight.local.media.FilterGroup
+typealias FiltersSpec = com.limelight.local.media.FiltersSpec
 
 enum class DanmakuMode(val wireName: String) {
     SCROLL("scroll"),
@@ -63,6 +59,48 @@ data class DanmakuItem(
     val text: String,
     val color: String? = null,
     val mode: DanmakuMode = DanmakuMode.SCROLL,
+)
+
+enum class PlaybackChapterKind(val wireName: String) {
+    INTRO("intro"),
+    OUTRO("outro"),
+    SPONSOR("sponsor"),
+    CHAPTER("chapter"),
+    HIGHLIGHT("highlight");
+
+    companion object {
+        fun fromWire(raw: String?): PlaybackChapterKind {
+            val norm = raw?.trim()?.lowercase(Locale.ROOT) ?: return CHAPTER
+            return entries.firstOrNull { it.wireName == norm } ?: CHAPTER
+        }
+    }
+}
+
+data class PlaybackChapter(
+    val title: String,
+    val startMs: Long,
+    val endMs: Long? = null,
+    val kind: PlaybackChapterKind = PlaybackChapterKind.CHAPTER,
+)
+
+data class LiveDanmakuHost(
+    val host: String,
+    val wssPort: Int = 443,
+)
+
+data class LiveDanmakuConfig(
+    val provider: String,
+    val roomId: Long,
+    val token: String? = null,
+    val hostList: List<LiveDanmakuHost> = emptyList(),
+    val uid: Long = 0L,
+    val buvid: String? = null,
+)
+
+data class MappedPlaybackResult(
+    val info: PlaybackInfo,
+    val chapters: List<PlaybackChapter> = emptyList(),
+    val liveDanmaku: LiveDanmakuConfig? = null,
 )
 
 enum class ProgressEvent(val wireName: String) {
@@ -218,7 +256,10 @@ class PluginProtocolMapper(
             )
     }
 
-    fun mapPlayback(element: JsonElement, fallbackTitle: String?): PlaybackInfo {
+    fun mapPlayback(element: JsonElement, fallbackTitle: String?): PlaybackInfo =
+        mapPlaybackDetailed(element, fallbackTitle).info
+
+    fun mapPlaybackDetailed(element: JsonElement, fallbackTitle: String?): MappedPlaybackResult {
         requireSchema("PlaybackInfo", element)
         val obj = element as JsonObject
 
@@ -291,12 +332,15 @@ class PluginProtocolMapper(
             )
         } ?: emptyList()
 
+        val chapters = mapChapters(obj["chapters"] as? JsonArray)
+        val liveDanmaku = (obj["liveDanmaku"] as? JsonObject)?.let(::mapLiveDanmaku)
+
         val durationMs = obj.optDouble("durationMs")?.takeIf { it.isFinite() && it > 0.0 }?.toLong()
         val startMs = obj.optDouble("startMs")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong() ?: 0L
         val expiresAt = obj.optDouble("expiresAt")?.takeIf { it.isFinite() && it > 0.0 }?.toLong()
         val resolvedTitle = obj.optString("title")?.takeIf { it.isNotBlank() } ?: fallbackTitle
 
-        return PlaybackInfo(
+        val info = PlaybackInfo(
             url = url ?: "",
             headers = headers,
             title = resolvedTitle,
@@ -315,6 +359,54 @@ class PluginProtocolMapper(
             sessionId = obj.optString("session"),
             sourceKind = SourceKind.PLUGIN,
         )
+        return MappedPlaybackResult(
+            info = info,
+            chapters = chapters,
+            liveDanmaku = liveDanmaku,
+        )
+    }
+
+    private fun mapChapters(arr: JsonArray?): List<PlaybackChapter> {
+        if (arr == null || arr.isEmpty()) return emptyList()
+        val out = ArrayList<PlaybackChapter>(minOf(arr.size, MAX_PLAYBACK_CHAPTERS))
+        for (el in arr) {
+            if (out.size >= MAX_PLAYBACK_CHAPTERS) break
+            val ch = el as? JsonObject ?: continue
+            val title = ch.optString("title")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val startMs = ch.optDouble("startMs")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong() ?: continue
+            val endMs = ch.optDouble("endMs")?.takeIf { it.isFinite() && it >= startMs.toDouble() }?.toLong()
+            val kind = PlaybackChapterKind.fromWire(ch.optString("kind"))
+            out.add(PlaybackChapter(title = title, startMs = startMs, endMs = endMs, kind = kind))
+        }
+        if (out.size > 1) {
+            out.sortBy { it.startMs }
+        }
+        return out
+    }
+
+    private fun mapLiveDanmaku(obj: JsonObject): LiveDanmakuConfig? {
+        val provider = obj.optString("provider")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val roomId = obj.optDouble("roomId")?.takeIf { it.isFinite() && it >= 1.0 }?.toLong() ?: return null
+        val token = obj.optString("token")?.takeIf { it.isNotEmpty() }
+        val uid = obj.optDouble("uid")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong() ?: 0L
+        val buvid = obj.optString("buvid")?.takeIf { it.isNotEmpty() }
+        val hosts = (obj["hostList"] as? JsonArray)?.mapNotNull { hEl ->
+            val hObj = hEl as? JsonObject ?: return@mapNotNull null
+            val rawHost = hObj.optString("host")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val port = hObj.optInt("wssPort")?.takeIf { it in 1..65535 } ?: 443
+            val bracketed = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+            validateLiveDanmakuHost("https://$bracketed:$port/sub", provider)
+            LiveDanmakuHost(host = rawHost, wssPort = port)
+        } ?: emptyList()
+        return LiveDanmakuConfig(
+            provider = provider,
+            roomId = roomId,
+            token = token,
+            hostList = hosts,
+            uid = uid,
+            buvid = buvid,
+        )
     }
 
     fun mapFilters(element: JsonElement): FiltersSpec {
@@ -323,13 +415,57 @@ class PluginProtocolMapper(
         val sorts = (obj["sorts"] as JsonArray).map { mapOption(it as JsonObject) }
         val groups = (obj["filters"] as JsonArray).map { gEl ->
             val g = gEl as JsonObject
+            val kind = FilterGroupKind.fromWire(g.optString("kind")) ?: FilterGroupKind.SELECT
+            val sections = (g["sections"] as? JsonArray)?.mapNotNull { sEl ->
+                val s = sEl as? JsonObject ?: return@mapNotNull null
+                val secId = s.optString("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val secLabel = s.optString("label")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val secOpts = (s["options"] as? JsonArray)?.map { mapOption(it as JsonObject) } ?: emptyList()
+                FilterSection(id = secId, label = secLabel, options = secOpts)
+            } ?: emptyList()
+            val pairedToggle = (g["pairedToggle"] as? JsonObject)?.let { pt ->
+                val ptKey = pt.optString("key")?.takeIf { it.isNotEmpty() }
+                val ptLabel = pt.optString("label")?.takeIf { it.isNotEmpty() }
+                if (ptKey != null && ptLabel != null) {
+                    PairedToggle(
+                        key = ptKey,
+                        label = ptLabel,
+                        hint = pt.optString("hint")?.takeIf { it.isNotBlank() },
+                        onValue = pt.optString("onValue")?.takeIf { it.isNotEmpty() } ?: "on",
+                        defaultOn = pt.optBoolean("defaultOn") ?: false,
+                    )
+                } else {
+                    null
+                }
+            }
+            val yearRange = (g["yearRange"] as? JsonObject)?.let { yr ->
+                val minY = yr.optInt("min")?.takeIf { it in 1800..3000 }
+                val maxY = yr.optInt("max")?.takeIf { it in 1800..3000 }
+                if (minY != null && maxY != null && minY <= maxY) YearRange(minY, maxY) else null
+            }
             FilterGroup(
                 key = (g["key"] as JsonPrimitive).content,
                 label = (g["label"] as JsonPrimitive).content,
                 options = (g["options"] as JsonArray).map { mapOption(it as JsonObject) },
+                kind = kind,
+                searchable = g.optBoolean("searchable") ?: false,
+                sections = sections,
+                pairedToggle = pairedToggle,
+                yearRange = yearRange,
+                allowMonth = g.optBoolean("allowMonth") ?: true,
+                defaultValue = mapFilterSelection(g["defaultValue"], expectedMulti = kind == FilterGroupKind.MULTI),
+                onValue = g.optString("onValue")?.takeIf { it.isNotEmpty() } ?: "true",
             )
         }
-        return FiltersSpec(sorts = sorts, filters = groups)
+        return FiltersSpec(
+            sorts = sorts,
+            filters = groups,
+            defaultSort = obj.optString("defaultSort")?.takeIf { it.isNotEmpty() },
+            supportsSearchWithFilters = obj.optBoolean("supportsSearchWithFilters") ?: false,
+            supportsBrowseQuery = obj.optBoolean("supportsBrowseQuery") ?: false,
+            supportsHideWatched = obj.optBoolean("supportsHideWatched") ?: true,
+            presetFilters = mapFilterSelectionMap(obj["presetFilters"] as? JsonObject),
+        )
     }
 
     fun mapDanmaku(element: JsonElement): List<DanmakuItem> {
@@ -676,6 +812,8 @@ class PluginProtocolMapper(
         val progressMs = obj.optDouble("progressMs")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong()
         val index = obj.optInt("index")?.takeIf { it >= 0 }
         val childCount = obj.optInt("childCount")?.takeIf { it >= 0 }
+        val sizeBytes = obj.optDouble("sizeBytes")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong()
+        val modifiedAtMs = obj.optDouble("modifiedAtMs")?.takeIf { it.isFinite() && it >= 0.0 }?.toLong()
 
         return Item(
             id = (obj["id"] as JsonPrimitive).content,
@@ -709,18 +847,31 @@ class PluginProtocolMapper(
                     role = p.optString("role"),
                     image = p["image"]?.let(::mapImage),
                     id = p.optString("id"),
+                    action = (p["action"] as? JsonObject)?.let(::mapScopedActionOrNull),
                 )
             } ?: emptyList(),
             genres = (obj["genres"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString && p.content.isNotEmpty() }?.content }
                 ?: emptyList(),
+            tags = (obj["tags"] as? JsonArray)?.mapNotNull { tEl ->
+                val t = tEl as? JsonObject ?: return@mapNotNull null
+                val label = t.optString("label")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                ActionChip(
+                    label = label,
+                    value = t.optString("value")?.takeIf { it.isNotEmpty() },
+                    action = (t["action"] as? JsonObject)?.let(::mapScopedActionOrNull),
+                )
+            } ?: emptyList(),
             extra = (obj["extra"] as? JsonArray)?.map { eEl ->
                 val e = eEl as JsonObject
                 ExtraField(
                     label = (e["label"] as JsonPrimitive).content,
                     value = (e["value"] as JsonPrimitive).content,
+                    action = (e["action"] as? JsonObject)?.let(::mapScopedActionOrNull),
                 )
             } ?: emptyList(),
+            sizeBytes = sizeBytes,
+            modifiedAtMs = modifiedAtMs,
         )
     }
 
@@ -818,7 +969,52 @@ class PluginProtocolMapper(
     private fun mapOption(obj: JsonObject): FilterOption = FilterOption(
         value = (obj["value"] as JsonPrimitive).content,
         label = (obj["label"] as JsonPrimitive).content,
+        count = obj.optInt("count")?.takeIf { it >= 0 },
     )
+
+    private fun mapScopedActionOrNull(obj: JsonObject): ScopedBrowseOrSearchAction? {
+        val kind = ScopedActionKind.fromWire(obj.optString("kind")) ?: return null
+        return ScopedBrowseOrSearchAction(
+            kind = kind,
+            categoryId = obj.optString("categoryId"),
+            title = obj.optString("title")?.takeIf { it.isNotBlank() },
+            query = obj.optString("query")?.takeIf { it.isNotBlank() },
+            sort = obj.optString("sort")?.takeIf { it.isNotEmpty() },
+            filters = mapFilterSelectionMap(obj["filters"] as? JsonObject),
+        )
+    }
+
+    private fun mapFilterSelection(el: JsonElement?, expectedMulti: Boolean? = null): FilterSelection? {
+        if (el == null || el is JsonNull) return null
+        return when (el) {
+            is JsonPrimitive -> {
+                if (!el.isString || el.content.isEmpty()) return null
+                if (expectedMulti == true) FilterSelection.Multi(listOf(el.content))
+                else FilterSelection.Single(el.content)
+            }
+            is JsonArray -> {
+                val values = el.mapNotNull { item ->
+                    (item as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotEmpty() }?.content
+                }.distinct()
+                if (values.isEmpty()) return null
+                if (expectedMulti == false) return null
+                FilterSelection.Multi(values)
+            }
+            else -> null
+        }
+    }
+
+    private fun mapFilterSelectionMap(obj: JsonObject?): Map<String, FilterSelection> {
+        if (obj == null || obj.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, FilterSelection>(obj.size)
+        for ((rawKey, el) in obj) {
+            val key = rawKey.trim()
+            if (key.isEmpty()) continue
+            val mapped = mapFilterSelection(el, expectedMulti = null) ?: continue
+            out[key] = mapped
+        }
+        return out
+    }
 
     private fun mapHeaders(obj: JsonObject?): Map<String, String> {
         if (obj == null) return emptyMap()
@@ -908,13 +1104,27 @@ class PluginProtocolMapper(
         else -> null
     }
 
-    private fun mapStereo(raw: String?): StereoHint = when (raw) {
+    private fun mapStereo(raw: String?): StereoHint = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "2d", "mono" -> StereoHint.MONO
         "sbs" -> StereoHint.SBS
         "ou" -> StereoHint.OU
         "mvhevc" -> StereoHint.MVHEVC
         "180" -> StereoHint.VR180
         "360" -> StereoHint.VR360
         else -> StereoHint.MONO
+    }
+
+    private fun validateLiveDanmakuHost(url: String, provider: String) {
+        try {
+            networkPolicy.validateLiveDanmakuHostPrecheck(url, provider)
+        } catch (e: NetworkPolicyException) {
+            logger?.error("Rejected liveDanmaku host by security policy: ${e.message}")
+            throw PluginErrorMapper.toException(
+                PluginErrorPayload(PluginErrorCode.FORBIDDEN, e.message),
+                context = androidContext,
+                cause = e,
+            )
+        }
     }
 
     private fun validateResourceUrl(url: String) {
@@ -973,6 +1183,7 @@ class PluginProtocolMapper(
 
     companion object {
         const val MAX_DANMAKU_PER_WINDOW = 2_000
+        const val MAX_PLAYBACK_CHAPTERS = 500
         const val MAX_META_CANDIDATES = 10
         const val MAX_META_TITLE_LEN = 256
         const val MAX_META_OVERVIEW_LEN = 8_000

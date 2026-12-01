@@ -85,7 +85,8 @@ class NetworkPolicy(
             throw NetworkPolicyException("主机不在插件声明的访问白名单内：$host")
         }
 
-        val isPrivateOrLan = addresses.any { isPrivateAddress(it) } || isLocalDomain(host)
+        val isFakeIpProxy = isTransparentProxyFakeIpResolution(url, host, addresses)
+        val isPrivateOrLan = (!isFakeIpProxy && addresses.any { isPrivateAddress(it) }) || isLocalDomain(host)
         if (isPrivateOrLan && !permissions.lan) {
             throw NetworkPolicyException("插件未声明局域网权限，禁止访问私有地址：$host")
         }
@@ -132,7 +133,8 @@ class NetworkPolicy(
         val inHosts = matchesWhitelist(host, normalizedHosts)
         val inUserHosts = permissions.userHosts && isUserConfiguredHost(host, addresses)
         val inDeclaredScope = inHosts || inUserHosts
-        val isPrivateOrLan = addresses.any { isPrivateAddress(it) } || isLocalDomain(host)
+        val isFakeIpProxy = isTransparentProxyFakeIpResolution(url, host, addresses)
+        val isPrivateOrLan = (!isFakeIpProxy && addresses.any { isPrivateAddress(it) }) || isLocalDomain(host)
 
         if (isPrivateOrLan) {
             if (!permissions.lan || !inDeclaredScope) {
@@ -200,6 +202,54 @@ class NetworkPolicy(
             }
         }
         return url
+    }
+
+    /**
+     * Strict precheck for `PlaybackInfo.liveDanmaku.hostList` entries before opening a
+     * host WebSocket carrying session auth tokens.
+     *
+     * Enforces:
+     * - `https://` scheme (mapped from `wss://`)
+     * - Public-only host (rejects forbidden names, loopback, link-local, private/LAN, `.local`)
+     * - Host MUST match either the plugin's declared `manifest.permissions.hosts` OR,
+     *   when `provider == "bilibili"` and the plugin already declared a `bilibili.com` host,
+     *   Bilibili's pinned official live-comet domains (`chat.bilibili.com`, `*.chat.bilibili.com`,
+     *   `*.live.bilibili.com`). Arbitrary undeclared third-party hosts are unconditionally rejected.
+     */
+    fun validateLiveDanmakuHostPrecheck(rawUrl: String, provider: String = ""): HttpUrl {
+        val url = parseAndCheckScheme(rawUrl, previousScheme = null)
+        if (url.scheme != "https") {
+            throw NetworkPolicyException("直播弹幕连接仅允许使用 WSS/HTTPS：$rawUrl")
+        }
+        val host = canonicalizeHost(url.host)
+        rejectForbiddenHostName(host)
+
+        val parsedIp = parseAnyIpLiteral(host)
+        if (parsedIp != null) {
+            checkNoAlwaysBlockedAddresses(host, listOf(parsedIp))
+            if (isPrivateAddress(parsedIp)) {
+                throw NetworkPolicyException("直播弹幕禁止连接私有/局域网地址：$host")
+            }
+        } else if (isLocalDomain(host)) {
+            throw NetworkPolicyException("直播弹幕禁止连接局域网域名：$host")
+        }
+
+        val inDeclaredHosts = matchesWhitelist(host, normalizedHosts)
+        val inPinnedBili = provider.equals("bilibili", ignoreCase = true) &&
+            hasDeclaredDomainSuffix("bilibili.com") &&
+            matchesWhitelist(host, BILIBILI_LIVE_WS_HOSTS)
+        if (!inDeclaredHosts && !inPinnedBili) {
+            throw NetworkPolicyException("直播弹幕主机不在插件声明的白名单或受信任直播域内：$host")
+        }
+        return url
+    }
+
+    private fun hasDeclaredDomainSuffix(domain: String): Boolean {
+        val suffix = ".$domain"
+        return normalizedHosts.any { pat ->
+            val clean = pat.removePrefix("*.")
+            clean == domain || clean.endsWith(suffix)
+        }
     }
 
     /**
@@ -373,6 +423,11 @@ class NetworkPolicy(
     }
 
     companion object {
+        private val BILIBILI_LIVE_WS_HOSTS = listOf(
+            "chat.bilibili.com",
+            "*.chat.bilibili.com",
+            "*.live.bilibili.com",
+        )
         /**
          * Public-only policy for repository index and `.d3plugin` package
          * downloads (§11.4): HTTPS required, no private/loopback/reserved IPs.
@@ -656,6 +711,45 @@ class NetworkPolicy(
                 return isAlwaysBlockedIpv6(bytes)
             }
             return true
+        }
+
+        /**
+         * Returns true when a public multi-label domain (over TLS: HTTPS/WSS) resolves
+         * exclusively to RFC 2544 benchmarking addresses (`198.18.0.0/15`), which transparent
+         * proxy routers (Clash/Mihomo/Sing-box Fake-IP) use as synthetic DNS placeholders.
+         *
+         * Never matches IP literals, single-label/local domains, mixed DNS responses,
+         * RFC 1918 LAN ranges, loopback, link-local, IPv4-mapped IPv6, or reserved addresses.
+         */
+        fun isTransparentProxyFakeIpHostResolution(
+            canonicalHost: String,
+            addresses: List<InetAddress>,
+        ): Boolean {
+            if (parseAnyIpLiteral(canonicalHost) != null) return false
+            if (isForbiddenHostName(canonicalHost) || isLocalDomain(canonicalHost)) return false
+            if (!canonicalHost.contains('.')) return false
+            if (addresses.isEmpty()) return false
+            return addresses.all { isFakeIpBenchAddress(it) }
+        }
+
+        /**
+         * HTTPS-gated variant of [isTransparentProxyFakeIpHostResolution] for HTTP(S) URLs.
+         */
+        fun isTransparentProxyFakeIpResolution(
+            url: HttpUrl,
+            canonicalHost: String,
+            addresses: List<InetAddress>,
+        ): Boolean {
+            if (url.scheme != "https") return false
+            return isTransparentProxyFakeIpHostResolution(canonicalHost, addresses)
+        }
+
+        private fun isFakeIpBenchAddress(addr: InetAddress): Boolean {
+            val b = addr.address
+            if (b.size != 4) return false
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            return b0 == 198 && (b1 == 18 || b1 == 19)
         }
 
         /**

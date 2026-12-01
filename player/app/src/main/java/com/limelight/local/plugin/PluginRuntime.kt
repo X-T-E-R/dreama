@@ -74,6 +74,14 @@ data class DeviceInfo(
     }
 
     companion object {
+        /**
+         * Enables `device.hdr = true` on API 31+ headsets (e.g. Quest 3S Horizon OS) where
+         * MediaCodec `KEY_COLOR_TRANSFER_REQUEST` / GLES3 ingestion HDR->SDR tone mapping is
+         * supported and a 10-bit HDR decoder (HEVC Main10 or AV1 Main10) is present.
+         */
+        internal fun supportsHdrTransfer(sdkInt: Int, hasHdr10Decoder: Boolean): Boolean =
+            sdkInt >= Build.VERSION_CODES.S && hasHdr10Decoder
+
         fun detect(appVersion: String): DeviceInfo {
             val locale = Locale.getDefault().toLanguageTag().ifBlank { "zh-CN" }
             val model = try {
@@ -81,8 +89,13 @@ data class DeviceInfo(
             } catch (_: Throwable) {
                 "Android"
             }
+            val sdkInt = try {
+                Build.VERSION.SDK_INT
+            } catch (_: Throwable) {
+                0
+            }
             val detectedCodecs = LinkedHashSet<String>()
-            var hdr = false
+            var hasHdr10Decoder = false
             try {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
                 for (info in list.codecInfos) {
@@ -99,10 +112,23 @@ data class DeviceInfo(
                                             pl.profile == android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
                                     }
                                 ) {
-                                    hdr = true
+                                    hasHdr10Decoder = true
                                 }
                             }
-                            "video/av01" -> detectedCodecs += "av1"
+                            "video/av01" -> {
+                                detectedCodecs += "av1"
+                                if (sdkInt >= Build.VERSION_CODES.Q) {
+                                    val caps = info.getCapabilitiesForType(type)
+                                    if (caps.profileLevels.any { pl ->
+                                            pl.profile == android.media.MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
+                                                pl.profile == android.media.MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10 ||
+                                                pl.profile == android.media.MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
+                                        }
+                                    ) {
+                                        hasHdr10Decoder = true
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -113,6 +139,7 @@ data class DeviceInfo(
             if (detectedCodecs.isEmpty()) {
                 detectedCodecs += "avc"
             }
+            val hdr = supportsHdrTransfer(sdkInt, hasHdr10Decoder)
             return DeviceInfo(
                 appVersion = appVersion,
                 locale = locale,
@@ -1288,6 +1315,17 @@ class PluginRuntime(
                 Unit
             }
 
+            @OptIn(ExperimentalUnsignedTypes::class)
+            fun extractBinaryArg(arg: Any?): ByteArray = when (arg) {
+                is ByteArray -> arg
+                is UByteArray -> arg.asByteArray()
+                is String -> PluginCrypto.base64Decode(arg)
+                null -> ByteArray(0)
+                else -> throw IllegalArgumentException(
+                    "Expected binary Uint8Array/ByteArray argument (got ${arg.javaClass.name})",
+                )
+            }
+
             // ctx.crypto
             safeFunction("cryptoHash") { args ->
                 val algo = args.getOrNull(1)?.toString() ?: ""
@@ -1298,6 +1336,27 @@ class PluginRuntime(
                     "sha256" -> PluginCrypto.sha256(data)
                     else -> throw IllegalArgumentException("Unsupported hash: $algo")
                 }
+            }
+            safeFunction("cryptoMd5Bytes") { args ->
+                PluginCrypto.md5Bytes(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("cryptoSha256Base64") { args ->
+                PluginCrypto.sha256Base64(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("cryptoInflateRaw") { args ->
+                PluginCrypto.inflateRaw(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("cryptoInflateZlib") { args ->
+                PluginCrypto.inflateZlib(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("cryptoGunzip") { args ->
+                PluginCrypto.gunzip(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("protobufDecode") { args ->
+                PluginProtobuf.decodeToWireJson(extractBinaryArg(args.getOrNull(1)))
+            }
+            safeFunction("protobufDecodeBiliDmSeg") { args ->
+                PluginProtobuf.decodeBiliDmSegToJson(extractBinaryArg(args.getOrNull(1)))
             }
             safeFunction("cryptoHmac") { args ->
                 val algo = args.getOrNull(1)?.toString() ?: "sha256"

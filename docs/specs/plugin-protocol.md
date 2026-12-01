@@ -92,9 +92,74 @@ interface Item {
   seasons?: Item[]           // series 的详情
   episodes?: Item[]          // season 的详情；视频网站的「分P / 选集」也用它
   related?: Item[]
-  people?: { name: string, role?: string, image?: Image, id?: string }[]
+  people?: { name: string, role?: string, image?: Image, id?: string, action?: ScopedAction }[]
   genres?: string[]
-  extra?: { label: string, value: string }[]   // 详情页的附加信息行
+  tags?: ActionChip[]                          // v1.1：带显式跳转动作/键值的可点标签芯片
+  extra?: { label: string, value: string, action?: ScopedAction }[]   // 详情页的附加信息行
+  sizeBytes?: number                           // v1.1：文件字节数（供目录排序透传）
+  modifiedAtMs?: number                        // v1.1：修改时间 epoch ms（供目录排序透传）
+}
+
+type FilterValue = string | string[]
+type FilterGroupKind = 'select' | 'multi' | 'toggle' | 'year_month'
+
+interface ScopedAction {
+  kind: 'browse' | 'search'
+  categoryId?: string
+  title?: string
+  query?: string
+  sort?: string
+  filters?: Record<string, FilterValue>
+}
+
+interface ActionChip {
+  label: string
+  value?: string
+  action?: ScopedAction
+}
+
+interface FilterOption {
+  value: string
+  label: string
+  count?: number
+}
+
+interface FilterSection {
+  id: string
+  label: string
+  options: FilterOption[]
+}
+
+interface PairedToggle {
+  key: string
+  label: string
+  hint?: string
+  onValue?: string           // 默认 'on'
+  defaultOn?: boolean
+}
+
+interface FilterGroup {
+  key: string
+  label: string
+  options: FilterOption[]
+  kind?: FilterGroupKind     // 默认 'select'（单一基数标识）
+  searchable?: boolean
+  sections?: FilterSection[]
+  pairedToggle?: PairedToggle
+  yearRange?: { min: number, max: number }
+  allowMonth?: boolean       // 默认 true
+  defaultValue?: FilterValue
+  onValue?: string           // kind='toggle' 开启值，默认 'true'
+}
+
+interface FiltersResult {
+  sorts: FilterOption[]
+  filters: FilterGroup[]
+  defaultSort?: string
+  supportsSearchWithFilters?: boolean
+  supportsBrowseQuery?: boolean
+  supportsHideWatched?: boolean   // 默认 true
+  presetFilters?: Record<string, FilterValue>
 }
 
 type Image = string | { url: string, headers?: Record<string,string>, blurhash?: string }
@@ -176,18 +241,18 @@ interface MetaDetail extends MetaCandidate {
 | 函数 | 说明 |
 |---|---|
 | `home(ctx): Shelf[]` | 首页分区。未登录时可以返回公开内容，也可以抛 `NeedsAuth` |
-| `browse(ctx, { categoryId, cursor?, sort?, filters? }): Page<Item>` | 一个分类或文件夹里的条目。`categoryId` 为空串表示来源的根目录 |
+| `browse(ctx, { categoryId, cursor?, sort?, filters?, query? }): Page<Item>` | 一个分类或文件夹里的条目。`categoryId` 为空串表示来源的根目录；`query` 仅在 `FiltersResult.supportsBrowseQuery` 为 `true` 时用于分类/目录内筛选 |
 | `detail(ctx, { itemId }): Item` | 详情。series 带 `seasons`，season 带 `episodes` |
 | `playback(ctx, { itemId, quality?, audio? }): PlaybackInfo` | 播放地址。用户切换清晰度时带着 `quality` 再调一次 |
 
 ### 4.2 可选（在 `capabilities` 里声明）
 | 能力 | 函数 |
 |---|---|
-| `search` | `search(ctx, { query, cursor?, kind? }): Page<Item>`；`suggest(ctx, { query }): string[]`（可选） |
+| `search` | `search(ctx, { query, cursor?, kind?, sort?, filters? }): Page<Item>`；`suggest(ctx, { query }): string[]`（可选）；`sort`/`filters` 仅在 `FiltersResult.supportsSearchWithFilters` 为 `true` 时随非空 `query` 透传 |
 | `progress` | `reportProgress(ctx, { itemId, positionMs, durationMs, event: 'start'|'pause'|'progress'|'stop'|'finish', session? })`；播放中约每 10 秒一次 |
 | `favorites` | `setFavorite(ctx, { itemId, favorite })` |
 | `played` | `setPlayed(ctx, { itemId, played })` |
-| `filters` | `filters(ctx, { categoryId }): { sorts: Option[], filters: { key, label, options: Option[] }[] }` |
+| `filters` | `filters(ctx, { categoryId }): FiltersResult`（返回 `sorts`、`filters` 及 v1.1 可选扩展字段） |
 | `subtitles` | 只表示 `PlaybackInfo.subtitles` 会给出外挂字幕 |
 | `danmaku` | `danmaku(ctx, { itemId, fromMs, toMs }): { timeMs, text, color?, mode?: 'scroll'|'top'|'bottom' }[]`，App 按时间段分批取 |
 | `live` | 表示会出现 `kind: 'live'` 的条目 |
@@ -284,7 +349,11 @@ WebSocket 与直播弹幕推送、下载到本地、插件间共享的刮削器�
 ### 11.2 数据
 - 可选字段的值为 `null` 等同于没写。枚举出现宿主不认识的值时：`kind` 不认识的条目被丢弃，其余枚举回落到默认值；任何情况下都不得因此让整次结果失败。数值字段超出合理范围时忽略该字段。Schema 只对必需字段和类型从严。
 - `manifest.author` 可选。
-- `Option = { value: string, label: string }`；`browse` 的 `sort` 是某个 `sorts[].value`，`filters` 是 `{ [key]: value }`。
+- `Option = { value: string, label: string, count?: number }`；`browse` 与 `search` 的 `sort` 是某个 `sorts[].value`。`filters` 按当前 `FiltersResult` 严格定型序列化：仅当该 `key` 在当前分类 `FiltersResult.filters` 中声明为 `kind === 'multi'` 时发送非空字符串数组 `string[]`；所有 `select`/`toggle`/`year_month`、`pairedToggle` 及未声明键一律发送非空 `string`，未选键完全省略。
+- **v1.1 筛选与联查能力边界**：
+  - `FilterGroup.kind` 是唯一的基数与控件形态标识（`'select' | 'multi' | 'toggle' | 'year_month'`，缺省 `'select'`）。`year_month` 选快捷区间时传 `option.value`，选精确年传 `"YYYY"`，选精确年月传 `"YYYY-MM"`。
+  - `supportsBrowseQuery` 与 `supportsSearchWithFilters` 分别声明分类内过滤与带筛选全站搜索，互不隐含；空或纯空白 `search` 仍须返回 `{ items: [], next: null }`。
+  - 详情页芯片（`Item.tags`、`Person.action`、`ExtraField.action`）由插件显式给出带作用域的 `ScopedAction`，宿主不在缺少动作时按名称前缀猜测远端 ID。
 - `PlaybackInfo` 增加 `durationMs?`（`dash` 模式必须给）。`expiresAt` 是 epoch 毫秒；宿主在过期前 60 秒重新取，离过期不足 60 秒的地址取到后直接用、不循环重取。
 - `PlaybackInfo.title?` 可选；没有时宿主用条目标题。
 - 字幕的 `headers` 叠加在 `PlaybackInfo.headers` 之上（同名覆盖）。

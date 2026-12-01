@@ -317,7 +317,7 @@ class PluginSearchableSource(
     override val displayName: String get() = plugin.source.name
     override val sourceKind: SourceKind get() = plugin.source.kind
     override val supportsSuggest: Boolean get() = !plugin.isSuggestKnownUnsupported
-    override val supportsFilters: Boolean get() = (plugin as? com.limelight.local.media.QueryableMediaSource)?.supportsFilters == true
+    override val supportsFilters: Boolean get() = plugin.supportsFilters
     override val isWarmedUp: Boolean get() = plugin.isRuntimeInitialized
     override val isClosed: Boolean get() = plugin.isClosed
     override val mediaSource: MediaSource get() = plugin
@@ -333,12 +333,13 @@ class PluginSearchableSource(
         query = query,
         cursor = cursor,
         kind = kind,
+        sort = sort,
+        filters = filters,
+        filtersSpec = filtersSpec,
     )
 
     override suspend fun filtersForSearch(): FiltersSpec? =
-        (plugin as? com.limelight.local.media.QueryableMediaSource)
-            ?.takeIf { it.supportsFilters }
-            ?.filtersForCategory(MediaSource.ROOT)
+        if (plugin.supportsFilters) plugin.filters(MediaSource.ROOT) else null
 
     override suspend fun suggest(query: String): List<String> =
         if (plugin.isSuggestKnownUnsupported) emptyList() else plugin.suggest(query)

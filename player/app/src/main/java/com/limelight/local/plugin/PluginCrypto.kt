@@ -1,5 +1,8 @@
 package com.limelight.local.plugin
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -7,6 +10,9 @@ import java.security.spec.MGF1ParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import java.util.Locale
+import java.util.zip.DataFormatException
+import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
@@ -14,19 +20,158 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
+import okio.ByteString.Companion.toByteString
+
+/**
+ * Thrown when decompressed plugin output exceeds [PluginCrypto.MAX_DECOMPRESSED_BYTES] (8 MB)
+ * so zip bombs cannot OOM the 64 MB QuickJS runtime.
+ */
+class DecompressionLimitException(message: String) : IllegalArgumentException(message)
 
 /**
  * Implements `ctx.crypto` (protocol §5):
- * md5, sha1, sha256, hmac, aes (CBC/GCM), rsa (public-key encrypt),
- * randomBytes, base64, hex.
+ * md5, md5Bytes, sha1, sha256, sha256Base64, hmac, aes (CBC/GCM), rsa (public-key encrypt),
+ * inflateRaw, inflateZlib, gunzip, randomBytes, base64, hex.
  */
 object PluginCrypto {
     private val secureRandom = SecureRandom()
     private const val MAX_RANDOM_BYTES = 65_536
+    const val MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024
+    const val MAX_COMPRESSED_INPUT_BYTES = 8 * 1024 * 1024
+    private const val INFLATE_CHUNK_BYTES = 8_192
 
     fun md5(data: ByteArray): String = digest("MD5", data)
+    fun md5Bytes(data: ByteArray): String = digest("MD5", data)
     fun sha1(data: ByteArray): String = digest("SHA-1", data)
     fun sha256(data: ByteArray): String = digest("SHA-256", data)
+    fun sha256Base64(data: ByteArray): String =
+        Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(data))
+
+    /**
+     * Decompresses raw DEFLATE (`nowrap = true`) with a strict [maxOutputBytes] ceiling (default 8 MB).
+     * Falls back to zlib-wrapped DEFLATE (`nowrap = false`) only when raw DEFLATE fails with a format
+     * error AND the input begins with a valid RFC 1950 zlib header (never on size-limit errors).
+     */
+    fun inflateRaw(
+        data: ByteArray,
+        maxOutputBytes: Int = MAX_DECOMPRESSED_BYTES,
+    ): ByteArray {
+        validateDecompressInputs(data, maxOutputBytes)
+        return try {
+            inflateWithInflater(data, nowrap = true, maxOutputBytes = maxOutputBytes)
+        } catch (limit: DecompressionLimitException) {
+            throw limit
+        } catch (rawErr: IllegalArgumentException) {
+            if (looksLikeZlibHeader(data)) {
+                inflateWithInflater(data, nowrap = false, maxOutputBytes = maxOutputBytes)
+            } else {
+                throw rawErr
+            }
+        }
+    }
+
+    /**
+     * Decompresses zlib-wrapped DEFLATE (`nowrap = false`, RFC 1950) with a strict [maxOutputBytes] ceiling.
+     */
+    fun inflateZlib(
+        data: ByteArray,
+        maxOutputBytes: Int = MAX_DECOMPRESSED_BYTES,
+    ): ByteArray {
+        validateDecompressInputs(data, maxOutputBytes)
+        return inflateWithInflater(data, nowrap = false, maxOutputBytes = maxOutputBytes)
+    }
+
+    /**
+     * Decompresses a GZIP stream (RFC 1952) with a strict [maxOutputBytes] ceiling (default 8 MB).
+     */
+    fun gunzip(
+        data: ByteArray,
+        maxOutputBytes: Int = MAX_DECOMPRESSED_BYTES,
+    ): ByteArray {
+        validateDecompressInputs(data, maxOutputBytes)
+        val out = ByteArrayOutputStream(minOf(data.size * 2, 65_536))
+        val buf = ByteArray(INFLATE_CHUNK_BYTES)
+        var total = 0L
+        try {
+            GZIPInputStream(ByteArrayInputStream(data), INFLATE_CHUNK_BYTES).use { gis ->
+                while (true) {
+                    val read = gis.read(buf)
+                    if (read < 0) break
+                    total += read
+                    if (total > maxOutputBytes) {
+                        throw DecompressionLimitException(
+                            "Decompressed GZIP payload exceeds ${maxOutputBytes / (1024 * 1024)} MB limit",
+                        )
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+        } catch (limit: DecompressionLimitException) {
+            throw limit
+        } catch (e: IOException) {
+            throw IllegalArgumentException("Invalid GZIP stream: ${e.message}", e)
+        }
+        return out.toByteArray()
+    }
+
+    private fun validateDecompressInputs(data: ByteArray, maxOutputBytes: Int) {
+        require(maxOutputBytes in 1..MAX_DECOMPRESSED_BYTES) {
+            "maxOutputBytes must be in 1..$MAX_DECOMPRESSED_BYTES"
+        }
+        require(data.isNotEmpty()) { "Compressed input must not be empty" }
+        require(data.size <= MAX_COMPRESSED_INPUT_BYTES) {
+            "Compressed input exceeds ${MAX_COMPRESSED_INPUT_BYTES / (1024 * 1024)} MB limit"
+        }
+    }
+
+    private fun inflateWithInflater(
+        data: ByteArray,
+        nowrap: Boolean,
+        maxOutputBytes: Int,
+    ): ByteArray {
+        val inflater = Inflater(nowrap)
+        val out = ByteArrayOutputStream(minOf(data.size * 2, 65_536))
+        val buf = ByteArray(INFLATE_CHUNK_BYTES)
+        var total = 0L
+        try {
+            inflater.setInput(data)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buf)
+                if (count > 0) {
+                    total += count
+                    if (total > maxOutputBytes) {
+                        throw DecompressionLimitException(
+                            "Decompressed DEFLATE payload exceeds ${maxOutputBytes / (1024 * 1024)} MB limit",
+                        )
+                    }
+                    out.write(buf, 0, count)
+                } else if (inflater.needsDictionary()) {
+                    throw IllegalArgumentException("Preset dictionary DEFLATE streams are not supported")
+                } else if (inflater.needsInput()) {
+                    break
+                }
+            }
+            if (!inflater.finished()) {
+                throw IllegalArgumentException("Invalid or truncated DEFLATE stream")
+            }
+            return out.toByteArray()
+        } catch (limit: DecompressionLimitException) {
+            throw limit
+        } catch (e: DataFormatException) {
+            throw IllegalArgumentException("Invalid DEFLATE stream: ${e.message}", e)
+        } finally {
+            inflater.end()
+        }
+    }
+
+    internal fun looksLikeZlibHeader(data: ByteArray): Boolean {
+        if (data.size < 2) return false
+        val cmf = data[0].toInt() and 0xFF
+        val flg = data[1].toInt() and 0xFF
+        val cm = cmf and 0x0F
+        val cinfo = cmf ushr 4
+        return cm == 8 && cinfo <= 7 && (((cmf shl 8) or flg) % 31 == 0)
+    }
 
     fun hmac(algorithm: String, key: ByteArray, data: ByteArray): String {
         val jcaAlgo = when (algorithm.lowercase(Locale.ROOT).replace("-", "")) {
@@ -149,15 +294,7 @@ object PluginCrypto {
         return Base64.getDecoder().decode(padded)
     }
 
-    fun hexEncode(data: ByteArray): String {
-        val out = StringBuilder(data.size * 2)
-        for (b in data) {
-            val v = b.toInt() and 0xFF
-            out.append(HEX_CHARS[v ushr 4])
-            out.append(HEX_CHARS[v and 0x0F])
-        }
-        return out.toString()
-    }
+    fun hexEncode(data: ByteArray): String = data.toByteString().hex()
 
     fun hexDecode(hex: String): ByteArray {
         val cleaned = hex.trim()
@@ -174,6 +311,4 @@ object PluginCrypto {
 
     private fun digest(algo: String, data: ByteArray): String =
         hexEncode(MessageDigest.getInstance(algo).digest(data))
-
-    private const val HEX_CHARS = "0123456789abcdef"
 }

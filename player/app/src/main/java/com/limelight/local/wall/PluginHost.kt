@@ -94,6 +94,15 @@ object BuiltInPluginInstaller {
     const val ASSETS_DIR = "builtin-plugins"
     const val SOURCE_PREFIX = "builtin:"
 
+    /**
+     * First-party bundled plugins that may also have been installed previously from an external
+     * non-builtin origin (manual file or release URL). When a newer or corrupted copy is present
+     * from a non-dev external origin, migrate its package files and origin in place via
+     * [repairOrRefreshBuiltInInPlace] so existing instances, encrypted
+     * [com.limelight.local.plugin.InstanceStorage] credentials, and cookies are preserved intact.
+     */
+    private val SEAMLESS_BUILTIN_MIGRATION_IDS = setOf("dev.depth3d.bilibili")
+
     fun sourceUrlFor(pluginId: String): String = "$SOURCE_PREFIX$pluginId"
 
     fun sourceOriginFor(pluginId: String): String =
@@ -107,6 +116,7 @@ object BuiltInPluginInstaller {
         packageManager: PluginPackageManager,
         store: PluginStore,
         zipBlobs: List<ByteArray>,
+        seamlessMigrationIds: Set<String> = SEAMLESS_BUILTIN_MIGRATION_IDS,
     ): BuiltInSyncReport {
         val installed = ArrayList<String>()
         val upgraded = ArrayList<String>()
@@ -130,10 +140,47 @@ object BuiltInPluginInstaller {
                         installed += manifest.id
                     }
                     existing.sourceOrigin != expectedOrigin -> {
-                        LimeLog.warning(
-                            "depth3d: skipping built-in plugin ${manifest.id}; installed from non-builtin origin ${existing.sourceOrigin}",
-                        )
-                        skippedDifferentSource += manifest.id
+                        if (manifest.id in seamlessMigrationIds &&
+                            !PluginPackageManager.isDevOrigin(existing.sourceOrigin)
+                        ) {
+                            val oldVer = SemVer.parse(existing.version)
+                            val newVer = SemVer.parse(manifest.version)
+                            val actualSha = PluginRepositoryClient.sha256Hex(bytes)
+                            val existingDir = File(existing.packagePath)
+                            val filesIntact = existingDir.isDirectory &&
+                                File(existingDir, "manifest.json").isFile &&
+                                File(existingDir, "main.js").isFile
+                            val isNewerOrEqual = oldVer == null || newVer == null || newVer >= oldVer
+                            val needsUpgradeOrRepair =
+                                !filesIntact ||
+                                    oldVer == null ||
+                                    (newVer != null && newVer > oldVer) ||
+                                    (newVer != null && newVer == oldVer && !actualSha.equals(existing.sha256, ignoreCase = true))
+                            if (isNewerOrEqual && needsUpgradeOrRepair) {
+                                LimeLog.info(
+                                    "depth3d: seamlessly migrating first-party plugin ${manifest.id} " +
+                                        "${existing.version} (${existing.sourceOrigin}) -> ${manifest.version} ($expectedOrigin) preserving storage & cookies",
+                                )
+                                repairOrRefreshBuiltInInPlace(
+                                    packageManager = packageManager,
+                                    store = store,
+                                    existing = existing,
+                                    archive = archive,
+                                    manifest = manifest,
+                                    actualSha = actualSha,
+                                    srcUrl = srcUrl,
+                                    expectedOrigin = expectedOrigin,
+                                )
+                                upgraded += manifest.id
+                            } else {
+                                skipped += manifest.id
+                            }
+                        } else {
+                            LimeLog.warning(
+                                "depth3d: skipping built-in plugin ${manifest.id}; installed from non-builtin origin ${existing.sourceOrigin}",
+                            )
+                            skippedDifferentSource += manifest.id
+                        }
                     }
                     else -> {
                         val oldVer = SemVer.parse(existing.version)
@@ -652,6 +699,12 @@ class PluginHost private constructor(
                     }
                     host.startBackgroundInit()
                 }
+            }
+        }
+
+        internal fun setInstanceForTesting(host: PluginHost?) {
+            synchronized(this) {
+                instance = host
             }
         }
 

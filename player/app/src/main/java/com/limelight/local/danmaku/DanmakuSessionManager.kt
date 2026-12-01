@@ -16,6 +16,7 @@ import com.limelight.local.PaletteEnvironment
 import com.limelight.local.PluginPlayerSession
 import com.limelight.local.StereoSourceFormat
 import com.limelight.local.plugin.DanmakuItem
+import com.limelight.local.plugin.LiveDanmakuConfig
 import com.limelight.local.stream.DepthStrength
 import java.io.Closeable
 import java.io.InputStream
@@ -23,6 +24,8 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToLong
 
 /** Opens a non-plugin local or WebDAV sidecar `.xml` stream (implemented in audited host layer). */
 fun interface SidecarXmlStreamOpener {
@@ -77,7 +80,6 @@ object DanmakuContextSync {
         palette.screenPitchDeg = screenPitchDeg
         palette.belowSubtitleReserveDeg = effReserve
         palette.nativeDanmakuLayout = nativeLayout
-        // A round 片源 is no stereo on the screen (and its danmaku are not shown)
         val stereoOn = palette.effectiveStrength != DepthStrength.OFF ||
             (fmt != StereoSourceFormat.AUTO && !fmt.isImmersive)
         val inRoom = g.environment == PaletteEnvironment.THEATER
@@ -263,18 +265,16 @@ class DanmakuSessionManager @JvmOverloads constructor(
     // Latest playback position & renderer published lock-free from main / render threads
     @Volatile private var rendererRef: XrRenderer? = null
     @Volatile private var latestMediaMs: Long = 0L
+    @Volatile private var latestPlaybackSpeed: Float = 1.0f
+    @Volatile private var btAudioLagMs: Long = 0L
     @Volatile private var latestContentPhiDeg: Float = 0.0f
     @Volatile private var hasActiveSource: Boolean = false
+    private val activeLiveSource = AtomicReference<BiliLiveDanmakuSource?>(null)
+    private val nextLiveItemId = AtomicLong(1_000_000_000L)
     private var requestedOutlineMode: Int = XrShared.DANMAKU_OUTLINE_NONE
     private var previewUntilWallMs: Long = 0L
     private var tabPreviewActive: Boolean = false
-
-    // With the picture round the viewer no danmaku are shown, so none are fetched, parsed or
-    // laid out until it is back on the screen ([setImmersiveSuspended]). Written on the worker,
-    // read by the sidecar I/O thread too.
     @Volatile private var immersiveSuspended: Boolean = false
-    // Worker thread only: what playback asked of the fetcher, the palette's settings as given,
-    // and a sidecar bind put off while suspended
     private var playbackFetchPaused: Boolean = false
     private var givenSettings: DanmakuSettings? = null
     private var deferredSidecarBind: (() -> Unit)? = null
@@ -326,6 +326,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         if (!glUnavailable.compareAndSet(false, true)) return
         LimeLog.warning("depth3d: danmaku GL unavailable; stopping danmaku fetcher and worker")
         sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
         hasActiveSource = false
         onLoadFailedChanged(false)
         onWindowEmptyChanged(false)
@@ -349,6 +350,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         sourceId: String? = null,
     ) {
         sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
         val effectiveSupported = supported && session != null
         hasActiveSource = effectiveSupported && !glUnavailable.get()
         latestMediaMs = startMediaMs.coerceAtLeast(0L)
@@ -400,6 +402,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         sourceId: String? = null,
     ) {
         val loadGen = sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
         hasActiveSource = false
         latestMediaMs = startMediaMs.coerceAtLeast(0L)
         val safeSrc = DiagnosticLogSanitizer.sanitizeMessageHead(sourceId ?: "local", 40)
@@ -440,7 +443,6 @@ class DanmakuSessionManager @JvmOverloads constructor(
                 return@execute
             }
             if (immersiveSuspended) {
-                // Read and parsed once the picture is back on the screen, if it is this item's
                 post {
                     if (closed.get() || sidecarLoadGen.get() != loadGen) return@post
                     val rebind = {
@@ -452,7 +454,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
                         }
                     }
                     if (immersiveSuspended) {
-                        LimeLog.info("depth3d: danmaku sidecar for sourceId=$safeSrc put off, the picture is round the viewer")
+                        LimeLog.info("depth3d: danmaku sidecar for sourceId=$safeSrc deferred while immersive")
                         deferredSidecarBind = rebind
                     } else {
                         rebind()
@@ -500,6 +502,141 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Binds a native host live danmaku WebSocket client (e.g. Bilibili Live via
+     * [BiliLiveDanmakuSource]), pushing incoming comments straight into [DanmakuEngine] on the
+     * danmaku worker thread without ever touching `PluginRuntime.callMutex`.
+     */
+    @JvmOverloads
+    fun bindLiveDanmakuSource(
+        config: LiveDanmakuConfig?,
+        startMediaMs: Long = 0L,
+        sourceId: String? = null,
+    ) {
+        val loadGen = sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
+        val supported = config != null && config.provider.equals("bilibili", ignoreCase = true) && config.roomId > 0L
+        hasActiveSource = supported && !glUnavailable.get()
+        latestMediaMs = startMediaMs.coerceAtLeast(0L)
+        onSupportChanged(supported)
+        onLoadFailedChanged(false)
+        onWindowEmptyChanged(false)
+        post {
+            stopLiveSource()
+            if (closed.get() || sidecarLoadGen.get() != loadGen) return@post
+            hasLastNativeLayoutRaw = false
+            firstItemLoggedForItem = false
+            lastZeroVisibleReason = null
+            engine.resetForNewItem(latestMediaMs)
+            rendererRef?.clearDanmakuAtlas()
+            fetcher.setDataSource(null, engine.currentSettings.mergeDuplicates)
+            if (supported && !glUnavailable.get()) {
+                val cfg = config
+                val safeSrc = DiagnosticLogSanitizer.sanitizeMessageHead(sourceId ?: "bili-live", 40)
+                LimeLog.info("depth3d: danmaku bind live sourceId=$safeSrc roomId=${cfg.roomId}")
+                val live = BiliLiveDanmakuSource(
+                    config = cfg,
+                    timestampProviderMs = { effectiveDanmakuMediaMs(latestMediaMs) },
+                    onDanmaku = { batch ->
+                        if (closed.get() || glUnavailable.get() || sidecarLoadGen.get() != loadGen) return@BiliLiveDanmakuSource
+                        val liveTimeMs = effectiveDanmakuMediaMs(latestMediaMs)
+                        val rawItems = batch.mapNotNull { item ->
+                            val clean = DanmakuDepthMath.sanitizeText(item.text)
+                            if (clean.isEmpty()) return@mapNotNull null
+                            DanmakuRawItem(
+                                id = nextLiveItemId.getAndIncrement(),
+                                timeMs = liveTimeMs,
+                                text = clean,
+                                colorRgb = DanmakuDepthMath.parseColorRgb(item.color),
+                                mode = item.mode,
+                                repeatCount = 1,
+                                windowIndex = -1,
+                            )
+                        }
+                        if (rawItems.isNotEmpty()) {
+                            post {
+                                if (!closed.get() && !glUnavailable.get() && sidecarLoadGen.get() == loadGen) {
+                                    engine.ingestLiveItems(rawItems)
+                                    tickOnWorker(forcePush = false)
+                                    scheduleNextTickIfNeeded()
+                                }
+                            }
+                        }
+                    },
+                )
+                activeLiveSource.getAndSet(live)?.close()
+                if (closed.get() || sidecarLoadGen.get() != loadGen) {
+                    stopLiveSource()
+                    return@post
+                }
+                live.start()
+            }
+            tickOnWorker(forcePush = true)
+            scheduleNextTickIfNeeded()
+        }
+    }
+
+    /**
+     * Binds pre-resolved danmaku items (e.g. from [DanDanPlayMatcher] 16 MB MD5 lookup for
+     * local/SMB/WebDAV anime/movies), bucketed into 60-second windows for O(1) window slicing.
+     */
+    @JvmOverloads
+    fun bindResolvedDanmakuItems(
+        items: List<DanmakuItem>,
+        startMediaMs: Long,
+        mergeDuplicates: Boolean,
+        sourceId: String? = null,
+    ) {
+        sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
+        latestMediaMs = startMediaMs.coerceAtLeast(0L)
+        if (items.isEmpty() || glUnavailable.get()) {
+            hasActiveSource = false
+            onSupportChanged(false)
+            onLoadFailedChanged(false)
+            onWindowEmptyChanged(false)
+            return
+        }
+        val buckets = HashMap<Int, ArrayList<DanmakuItem>>()
+        for (item in items) {
+            val w = (item.timeMs.coerceAtLeast(0L) / DanmakuWindowFetcher.WINDOW_MS).toInt()
+            buckets.getOrPut(w) { ArrayList() }.add(item)
+        }
+        val safeSrc = DiagnosticLogSanitizer.sanitizeMessageHead(sourceId ?: "dandanplay", 40)
+        post {
+            if (closed.get() || glUnavailable.get()) return@post
+            hasLastNativeLayoutRaw = false
+            firstItemLoggedForItem = false
+            lastZeroVisibleReason = null
+            engine.resetForNewItem(latestMediaMs)
+            rendererRef?.clearDanmakuAtlas()
+            hasActiveSource = true
+            onSupportChanged(true)
+            onLoadFailedChanged(false)
+            onWindowEmptyChanged(false)
+            val src = DanmakuDataSource { fromMs, _ ->
+                val w = (fromMs / DanmakuWindowFetcher.WINDOW_MS).toInt()
+                DanmakuFetchResult.Loaded(buckets[w] ?: emptyList())
+            }
+            fetcher.setDataSource(
+                source = src,
+                mergeDuplicates = mergeDuplicates,
+                maxConcurrency = DanmakuWindowFetcher.MAX_CONCURRENT_LOCAL_FETCHES,
+            )
+            fetcher.ensureWindowsFor(latestMediaMs)
+            LimeLog.info(
+                "depth3d: danmaku bind resolved sourceId=$safeSrc items=${items.size} windows=${buckets.size}",
+            )
+            tickOnWorker(forcePush = true)
+            scheduleNextTickIfNeeded()
+        }
+    }
+
+    private fun stopLiveSource() {
+        val prev = activeLiveSource.getAndSet(null)
+        runCatching { prev?.close() }
+    }
+
     override fun applySyncedDanmakuContext(
         global: GlobalPaletteSettings,
         fovDeg: Float,
@@ -541,20 +678,14 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
-    /**
-     * With the picture round the viewer (VR180 / VR360) no danmaku are shown, so none are fetched,
-     * parsed or laid out: the engine is told they are off and the fetcher is paused, a sidecar
-     * file waits to be read, and all of it comes back as it was once the picture is on the screen
-     * again. Any thread.
-     */
     fun setImmersiveSuspended(suspended: Boolean) {
         if (closed.get()) return
         post {
             if (immersiveSuspended == suspended) return@post
             immersiveSuspended = suspended
             LimeLog.info(
-                if (suspended) "depth3d: danmaku stood down, the picture is round the viewer"
-                else "depth3d: danmaku back with the picture on the screen",
+                if (suspended) "depth3d: danmaku stood down, immersive video active"
+                else "depth3d: danmaku resumed for flat video",
             )
             applyFetchPauseOnWorker()
             givenSettings?.let { applySettingsOnWorker(it) }
@@ -570,7 +701,6 @@ class DanmakuSessionManager @JvmOverloads constructor(
         fetcher.setFetchPaused(fetchPausedFor(playbackFetchPaused, glUnavailable.get(), immersiveSuspended))
     }
 
-    // Worker thread only
     private fun applySettingsOnWorker(given: DanmakuSettings) {
         val dm = effectiveSettings(given, immersiveSuspended)
         if (lastLoggedEnabled != dm.on) {
@@ -648,13 +778,29 @@ class DanmakuSessionManager @JvmOverloads constructor(
         }
     }
 
+    /** Updates active Bluetooth audio lag compensation in ms (`[-500, +500]`) so danmaku matches BT ears + video. */
+    fun setBluetoothAudioLagMs(lagMs: Long) {
+        val clamped = lagMs.coerceIn(-MAX_BT_AUDIO_LAG_MS, MAX_BT_AUDIO_LAG_MS)
+        if (btAudioLagMs == clamped) return
+        btAudioLagMs = clamped
+        post {
+            tickOnWorker(forcePush = true)
+            scheduleNextTickIfNeeded()
+        }
+    }
+
+    private fun effectiveDanmakuMediaMs(rawMediaMs: Long): Long =
+        compensatedMediaTimeMs(rawMediaMs, btAudioLagMs, latestPlaybackSpeed)
+
     override fun updatePlaybackPosition(mediaTimeMs: Long, playing: Boolean, playbackSpeed: Float) {
         latestMediaMs = mediaTimeMs.coerceAtLeast(0L)
+        latestPlaybackSpeed = if (playbackSpeed.isFinite()) playbackSpeed.coerceIn(0.25f, 4.0f) else 1.0f
         post {
             engine.setPlaybackSpeed(playbackSpeed)
             engine.setPaused(!playing)
+            val syncedMs = effectiveDanmakuMediaMs(latestMediaMs)
             if (hasActiveSource && engine.currentSettings.on) {
-                fetcher.ensureWindowsFor(latestMediaMs)
+                fetcher.ensureWindowsFor(syncedMs)
             }
             tickOnWorker(forcePush = false)
             scheduleNextTickIfNeeded()
@@ -671,13 +817,14 @@ class DanmakuSessionManager @JvmOverloads constructor(
     override fun onSeek(targetMs: Long) {
         latestMediaMs = targetMs.coerceAtLeast(0L)
         post {
+            val syncedMs = effectiveDanmakuMediaMs(latestMediaMs)
             rendererRef?.clearDanmakuAtlas()
-            engine.onSeek(latestMediaMs)
+            engine.onSeek(syncedMs)
             engine.commitPublishedSnapshot()
             engine.atlas.clear()
             if (hasActiveSource && engine.currentSettings.on) {
-                fetcher.onSeek(latestMediaMs)
-                fetcher.hydrateEngineAround(latestMediaMs, engine)
+                fetcher.onSeek(syncedMs)
+                fetcher.hydrateEngineAround(syncedMs, engine)
             }
             tickOnWorker(forcePush = true)
             scheduleNextTickIfNeeded()
@@ -764,8 +911,9 @@ class DanmakuSessionManager @JvmOverloads constructor(
 
         // Ensure any cached windows in [curWin-1 .. curWin+1] are resident before stepping
         // (covers normal forward playback advancing into previously cached windows).
+        val syncedMediaMs = effectiveDanmakuMediaMs(latestMediaMs)
         if (hasActiveSource && engine.currentSettings.on) {
-            fetcher.hydrateEngineAround(latestMediaMs, engine)
+            fetcher.hydrateEngineAround(syncedMediaMs, engine)
         }
 
         // Throttle per-tick spawns against remaining native upload ring headroom so bursts
@@ -778,12 +926,12 @@ class DanmakuSessionManager @JvmOverloads constructor(
             (freeQueue - pendingUploads).coerceIn(0, MAX_SPAWNS_PER_TICK)
         }
 
-        val res = engine.step(latestMediaMs, maxNewSpawns)
+        val res = engine.step(syncedMediaMs, maxNewSpawns)
         if (res.clockReset && hasActiveSource && engine.currentSettings.on) {
             // An unannounced forward/backward jump pruned scheduled windows inside step();
             // re-hydrate cached windows around the new position and ensure missing ones fetch.
-            fetcher.ensureWindowsFor(latestMediaMs)
-            fetcher.hydrateEngineAround(latestMediaMs, engine)
+            fetcher.ensureWindowsFor(syncedMediaMs)
+            fetcher.hydrateEngineAround(syncedMediaMs, engine)
         }
         if (xr == null) {
             engine.commitPublishedSnapshot()
@@ -945,6 +1093,7 @@ class DanmakuSessionManager @JvmOverloads constructor(
         if (!closed.compareAndSet(false, true)) return
         rendererRef = null
         sidecarLoadGen.incrementAndGet()
+        stopLiveSource()
         fetcher.close()
         ioExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
@@ -960,6 +1109,20 @@ class DanmakuSessionManager @JvmOverloads constructor(
         private const val TICK_INTERVAL_MS = 50L // 20 Hz worker tick; native GL interpolates at 72/90 Hz
         private const val MAX_SPAWNS_PER_TICK = 12
         private const val ZERO_VISIBLE_LOG_INTERVAL_MS = 10_000L
+        const val MAX_BT_AUDIO_LAG_MS = 500L
+
+        /**
+         * Deducts Bluetooth A2DP/LE Audio wall-clock lag (`lagMs * playbackSpeed`) from the master
+         * audio clock so danmaku arrival matches delayed Bluetooth audio and video presentation.
+         */
+        @JvmStatic
+        fun compensatedMediaTimeMs(rawMediaMs: Long, btAudioLagMs: Long, playbackSpeed: Float): Long {
+            val base = rawMediaMs.coerceAtLeast(0L)
+            val clampedLag = btAudioLagMs.coerceIn(-MAX_BT_AUDIO_LAG_MS, MAX_BT_AUDIO_LAG_MS)
+            if (clampedLag == 0L) return base
+            val spd = if (playbackSpeed.isFinite()) playbackSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+            return (base - (clampedLag * spd).roundToLong()).coerceAtLeast(0L)
+        }
 
         /**
          * S1: Policy gate deciding whether native danmaku rendering & lazy GL init are enabled.
@@ -967,12 +1130,10 @@ class DanmakuSessionManager @JvmOverloads constructor(
          * - Kotlin decides whether danmaku is enabled (`!glUnavailable && danmakuOn && (hasActiveSource || previewActive || outline)`).
          * - Native enforces the render-thread invariant (never initializes GL or draws outline when `wantEnabled == 0`).
          */
-        /** The settings the engine works to: off with the picture round the viewer. */
         @JvmStatic
         fun effectiveSettings(given: DanmakuSettings, immersiveSuspended: Boolean): DanmakuSettings =
             if (immersiveSuspended && given.on) given.copy(on = false) else given
 
-        /** Whether the fetcher starts no new window: playback's ask, no GL, or round the viewer. */
         @JvmStatic
         fun fetchPausedFor(playbackPaused: Boolean, glUnavailable: Boolean, immersiveSuspended: Boolean): Boolean =
             playbackPaused || glUnavailable || immersiveSuspended

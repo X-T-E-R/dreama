@@ -3628,4 +3628,15 @@ class DanmakuEngineAndFetcherTest {
             assertEquals(flat, DanmakuDepthMath.pictureVFovDeg(fov, 16.0f / 9.0f, true, 5.0f, 0.0f), 0.0f)
         }
     }
+
+    @Test
+    fun bluetoothAudioLagCompensatesDanmakuMediaTimestampWithPlaybackSpeed() {
+        // Positive BT lag delays danmaku spawn by lagMs * speed (clamped >= 0)
+        assertEquals(820L, DanmakuSessionManager.compensatedMediaTimeMs(1_000L, 180L, 1.0f))
+        assertEquals(640L, DanmakuSessionManager.compensatedMediaTimeMs(1_000L, 180L, 2.0f))
+        assertEquals(0L, DanmakuSessionManager.compensatedMediaTimeMs(100L, 250L, 1.0f))
+        // Negative offset advances danmaku spawn
+        assertEquals(1_150L, DanmakuSessionManager.compensatedMediaTimeMs(1_000L, -150L, 1.0f))
+        assertEquals(1_000L, DanmakuSessionManager.compensatedMediaTimeMs(1_000L, 0L, 1.5f))
+    }
 }

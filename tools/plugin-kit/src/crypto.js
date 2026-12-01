@@ -1,9 +1,45 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 const MAX_RANDOM_BYTES = 65_536;
+export const MAX_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
+export const MAX_COMPRESSED_INPUT_BYTES = 8 * 1024 * 1024;
+
+function looksLikeZlibHeader(buf) {
+  if (!buf || buf.length < 2) return false;
+  const cmf = buf[0];
+  const flg = buf[1];
+  const cm = cmf & 0x0f;
+  const cinfo = cmf >>> 4;
+  return cm === 8 && cinfo <= 7 && (((cmf << 8) | flg) % 31 === 0);
+}
+
+function validateDecompressInputs(buf, maxOutputBytes) {
+  if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1 || maxOutputBytes > MAX_DECOMPRESSED_BYTES) {
+    throw new Error(`maxOutputBytes must be in 1..${MAX_DECOMPRESSED_BYTES}`);
+  }
+  if (!buf || buf.length === 0) {
+    throw new Error('Compressed input must not be empty');
+  }
+  if (buf.length > MAX_COMPRESSED_INPUT_BYTES) {
+    throw new Error(`Compressed input exceeds ${MAX_COMPRESSED_INPUT_BYTES / (1024 * 1024)} MB limit`);
+  }
+}
+
+function mapZlibError(err, kind, maxOutputBytes) {
+  if (err && (err.code === 'ERR_BUFFER_TOO_LARGE' || /Cannot create a Buffer larger than|maxOutputLength/i.test(String(err.message)))) {
+    const limitErr = new Error(`Decompressed ${kind} payload exceeds ${Math.round(maxOutputBytes / (1024 * 1024))} MB limit`);
+    limitErr.code = 'DECOMPRESSION_LIMIT_EXCEEDED';
+    return limitErr;
+  }
+  return new Error(`Invalid ${kind} stream: ${err?.message || err}`);
+}
 
 export const pluginCrypto = {
   md5(buf) {
+    return crypto.createHash('md5').update(buf).digest('hex');
+  },
+  md5Bytes(buf) {
     return crypto.createHash('md5').update(buf).digest('hex');
   },
   sha1(buf) {
@@ -11,6 +47,38 @@ export const pluginCrypto = {
   },
   sha256(buf) {
     return crypto.createHash('sha256').update(buf).digest('hex');
+  },
+  sha256Base64(buf) {
+    return crypto.createHash('sha256').update(buf).digest('base64');
+  },
+  inflateRaw(buf, maxOutputBytes = MAX_DECOMPRESSED_BYTES) {
+    validateDecompressInputs(buf, maxOutputBytes);
+    try {
+      return zlib.inflateRawSync(buf, { maxOutputLength: maxOutputBytes });
+    } catch (err) {
+      const mapped = mapZlibError(err, 'DEFLATE', maxOutputBytes);
+      if (mapped.code === 'DECOMPRESSION_LIMIT_EXCEEDED') throw mapped;
+      if (looksLikeZlibHeader(buf)) {
+        return pluginCrypto.inflateZlib(buf, maxOutputBytes);
+      }
+      throw mapped;
+    }
+  },
+  inflateZlib(buf, maxOutputBytes = MAX_DECOMPRESSED_BYTES) {
+    validateDecompressInputs(buf, maxOutputBytes);
+    try {
+      return zlib.inflateSync(buf, { maxOutputLength: maxOutputBytes });
+    } catch (err) {
+      throw mapZlibError(err, 'DEFLATE', maxOutputBytes);
+    }
+  },
+  gunzip(buf, maxOutputBytes = MAX_DECOMPRESSED_BYTES) {
+    validateDecompressInputs(buf, maxOutputBytes);
+    try {
+      return zlib.gunzipSync(buf, { maxOutputLength: maxOutputBytes });
+    } catch (err) {
+      throw mapZlibError(err, 'GZIP', maxOutputBytes);
+    }
   },
   hmac(algo, keyBuf, dataBuf) {
     const norm = String(algo).toLowerCase().replace(/-/g, '');

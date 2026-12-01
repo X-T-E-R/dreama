@@ -1,4 +1,4 @@
-// Dreama Protocol v1 Reference Plugin (updated for protocol §11)
+// depth3d Protocol v1 Reference Plugin (updated for protocol §11)
 // Deterministic fixture plugin covering every protocol field, capability,
 // error code, async storage/cookies, login flow (form / qr / device), and
 // video-platform pattern (separated DASH + Referer + durationMs, locked
@@ -25,7 +25,7 @@ const CATALOG = {
       blurhash: 'L6PZfSi_.AyE_3t7t7R**0o#DgR4',
     },
     year: 2014,
-    overview: '用于验证 Dreama 插件协议所有可选字段的完整影片条目。',
+    overview: '用于验证 depth3d 插件协议所有可选字段的完整影片条目。',
     rating: 9.4,
     durationMs: 10_140_000,
     progressMs: 1_234_000,
@@ -35,14 +35,38 @@ const CATALOG = {
     stereo: 'sbs',
     index: 1,
     people: [
-      { name: '克里斯托弗·诺兰', role: '导演', id: 'person-1', image: `${IMG}/people/nolan.jpg` },
+      {
+        name: '克里斯托弗·诺兰',
+        role: '导演',
+        id: 'person-1',
+        image: `${IMG}/people/nolan.jpg`,
+        action: { kind: 'search', query: '克里斯托弗·诺兰', title: '克里斯托弗·诺兰' },
+      },
       { name: '马修·麦康纳', role: '库珀', id: 'person-2' },
     ],
     genres: ['科幻', '冒险', '剧情'],
+    tags: [
+      {
+        label: '4K 超清',
+        value: '4k',
+        action: { kind: 'browse', categoryId: 'cat-library', title: '4K 超清', filters: { tags: ['4k'] } },
+      },
+      {
+        label: '科幻',
+        value: 'scifi',
+        action: { kind: 'browse', categoryId: 'cat-library', title: '科幻', filters: { tags: ['scifi'] } },
+      },
+    ],
     extra: [
       { label: '音频', value: 'Dolby Atmos · 5.1' },
-      { label: '分辨率', value: '3840×2160 · 24fps' },
+      {
+        label: '分辨率',
+        value: '3840×2160 · 24fps',
+        action: { kind: 'browse', categoryId: 'cat-library', title: '4K 超清', filters: { tags: ['4k'] } },
+      },
     ],
+    sizeBytes: 18_432_000_000,
+    modifiedAtMs: 1_735_689_600_000,
   },
   'series-1': {
     id: 'series-1',
@@ -355,6 +379,75 @@ function formatMetaDetail(entry, language) {
   return out;
 }
 
+// SFW filter tags index for protocol v1.1 multi-select & pairedToggle conformance tests
+const ITEM_FILTER_TAGS = {
+  'movie-full': ['4k', 'hdr', 'scifi'],
+  'series-1': ['hdr', 'scifi'],
+  'multipart-video': ['4k', 'tech'],
+  'vr-180': ['vr', 'nature'],
+  'vr-360': ['vr', 'tech'],
+  'live-1': ['nature'],
+  'episode-1': ['scifi'],
+  'episode-2': ['scifi'],
+  'multipart-p1': ['4k', 'tech'],
+  'multipart-p2': ['4k', 'tech'],
+  'multipart-p3': ['4k', 'tech'],
+};
+
+function applyFiltersAndSort(pool, { sort = null, filters = null, query = null } = {}) {
+  let out = pool.slice();
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (q) {
+    out = out.filter((it) => (
+      it.title.toLowerCase().includes(q) ||
+      (it.overview || '').toLowerCase().includes(q) ||
+      (it.subtitle || '').toLowerCase().includes(q)
+    ));
+  }
+  if (filters && typeof filters === 'object') {
+    // Legacy v1 select filter: intentionally uses strict string equality (===) so any
+    // accidental Array serialization for a non-multi key immediately fails tests.
+    if (filters.stereo) {
+      out = out.filter((it) => it.stereo === filters.stereo);
+    }
+    // Protocol v1.1 multi-select group (`kind: 'multi'`) + pairedToggle (`broad: 'on'`)
+    if (Array.isArray(filters.tags) && filters.tags.length > 0) {
+      const selected = filters.tags.filter((t) => typeof t === 'string' && t.length > 0);
+      if (selected.length > 0) {
+        const broad = filters.broad === 'on';
+        out = out.filter((it) => {
+          const itemTags = ITEM_FILTER_TAGS[it.id] || [];
+          return broad
+            ? selected.some((t) => itemTags.includes(t))
+            : selected.every((t) => itemTags.includes(t));
+        });
+      }
+    }
+    // Protocol v1.1 year_month filter: quick preset or YYYY / YYYY-MM
+    if (typeof filters.release === 'string' && filters.release.length > 0) {
+      if (filters.release === 'recent_2y') {
+        out = out.filter((it) => typeof it.year === 'number' && it.year >= 2025);
+      } else {
+        const ymMatch = /^(\d{4})(?:-\d{2})?$/.exec(filters.release);
+        if (ymMatch) {
+          const targetYear = Number(ymMatch[1]);
+          out = out.filter((it) => it.year === targetYear);
+        }
+      }
+    }
+    // Protocol v1.1 toggle filter
+    if (filters.playableOnly === 'true') {
+      out = out.filter((it) => ['movie', 'video', 'episode', 'live'].includes(it.kind));
+    }
+  }
+  if (sort === 'title_asc') {
+    out.sort((a, b) => a.title.localeCompare(b.title));
+  } else if (sort === 'rating_desc') {
+    out.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+  }
+  return out;
+}
+
 function throwIfErrorTrigger(ctx, id) {
   if (!id || !id.startsWith('err-')) return;
   const code = id.slice(4);
@@ -463,7 +556,7 @@ export default {
     ];
   },
 
-  async browse(ctx, { categoryId = '', cursor = null, sort = null, filters = null } = {}) {
+  async browse(ctx, { categoryId = '', cursor = null, sort = null, filters = null, query = null } = {}) {
     throwIfErrorTrigger(ctx, categoryId);
 
     if (categoryId === 'compat-forward') {
@@ -491,7 +584,13 @@ export default {
       };
     }
 
-    if (categoryId === '') {
+    const hasCriteria = Boolean(
+      (typeof sort === 'string' && sort.length > 0) ||
+      (typeof query === 'string' && query.trim().length > 0) ||
+      (filters && typeof filters === 'object' && Object.keys(filters).length > 0),
+    );
+
+    if (categoryId === '' && !hasCriteria) {
       return {
         items: await mapWithUserState(ctx, [
           CATALOG['folder-demos'],
@@ -519,14 +618,7 @@ export default {
       ];
     }
 
-    if (filters && filters.stereo) {
-      pool = pool.filter((it) => it.stereo === filters.stereo);
-    }
-    if (sort === 'title_asc') {
-      pool = pool.slice().sort((a, b) => a.title.localeCompare(b.title));
-    } else if (sort === 'rating_desc') {
-      pool = pool.slice().sort((a, b) => (b.rating || 0) - (a.rating || 0));
-    }
+    pool = applyFiltersAndSort(pool, { sort, filters, query });
 
     const pageSize = Math.max(1, Number(ctx.config.pageSize) || 2);
     const offset = cursor ? Number(String(cursor).replace(/^offset:/, '')) || 0 : 0;
@@ -768,7 +860,7 @@ export default {
     };
   },
 
-  async search(ctx, { query = '', cursor = null, kind = null } = {}) {
+  async search(ctx, { query = '', cursor = null, kind = null, sort = null, filters = null } = {}) {
     const q = String(query ?? '').trim().toLowerCase();
     if (!q) {
       return { items: [], next: null };
@@ -777,7 +869,7 @@ export default {
       'movie', 'series', 'season', 'episode', 'video', 'live', 'folder', 'collection', 'person',
     ]);
     const requestedKind = typeof kind === 'string' && knownKinds.has(kind) ? kind : null;
-    const matches = Object.values(CATALOG).filter((it) => {
+    let matches = Object.values(CATALOG).filter((it) => {
       if (requestedKind) {
         if (requestedKind === 'series') {
           if (it.kind !== 'series' && it.kind !== 'episode') return false;
@@ -785,8 +877,15 @@ export default {
           return false;
         }
       }
-      return it.title.toLowerCase().includes(q) || (it.overview || '').toLowerCase().includes(q);
+      return (
+        it.title.toLowerCase().includes(q) ||
+        (it.subtitle || '').toLowerCase().includes(q) ||
+        (it.overview || '').toLowerCase().includes(q) ||
+        (it.genres || []).some((g) => g.toLowerCase().includes(q)) ||
+        (it.people || []).some((p) => p.name.toLowerCase().includes(q))
+      );
     });
+    matches = applyFiltersAndSort(matches, { sort, filters });
     const offset = cursor ? Math.max(0, Number(cursor) || 0) : 0;
     const limit = 4;
     const page = await mapWithUserState(ctx, matches.slice(offset, offset + limit));
@@ -835,8 +934,13 @@ export default {
         { value: 'rating_desc', label: '评分最高' },
         { value: 'title_asc', label: '按片名' },
       ],
+      defaultSort: 'default',
+      supportsSearchWithFilters: true,
+      supportsBrowseQuery: true,
+      supportsHideWatched: true,
       filters: [
         {
+          // Legacy v1 select group (omits `kind` -> defaults to 'select')
           key: 'stereo',
           label: '立体格式',
           options: [
@@ -846,6 +950,62 @@ export default {
             { value: '180', label: 'VR180' },
             { value: '360', label: '360° 全景' },
           ],
+        },
+        {
+          // Protocol v1.1 multi-select + sections + pairedToggle SFW showcase group
+          key: 'tags',
+          label: '标签',
+          kind: 'multi',
+          searchable: true,
+          options: [
+            { value: '4k', label: '4K 超清', count: 2 },
+            { value: 'scifi', label: '科幻', count: 2 },
+            { value: 'vr', label: 'VR 全景', count: 2 },
+          ],
+          sections: [
+            {
+              id: 'spec',
+              label: '画面规格',
+              options: [
+                { value: '4k', label: '4K 超清', count: 2 },
+                { value: 'hdr', label: 'HDR / 杜比视界', count: 2 },
+                { value: 'vr', label: 'VR 全景', count: 2 },
+              ],
+            },
+            {
+              id: 'genre',
+              label: '题材类型',
+              options: [
+                { value: 'scifi', label: '科幻', count: 2 },
+                { value: 'tech', label: '科技纪录', count: 2 },
+                { value: 'nature', label: '自然风光', count: 2 },
+              ],
+            },
+          ],
+          pairedToggle: {
+            key: 'broad',
+            label: '广泛配对',
+            hint: '满足任一已选标签即显示',
+            onValue: 'on',
+            defaultOn: false,
+          },
+        },
+        {
+          key: 'release',
+          label: '发行时间',
+          kind: 'year_month',
+          yearRange: { min: 2010, max: 2026 },
+          allowMonth: true,
+          options: [
+            { value: 'recent_2y', label: '近两年' },
+          ],
+        },
+        {
+          key: 'playableOnly',
+          label: '仅可播片源',
+          kind: 'toggle',
+          onValue: 'true',
+          options: [],
         },
       ],
     };

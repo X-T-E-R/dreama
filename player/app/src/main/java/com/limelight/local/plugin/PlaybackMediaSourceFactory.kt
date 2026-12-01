@@ -1553,6 +1553,8 @@ data class ResolvedPlaybackSession internal constructor(
     internal val itemId: String? = null,
     /** When this session's URLs should be re-fetched (§11.2 lead time already applied). */
     internal val refreshAtMs: Long? = null,
+    val chapters: List<PlaybackChapter> = emptyList(),
+    val liveDanmaku: LiveDanmakuConfig? = null,
 )
 
 /**
@@ -1571,19 +1573,35 @@ data class ResolvedPlaybackSession internal constructor(
  *   previous quality and [refreshIfExpiredOrFailed] keeps refreshing that one.
  */
 @OptIn(UnstableApi::class)
-class PlaybackSessionController internal constructor(
-    private val fetchPlayback: suspend (itemId: String, quality: String?, audio: String?) -> PlaybackInfo,
+class PlaybackSessionController private constructor(
+    private val detailedFetcher: DetailedPlaybackFetcher,
     private val factory: PlaybackMediaSourceFactory,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val refreshLeadMs: Long = DEFAULT_REFRESH_LEAD_MS,
 ) {
+    private fun interface DetailedPlaybackFetcher {
+        suspend fun fetch(itemId: String, quality: String?, audio: String?): MappedPlaybackResult
+    }
+
+    internal constructor(
+        fetchPlayback: suspend (itemId: String, quality: String?, audio: String?) -> PlaybackInfo,
+        factory: PlaybackMediaSourceFactory,
+        clockMs: () -> Long = System::currentTimeMillis,
+        refreshLeadMs: Long = DEFAULT_REFRESH_LEAD_MS,
+    ) : this(
+        detailedFetcher = DetailedPlaybackFetcher { id, q, a -> MappedPlaybackResult(fetchPlayback(id, q, a)) },
+        factory = factory,
+        clockMs = clockMs,
+        refreshLeadMs = refreshLeadMs,
+    )
+
     internal constructor(
         source: PluginMediaSource,
         factory: PlaybackMediaSourceFactory = source.createPlaybackFactory(),
         clockMs: () -> Long = System::currentTimeMillis,
         refreshLeadMs: Long = DEFAULT_REFRESH_LEAD_MS,
     ) : this(
-        fetchPlayback = { id, q, a -> source.playback(id, quality = q, audio = a) },
+        detailedFetcher = DetailedPlaybackFetcher { id, q, a -> source.playbackDetailed(id, quality = q, audio = a) },
         factory = factory,
         clockMs = clockMs,
         refreshLeadMs = refreshLeadMs,
@@ -1610,6 +1628,10 @@ class PlaybackSessionController internal constructor(
     private var currentAudio: String? = null
     @Volatile
     private var currentInfo: PlaybackInfo? = null
+    @Volatile
+    private var currentChapters: List<PlaybackChapter> = emptyList()
+    @Volatile
+    private var currentLiveDanmaku: LiveDanmakuConfig? = null
     @Volatile
     private var nextRefreshAtMs: Long? = null
 
@@ -1655,6 +1677,8 @@ class PlaybackSessionController internal constructor(
                 selectedAudioId = currentAudio,
                 itemId = itemId,
                 refreshAtMs = nextRefreshAtMs,
+                chapters = currentChapters,
+                liveDanmaku = currentLiveDanmaku,
             )
         }
 
@@ -1694,6 +1718,8 @@ class PlaybackSessionController internal constructor(
         currentQuality = session.selectedQualityId
         currentAudio = session.selectedAudioId
         currentInfo = session.info
+        currentChapters = session.chapters
+        currentLiveDanmaku = session.liveDanmaku
         nextRefreshAtMs = session.refreshAtMs
     }
 
@@ -1711,9 +1737,11 @@ class PlaybackSessionController internal constructor(
         currentPositionMs: Long,
         httpStatusCode: Int? = null,
         fallbackDurationMs: Long? = null,
+        forceRefresh: Boolean = false,
     ): ResolvedPlaybackSession? {
         val itemId = currentItemId ?: return null
-        val shouldRefetch = isExpired() || httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
+        val shouldRefetch = forceRefresh || isExpired() ||
+            httpStatusCode == 401 || httpStatusCode == 403 || httpStatusCode == 410
         if (!shouldRefetch) return null
         return load(
             itemId = itemId,
@@ -1733,7 +1761,8 @@ class PlaybackSessionController internal constructor(
         fallbackDurationMs: Long?,
     ): ResolvedPlaybackSession {
         val now = clockMs()
-        val fresh = fetchPlayback(itemId, quality, audio)
+        val mapped = detailedFetcher.fetch(itemId, quality, audio)
+        val fresh = mapped.info
         val effectiveQuality = effectiveQualityId(quality, fresh.qualities)
         val plan = factory.plan(
             info = fresh,
@@ -1755,6 +1784,8 @@ class PlaybackSessionController internal constructor(
             selectedAudioId = audio,
             itemId = itemId,
             refreshAtMs = refreshAt,
+            chapters = mapped.chapters,
+            liveDanmaku = mapped.liveDanmaku,
         )
     }
 

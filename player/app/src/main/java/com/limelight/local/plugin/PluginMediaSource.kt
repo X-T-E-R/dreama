@@ -2,13 +2,17 @@ package com.limelight.local.plugin
 
 import android.content.Context
 import com.limelight.local.media.Category
+import com.limelight.local.media.FilterSelection
 import com.limelight.local.media.Item
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.MediaSource
 import com.limelight.local.media.Page
 import com.limelight.local.media.PlaybackInfo
+import com.limelight.local.media.QueryableMediaSource
 import com.limelight.local.media.Shelf
 import com.limelight.local.media.Source
+import com.limelight.local.media.SourceBrowseSpec
+import com.limelight.local.media.SourceFilterWireCodec
 import com.limelight.local.media.SourceKind
 import com.limelight.local.media.SourceNeedsAuthException
 import com.limelight.local.media.SourceUnsupportedException
@@ -21,7 +25,14 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 interface PluginSearchCapability {
-    suspend fun search(query: String, cursor: String? = null, kind: ItemKind? = null): Page<Item>
+    suspend fun search(
+        query: String,
+        cursor: String? = null,
+        kind: ItemKind? = null,
+        sort: String? = null,
+        filters: Map<String, FilterSelection> = emptyMap(),
+        filtersSpec: FiltersSpec? = null,
+    ): Page<Item>
     suspend fun suggest(query: String): List<String>
 }
 
@@ -99,7 +110,7 @@ class PluginMediaSource(
     private val onAuthSuccess: (suspend (UserProfile?) -> Unit)? = null,
     private val onLoggedOut: (suspend () -> Unit)? = null,
     private val androidContext: Context? = null,
-) : MediaSource,
+) : QueryableMediaSource,
     PluginSearchCapability,
     PluginProgressCapability,
     PluginFavoritesCapability,
@@ -120,6 +131,9 @@ class PluginMediaSource(
 
     override val authMode: PluginAuthMode = manifest.auth
     val capabilities: Set<PluginCapability> = manifest.capabilities
+    override val supportsFilters: Boolean get() = manifest.hasCapability(PluginCapability.FILTERS)
+    override val supportsSearch: Boolean get() = manifest.hasCapability(PluginCapability.SEARCH)
+    override val usesOpaqueCursor: Boolean get() = true
     internal val networkPolicy: NetworkPolicy get() = mapper.networkPolicy
 
     /**
@@ -128,14 +142,25 @@ class PluginMediaSource(
      */
     fun isMetadataOnly(): Boolean = manifest.isMetadataOnly(runtime.currentExportedMethods())
 
-    // Bounded LRU caches so long sessions cannot grow memory unboundedly
+    // Bounded LRU caches scoped to this plugin instance session (cleared on auth/logout/reload/close)
     private val pageCursors = ConcurrentHashMap<String, ConcurrentHashMap<Int, String>>()
+    private val filtersSpecCache: MutableMap<String, FiltersSpec> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, FiltersSpec>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FiltersSpec>?): Boolean =
+                size > MAX_CACHED_FILTER_SCOPES
+        },
+    )
     private val knownTitles: MutableMap<String, String> = Collections.synchronizedMap(
         object : LinkedHashMap<String, String>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
                 size > MAX_KNOWN_TITLES
         },
     )
+
+    /** Clears instance-scoped cached [FiltersSpec] entries. */
+    fun clearFilterCache() {
+        filtersSpecCache.clear()
+    }
 
     /** Internal factory; external callers MUST use [PluginPlayback.createMediaSource]. */
     internal fun createPlaybackFactory(client: OkHttpClient = okHttpClient): PlaybackMediaSourceFactory =
@@ -196,28 +221,52 @@ class PluginMediaSource(
         return result.copy(nextPage = null)
     }
 
+    override suspend fun filtersForCategory(categoryId: String): FiltersSpec = filters(categoryId)
+
+    override suspend fun browseScoped(
+        spec: SourceBrowseSpec,
+        cursor: String?,
+        filtersSpec: FiltersSpec?,
+    ): Page<Item> {
+        if (!supportsFilters) {
+            return browseCursor(categoryId = spec.categoryId, cursor = cursor)
+        }
+        val effectiveQuery = spec.query.takeIf { it.isNotBlank() }?.takeIf {
+            filtersSpec == null || filtersSpec.supportsBrowseQuery
+        }
+        return browseCursor(
+            categoryId = spec.categoryId,
+            cursor = cursor,
+            sort = spec.sort,
+            filters = spec.selections,
+            query = effectiveQuery,
+            filtersSpec = filtersSpec,
+        )
+    }
+
     suspend fun browseCursor(
         categoryId: String,
         cursor: String? = null,
         sort: String? = null,
-        filters: Map<String, String> = emptyMap(),
-    ): Page<Item> = guarded {
-        val arg = buildJsonObject {
-            put("categoryId", categoryId)
-            if (cursor != null) put("cursor", cursor)
-            if (sort != null) put("sort", sort)
-            if (filters.isNotEmpty()) {
-                put(
-                    "filters",
-                    buildJsonObject {
-                        filters.forEach { (k, v) -> put(k, v) }
-                    },
-                )
+        filters: Map<String, FilterSelection> = emptyMap(),
+        query: String? = null,
+        filtersSpec: FiltersSpec? = null,
+    ): Page<Item> {
+        val effectiveSpec = filtersSpec ?: resolveFiltersSpecForWire(categoryId, filters)
+        val encodedFilters = SourceFilterWireCodec.encodeFiltersToJsonObject(filters, effectiveSpec)
+        val cleanQuery = query?.trim()?.takeIf { it.isNotEmpty() }
+        return guarded {
+            val arg = buildJsonObject {
+                put("categoryId", categoryId)
+                if (cursor != null) put("cursor", cursor)
+                if (!sort.isNullOrBlank()) put("sort", sort)
+                if (encodedFilters != null) put("filters", encodedFilters)
+                if (cleanQuery != null) put("query", cleanQuery)
             }
-        }
-        val raw = runtime.invoke("browse", arg)
-        mapper.mapItemPage(raw).also { page ->
-            page.items.forEach { rememberTitle(it.id, it.title) }
+            val raw = runtime.invoke("browse", arg)
+            mapper.mapItemPage(raw).also { page ->
+                page.items.forEach { rememberTitle(it.id, it.title) }
+            }
         }
     }
 
@@ -238,7 +287,13 @@ class PluginMediaSource(
         itemId: String,
         quality: String? = null,
         audio: String? = null,
-    ): PlaybackInfo = guarded {
+    ): PlaybackInfo = playbackDetailed(itemId = itemId, quality = quality, audio = audio).info
+
+    suspend fun playbackDetailed(
+        itemId: String,
+        quality: String? = null,
+        audio: String? = null,
+    ): MappedPlaybackResult = guarded {
         val arg = buildJsonObject {
             put("itemId", itemId)
             if (quality != null) put("quality", quality)
@@ -246,19 +301,42 @@ class PluginMediaSource(
         }
         val raw = runtime.invoke("playback", arg, itemIdForErrors = itemId)
         // §11.2: PlaybackInfo.title is optional; fallback to cached item title if known, else null (never raw itemId)
-        mapper.mapPlayback(raw, fallbackTitle = knownTitles[itemId])
+        mapper.mapPlaybackDetailed(raw, fallbackTitle = knownTitles[itemId])
     }
 
-    override suspend fun search(query: String, cursor: String?, kind: ItemKind?): Page<Item> = guarded {
-        requireCapability(PluginCapability.SEARCH)
-        val arg = buildJsonObject {
-            put("query", query)
-            if (cursor != null) put("cursor", cursor)
-            if (kind != null) put("kind", kind.name.lowercase(Locale.ROOT))
+    override suspend fun search(
+        query: String,
+        cursor: String?,
+        kind: ItemKind?,
+        sort: String?,
+        filters: Map<String, FilterSelection>,
+        filtersSpec: FiltersSpec?,
+    ): Page<Item> {
+        val effectiveSpec = if (sort != null || filters.isNotEmpty()) {
+            filtersSpec ?: resolveFiltersSpecForWire(MediaSource.ROOT, filters)
+        } else {
+            filtersSpec
         }
-        val raw = runtime.invoke("search", arg)
-        mapper.mapItemPage(raw).also { page ->
-            page.items.forEach { rememberTitle(it.id, it.title) }
+        val allowSortAndFilters = effectiveSpec == null || effectiveSpec.supportsSearchWithFilters
+        val encodedFilters = if (allowSortAndFilters) {
+            SourceFilterWireCodec.encodeFiltersToJsonObject(filters, effectiveSpec)
+        } else {
+            null
+        }
+        val effectiveSort = if (allowSortAndFilters) sort?.trim()?.takeIf { it.isNotEmpty() } else null
+        return guarded {
+            requireCapability(PluginCapability.SEARCH)
+            val arg = buildJsonObject {
+                put("query", query)
+                if (cursor != null) put("cursor", cursor)
+                if (kind != null) put("kind", kind.name.lowercase(Locale.ROOT))
+                if (effectiveSort != null) put("sort", effectiveSort)
+                if (encodedFilters != null) put("filters", encodedFilters)
+            }
+            val raw = runtime.invoke("search", arg)
+            mapper.mapItemPage(raw).also { page ->
+                page.items.forEach { rememberTitle(it.id, it.title) }
+            }
         }
     }
 
@@ -349,9 +427,12 @@ class PluginMediaSource(
 
     override suspend fun filters(categoryId: String): FiltersSpec = guarded {
         requireCapability(PluginCapability.FILTERS)
+        filtersSpecCache[categoryId]?.let { return@guarded it }
         val arg = buildJsonObject { put("categoryId", categoryId) }
         val raw = runtime.invoke("filters", arg)
-        mapper.mapFilters(raw)
+        mapper.mapFilters(raw).also { spec ->
+            filtersSpecCache[categoryId] = spec
+        }
     }
 
     override suspend fun danmaku(itemId: String, fromMs: Long, toMs: Long): List<DanmakuItem> = guarded {
@@ -457,7 +538,10 @@ class PluginMediaSource(
         }
         val raw = runtime.invoke("login")
         mapper.mapFormLogin(raw).also { res ->
-            if (res.ok) onAuthSuccess?.invoke(res.user)
+            if (res.ok) {
+                clearFilterCache()
+                onAuthSuccess?.invoke(res.user)
+            }
         }
     }
 
@@ -491,12 +575,14 @@ class PluginMediaSource(
         val raw = runtime.invoke("loginPoll", arg)
         mapper.mapLoginPoll(raw).also { res ->
             if (res.status == LoginPollStatus.DONE) {
+                clearFilterCache()
                 onAuthSuccess?.invoke(res.user)
             }
         }
     }
 
     override suspend fun logout() = guarded {
+        clearFilterCache()
         try {
             runtime.invoke("logout")
         } catch (_: Exception) {
@@ -512,11 +598,30 @@ class PluginMediaSource(
     internal fun collectLiveSecretValues(): List<String> = runtime.collectLiveSecretValues()
 
     suspend fun shutdown() {
+        clearFilterCache()
         runtime.shutdown()
     }
 
     override fun close() {
+        clearFilterCache()
         runtime.close()
+    }
+
+    private suspend fun resolveFiltersSpecForWire(
+        categoryId: String,
+        filters: Map<String, FilterSelection>,
+    ): FiltersSpec? {
+        if (filters.isEmpty()) return null
+        filtersSpecCache[categoryId]?.let { return it }
+        if (!supportsFilters) return null
+        if (filters.values.none { it is FilterSelection.Multi }) return null
+        return try {
+            filters(categoryId)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun rememberTitle(itemId: String, title: String) {
@@ -543,6 +648,7 @@ class PluginMediaSource(
 
     companion object {
         const val MAX_KNOWN_TITLES = 512
+        const val MAX_CACHED_FILTER_SCOPES = 64
         const val DANMAKU_CALL_TIMEOUT_MS = 5_000L
         const val METADATA_CALL_TIMEOUT_MS = 10_000L
         fun sourceIdFor(instanceId: String): String = "plugin:$instanceId"

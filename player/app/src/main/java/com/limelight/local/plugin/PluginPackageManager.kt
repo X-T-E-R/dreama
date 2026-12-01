@@ -599,6 +599,7 @@ class PluginPackageManager(
     private val instanceLocks = ConcurrentHashMap<String, Mutex>()
     private val activeStagingDirs = ConcurrentHashMap.newKeySet<String>()
     private val activeProbeDirs = ConcurrentHashMap.newKeySet<String>()
+    private val activeAuthStagingDirs = ConcurrentHashMap.newKeySet<String>()
     private val pluginStateListeners = CopyOnWriteArrayList<(String) -> Unit>()
 
     fun addPluginStateListener(listener: (String) -> Unit) {
@@ -668,6 +669,11 @@ class PluginPackageManager(
         rootDir.listFiles { f -> f.isDirectory && f.name.startsWith(".probe-") }?.forEach { probeDir ->
             if (probeDir.name !in activeProbeDirs) {
                 runCatching { probeDir.deleteRecursively() }
+            }
+        }
+        rootDir.listFiles { f -> f.isDirectory && f.name.startsWith(".auth-staging-") }?.forEach { authDir ->
+            if (authDir.name !in activeAuthStagingDirs) {
+                runCatching { authDir.deleteRecursively() }
             }
         }
         val pluginDirs = packagesDir.listFiles { f -> f.isDirectory } ?: return
@@ -1412,12 +1418,12 @@ class PluginPackageManager(
         instanceId: String,
         dnsResolver: ((String) -> List<java.net.InetAddress>)? = null,
     ): PluginMediaSource {
-        activeSources[instanceId]?.let { return it }
+        activeSources[instanceId]?.takeIf { !it.isClosed }?.let { return it }
         val initialInst = store.getInstance(instanceId)
             ?: throw SourceNeedsSetupException("找不到这个播放源的配置，请重新添加。")
         return pluginLockFor(initialInst.pluginId).withLock {
             lockFor(instanceId).withLock {
-                activeSources[instanceId]?.let { return@withLock it }
+                activeSources[instanceId]?.takeIf { !it.isClosed }?.let { return@withLock it }
                 val inst = store.getInstance(instanceId)
                     ?: throw SourceNeedsSetupException("找不到这个播放源的配置，请重新添加。")
                 val pkg = store.getPackage(inst.pluginId)
@@ -1615,6 +1621,260 @@ class PluginPackageManager(
             )
             activeMetadataSources[pluginId] = source
             source
+        }
+    }
+
+    /**
+     * Handle for an isolated QR/DEVICE interactive auth attempt whose storage and cookie jar live
+     * strictly inside [stagingDir] until explicitly committed via [commitIsolatedAuthSession] or
+     * discarded via [discardIsolatedAuthSession].
+     */
+    class IsolatedPluginAuthSession internal constructor(
+        val pluginId: String,
+        val manifest: PluginManifest,
+        val source: PluginMediaSource,
+        internal val storage: InstanceStorage,
+        internal val cookieJar: PluginCookieJar,
+        internal val stagingDir: File,
+    )
+
+    /**
+     * Opens an isolated [PluginMediaSource] for QR/DEVICE login whose storage, cookies, and
+     * `onAuthSuccess` callback are completely detached from any live instance.
+     *
+     * When [seedFromInstanceId] is non-null (re-authenticating an existing instance), copies its
+     * encrypted `storage.enc` and `cookies.enc` into a staging directory so device IDs / non-auth
+     * keys carry over while the live instance's session remains 100% untouched on cancel/timeout/error.
+     */
+    suspend fun openIsolatedAuthSession(
+        pluginId: String,
+        displayName: String,
+        config: Map<String, JsonElement>,
+        seedFromInstanceId: String? = null,
+        dnsResolver: ((String) -> List<java.net.InetAddress>)? = null,
+    ): IsolatedPluginAuthSession {
+        val stagingName = ".auth-staging-${UUID.randomUUID()}"
+        val stagingDir = File(rootDir, stagingName)
+        activeAuthStagingDirs += stagingName
+        try {
+            return pluginLockFor(pluginId).withLock {
+                val pkg = store.getPackage(pluginId)
+                    ?: throw SourceNeedsSetupException("找不到已安装的插件：$pluginId")
+                if (!pkg.enabled) {
+                    throw SourceNeedsSetupException("这个插件已停用，请先在插件管理中启用。")
+                }
+                if (pkg.needsPermissionReconfirm) {
+                    throw SourceNeedsSetupException("插件更新后申请了更多权限，请先重新确认后再使用。")
+                }
+                val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
+                val pkgDir = File(pkg.packagePath)
+                val mainJs = File(pkgDir, "main.js").readText(Charsets.UTF_8)
+                val locale = PluginLocale.fromPackageDir(pkgDir, deviceInfo.locale)
+                val localizedManifest = locale.localizeManifest(manifest)
+                val mergedConfig = applyConfigDefaults(manifest, config)
+
+                stagingDir.mkdirs()
+                if (!seedFromInstanceId.isNullOrBlank()) {
+                    lockFor(seedFromInstanceId).withLock {
+                        sharedCookieJars[seedFromInstanceId]?.flush()
+                        val liveDir = File(instancesDir, seedFromInstanceId)
+                        val liveStorage = File(liveDir, "storage.enc")
+                        if (liveStorage.isFile) {
+                            liveStorage.copyTo(File(stagingDir, "storage.enc"), overwrite = true)
+                        }
+                        val liveCookies = File(liveDir, "cookies.enc")
+                        if (liveCookies.isFile) {
+                            liveCookies.copyTo(File(stagingDir, "cookies.enc"), overwrite = true)
+                        }
+                    }
+                }
+
+                val storage = InstanceStorage(File(stagingDir, "storage.enc"), secretBox)
+                val cookieJar = PluginCookieJar(
+                    file = File(stagingDir, "cookies.enc"),
+                    secretBox = secretBox,
+                )
+                val passwordValues = manifest.passwordConfigKeys()
+                    .mapNotNull { k -> (mergedConfig[k] as? JsonPrimitive)?.content }
+                val synthId = "auth-staging:${seedFromInstanceId ?: pluginId}"
+                val logger = PluginLogger(
+                    pluginId = manifest.id,
+                    instanceId = synthId,
+                    knownSecretsProvider = {
+                        val out = LinkedHashSet<String>()
+                        out += passwordValues
+                        out += cookieJar.allCookieValues()
+                        out += storage.allSecretLikeValues()
+                        out
+                    },
+                )
+                val userHosts = NetworkPolicy.extractUserHosts(manifest, mergedConfig)
+                val policy = if (dnsResolver != null) {
+                    NetworkPolicy(manifest.permissions, userHosts, dnsResolver)
+                } else {
+                    NetworkPolicy(manifest.permissions, userHosts)
+                }
+                val fetchGateway = PluginFetchGateway(
+                    policy = policy,
+                    cookieJar = cookieJar,
+                    baseClient = okHttpClient,
+                )
+                val runtime = PluginRuntime(
+                    manifest = localizedManifest,
+                    instanceId = synthId,
+                    mainJsSource = mainJs,
+                    config = mergedConfig,
+                    fetchGateway = fetchGateway,
+                    storage = storage,
+                    cookieJar = cookieJar,
+                    logger = logger,
+                    locale = locale,
+                    deviceInfo = deviceInfo,
+                    androidContext = androidContext,
+                )
+                val mapper = PluginProtocolMapper(policy, logger, androidContext)
+                val source = PluginMediaSource(
+                    instanceId = synthId,
+                    displayName = displayName.ifBlank { localizedManifest.name },
+                    manifest = localizedManifest,
+                    runtime = runtime,
+                    mapper = mapper,
+                    okHttpClient = okHttpClient,
+                    stateGuard = {
+                        val latestPkg = store.getPackage(manifest.id)
+                        if (latestPkg == null || !latestPkg.enabled) {
+                            throw SourceNeedsSetupException("这个插件已停用，请先在插件管理中启用。")
+                        }
+                        if (latestPkg.needsPermissionReconfirm) {
+                            throw SourceNeedsSetupException("插件更新后申请了更多权限，请先重新确认后再使用。")
+                        }
+                    },
+                    // Intentionally null: isolated staging NEVER mutates Room until atomic commit
+                    onNeedsAuth = null,
+                    onAuthSuccess = null,
+                    onLoggedOut = null,
+                    androidContext = androidContext,
+                )
+                IsolatedPluginAuthSession(
+                    pluginId = manifest.id,
+                    manifest = localizedManifest,
+                    source = source,
+                    storage = storage,
+                    cookieJar = cookieJar,
+                    stagingDir = stagingDir,
+                )
+            }
+        } catch (t: Throwable) {
+            runCatching { stagingDir.deleteRecursively() }
+            activeAuthStagingDirs -= stagingName
+            throw t
+        }
+    }
+
+    /**
+     * Atomically commits a completed [IsolatedPluginAuthSession] into either an existing instance
+     * ([targetInstanceId] != null) or a brand-new instance ([targetInstanceId] == null), replacing
+     * encrypted storage & cookie jar, shutting down stale runtimes, and persisting `AUTHENTICATED`.
+     */
+    suspend fun commitIsolatedAuthSession(
+        session: IsolatedPluginAuthSession,
+        targetInstanceId: String?,
+        displayName: String,
+        config: Map<String, JsonElement>,
+        user: UserProfile?,
+    ): PluginInstanceEntity {
+        session.cookieJar.flush()
+        val userJson = user?.let {
+            buildJsonObject {
+                put("name", it.name)
+                it.avatar?.let { av -> put("avatar", av.url) }
+            }.toString()
+        }
+        val committed = pluginLockFor(session.pluginId).withLock {
+            val pkg = store.getPackage(session.pluginId)
+                ?: throw PackageInstallException("找不到对应插件：${session.pluginId}")
+            val manifest = ManifestParser.parseAndValidate(pkg.manifestJson)
+            val mergedConfig = applyConfigDefaults(manifest, config)
+            val encryptedConfig = secretBox.encryptToBase64(JsonObject(mergedConfig).toString())
+            val resolvedId = if (!targetInstanceId.isNullOrBlank()) {
+                targetInstanceId
+            } else {
+                if (!manifest.multiInstance && store.listInstancesForPlugin(session.pluginId).isNotEmpty()) {
+                    throw PackageInstallException("插件「${manifest.name}」不支持添加多个实例")
+                }
+                UUID.randomUUID().toString()
+            }
+            lockFor(resolvedId).withLock {
+                val now = clockMs()
+                val existing = if (!targetInstanceId.isNullOrBlank()) {
+                    val found = store.getInstance(resolvedId)
+                        ?: throw PackageInstallException("找不到插件实例：$resolvedId")
+                    if (found.pluginId != session.pluginId) {
+                        throw PackageInstallException("实例与插件类型不匹配")
+                    }
+                    found
+                } else {
+                    null
+                }
+                // Shut down stale runtime and evict in-memory caches BEFORE replacing files on disk
+                activeSources.remove(resolvedId)?.shutdown()
+                sharedStorages.remove(resolvedId)
+                sharedCookieJars.remove(resolvedId)
+
+                val liveDir = File(instancesDir, resolvedId).apply { mkdirs() }
+                replaceEncryptedFileAtomically(File(session.stagingDir, "storage.enc"), File(liveDir, "storage.enc"))
+                replaceEncryptedFileAtomically(File(session.stagingDir, "cookies.enc"), File(liveDir, "cookies.enc"))
+
+                val entity = if (existing != null) {
+                    existing.copy(
+                        displayName = displayName.ifBlank { existing.displayName },
+                        encryptedConfig = encryptedConfig,
+                        authState = "AUTHENTICATED",
+                        authUserJson = userJson,
+                        updatedAt = now,
+                    )
+                } else {
+                    PluginInstanceEntity(
+                        instanceId = resolvedId,
+                        pluginId = session.pluginId,
+                        displayName = displayName.ifBlank { session.manifest.name },
+                        encryptedConfig = encryptedConfig,
+                        enabled = true,
+                        authState = "AUTHENTICATED",
+                        authUserJson = userJson,
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                }
+                store.upsertInstance(entity)
+                entity
+            }.also {
+                activeMetadataSources.remove(session.pluginId)?.shutdown()
+            }
+        }
+        notifyPluginStateInvalidated(session.pluginId)
+        discardIsolatedAuthSession(session)
+        return committed
+    }
+
+    /** Closes and deletes an [IsolatedPluginAuthSession] without touching any live instance. */
+    suspend fun discardIsolatedAuthSession(session: IsolatedPluginAuthSession) {
+        runCatching { session.source.shutdown() }
+        runCatching { session.stagingDir.deleteRecursively() }
+        activeAuthStagingDirs -= session.stagingDir.name
+    }
+
+    private fun replaceEncryptedFileAtomically(stagedFile: File, targetFile: File) {
+        if (!stagedFile.isFile) {
+            if (targetFile.exists()) targetFile.delete()
+            return
+        }
+        targetFile.parentFile?.mkdirs()
+        val tmp = File(targetFile.parentFile, "${targetFile.name}.swap.${UUID.randomUUID().toString().take(8)}")
+        stagedFile.copyTo(tmp, overwrite = true)
+        if (!tmp.renameTo(targetFile)) {
+            tmp.copyTo(targetFile, overwrite = true)
+            tmp.delete()
         }
     }
 

@@ -476,6 +476,38 @@ export class NetworkPolicy {
     return url;
   }
 
+  validateLiveDanmakuHostPrecheck(rawUrl, provider = '') {
+    const url = this._parseAndCheckScheme(rawUrl, null);
+    if (url.protocol !== 'https:') {
+      throw new NetworkPolicyError(`直播弹幕连接仅允许使用 WSS/HTTPS：${rawUrl}`);
+    }
+    const host = canonicalizeHost(url.hostname);
+    this._rejectForbiddenHostName(host);
+
+    const parsedIp = parseAnyIpLiteral(host);
+    if (parsedIp) {
+      this._checkNoAlwaysBlocked(host, [parsedIp]);
+      if (isPrivateBytes(parsedIp)) {
+        throw new NetworkPolicyError(`直播弹幕禁止连接私有/局域网地址：${host}`);
+      }
+    } else if (isLocalDomain(host)) {
+      throw new NetworkPolicyError(`直播弹幕禁止连接局域网域名：${host}`);
+    }
+
+    const inDeclaredHosts = matchesWhitelist(host, this.permissions.hosts);
+    const hasBiliDeclared = (this.permissions.hosts || []).some((p) => {
+      const clean = canonicalizeHost(String(p || '').replace(/^\*\./, ''));
+      return clean === 'bilibili.com' || clean.endsWith('.bilibili.com');
+    });
+    const inPinnedBili = String(provider || '').toLowerCase() === 'bilibili' &&
+      hasBiliDeclared &&
+      matchesWhitelist(host, ['chat.bilibili.com', '*.chat.bilibili.com', '*.live.bilibili.com']);
+    if (!inDeclaredHosts && !inPinnedBili) {
+      throw new NetworkPolicyError(`直播弹幕主机不在插件声明的白名单或受信任直播域内：${host}`);
+    }
+    return url;
+  }
+
   validatePlaybackUrlSyntax(rawUrl) {
     return this.validateResourceUrlPrecheck(rawUrl);
   }

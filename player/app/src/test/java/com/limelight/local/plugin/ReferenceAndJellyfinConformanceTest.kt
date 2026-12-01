@@ -1,5 +1,7 @@
 package com.limelight.local.plugin
 
+import com.limelight.local.media.FilterGroupKind
+import com.limelight.local.media.FilterSelection
 import com.limelight.local.media.ItemKind
 import com.limelight.local.media.ItemNotFoundException
 import com.limelight.local.media.MediaSource
@@ -129,7 +131,11 @@ class ReferenceAndJellyfinConformanceTest {
             assertEquals(2, libPage2.items.size)
             assertNull(libPage2.nextPage)
 
-            val filtered = source.browseCursor("cat-library", sort = "rating_desc", filters = mapOf("stereo" to "sbs"))
+            val filtered = source.browseCursor(
+                "cat-library",
+                sort = "rating_desc",
+                filters = mapOf("stereo" to FilterSelection.Single("sbs")),
+            )
             assertEquals(1, filtered.items.size)
             assertEquals("movie-full", filtered.items[0].id)
 
@@ -221,7 +227,16 @@ class ReferenceAndJellyfinConformanceTest {
             assertTrue(source.suggest("星").isNotEmpty())
             val filters = source.filters("cat-library")
             assertEquals(3, filters.sorts.size)
-            assertEquals(1, filters.filters.size)
+            assertEquals(4, filters.filters.size)
+            assertEquals(FilterGroupKind.SELECT, filters.groupByKey("stereo")?.kind)
+            assertEquals(FilterGroupKind.MULTI, filters.groupByKey("tags")?.kind)
+            assertEquals(2, filters.groupByKey("tags")?.sections?.size)
+            assertEquals("broad", filters.groupByKey("tags")?.pairedToggle?.key)
+            assertEquals(FilterGroupKind.YEAR_MONTH, filters.groupByKey("release")?.kind)
+            assertEquals(FilterGroupKind.TOGGLE, filters.groupByKey("playableOnly")?.kind)
+            assertTrue(filters.supportsSearchWithFilters)
+            assertTrue(filters.supportsBrowseQuery)
+            assertTrue(filters.supportsHideWatched)
 
             val dmSeg1 = source.danmaku("multipart-p1", 0L, 60_000L)
             val dmSeg2 = source.danmaku("multipart-p1", 60_000L, 120_000L)

@@ -570,6 +570,27 @@ class DanmakuEngine(
         return ((m.overhangDeg / speedDeg) * 1000.0f * playbackSpeed).roundToLong().coerceAtLeast(0L)
     }
 
+    /**
+     * Enqueues real-time live danmaku items (e.g. from native [BiliLiveDanmakuSource]) directly
+     * into the bounded wait queue without touching VOD window buckets or QuickJS.
+     */
+    fun ingestLiveItems(items: List<DanmakuRawItem>) {
+        if (items.isEmpty() || !settings.on || paused || scrubbing) return
+        var addedAny = false
+        for (raw in items) {
+            if (settings.isBlocked(raw.mode, raw.colorRgb)) continue
+            while (waitQueue.size >= MAX_LIVE_WAIT_QUEUE) {
+                waitQueue.removeFirst()
+                droppedCount++
+            }
+            waitQueue.addLast(WaitingItem(raw, timelineRealMs))
+            addedAny = true
+        }
+        if (addedAny) {
+            dirtySnapshot = true
+        }
+    }
+
     fun ingestWindowItems(items: List<DanmakuRawItem>, windowIndex: Int = -1) {
         if (windowIndex >= 0 && mediaCursorReady) {
             val curWin = windowIndexFor(lastMediaMs)
@@ -1817,6 +1838,7 @@ class DanmakuEngine(
         const val FIXED_FADE_REAL_MS = 150L
         const val MAX_BOTTOM_ROWS = 3
         const val MAX_ITEMS_PER_WINDOW = DanmakuWindowFetcher.MAX_ITEMS_PER_WINDOW
+        const val MAX_LIVE_WAIT_QUEUE = 120
         const val SEEK_BACKWARD_GUARD_MS = 1_500L
         const val SEEK_FORWARD_GUARD_MS = 1_500L
         const val PREVIEW_HYSTERESIS_MS = 1_000L
