@@ -101,6 +101,8 @@ class SubtitleSessionManager @JvmOverloads constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val probeConnectDeadlineMs: Long = DEFAULT_PROBE_CONNECT_DEADLINE_MS,
     private val bodyReadDeadlineMs: Long = DEFAULT_BODY_READ_DEADLINE_MS,
+    private val xunleiFetcher: XunleiCidSubtitleFetcher? = null,
+    private val xunleiCidResolver: ((Uri, Map<String, String>) -> String?)? = null,
 ) : SubtitlePlaybackSink, Closeable {
 
     private val thread = HandlerThread("depth3d-subtitle").apply { start() }
@@ -263,6 +265,45 @@ class SubtitleSessionManager @JvmOverloads constructor(
         setActiveProbeJob(job, probeRootToken)
     }
 
+    /**
+     * Hot-loads a subtitle file uploaded from the `:9978` smartphone remote console right into
+     * the active playback session, parsing and selecting it immediately.
+     */
+    fun injectUploadedSubtitle(filename: String, content: ByteArray): Boolean {
+        if (closed.get() || glUnavailable.get() || content.isEmpty() || content.size > SubtitleParsers.MAX_SUBTITLE_BYTES) {
+            return false
+        }
+        val ext = filename.substringAfterLast('.', "srt").lowercase(Locale.US)
+        val cues = runCatching { SubtitleParsers.parse(content, ext, filename) }.getOrNull() ?: return false
+        if (cues.isEmpty()) return false
+        val trackId = "remote|upload=${System.currentTimeMillis()}|$filename"
+        val spec = ExternalSubtitleSpec(
+            id = trackId,
+            label = "${filename.substringBeforeLast('.', filename).take(28)} [手机上传]",
+            language = null,
+            formatHint = ext,
+            fileNameHint = filename,
+            isDefault = true,
+            origin = SubtitleTrackOrigin.EXTERNAL_SIDECAR,
+            loader = { content },
+        )
+        post {
+            if (closed.get() || glUnavailable.get()) return@post
+            externalSpecs[trackId] = spec
+            parsedCache[trackId] = cues
+            val descriptors = externalSpecs.values.map { s ->
+                ExternalSubtitleDescriptor(s.id, s.label, s.language, s.id == trackId, s.origin)
+            }
+            onExternalTracksDiscovered(descriptors)
+            val loadGen = controller.beginExternalLoad(trackId)
+            controller.onExternalLoadSucceeded(loadGen, trackId, cues)
+            onExternalLoadFailedChanged(trackId, false)
+            evaluateAndPushOnWorker(forceUpload = true)
+            scheduleTickIfNeeded()
+        }
+        return true
+    }
+
     /** Activates OFF, an embedded ExoPlayer track, an unsupported track, or an external track. */
     fun selectTrack(trackId: String?, isExternal: Boolean, isUnsupported: Boolean) {
         // S5: immediately disconnect any in-flight external fetch for the previous track
@@ -367,6 +408,17 @@ class SubtitleSessionManager @JvmOverloads constructor(
         post {
             controller.updateScreenContext(screenFovDeg, videoAspectRatio, actualScreenFovDeg, screenDistM)
             controller.updateSettings(settings)
+            if (!glUnavailable.get()) {
+                evaluateAndPushOnWorker(forceUpload = false)
+                scheduleTickIfNeeded()
+            }
+        }
+    }
+
+    /** Updates active Bluetooth audio output lag compensation in ms (`[-500, +500]`). */
+    fun setBluetoothAudioLagMs(lagMs: Long) {
+        post {
+            controller.setBluetoothAudioLagMs(lagMs)
             if (!glUnavailable.get()) {
                 evaluateAndPushOnWorker(forceUpload = false)
                 scheduleTickIfNeeded()
@@ -672,6 +724,23 @@ class SubtitleSessionManager @JvmOverloads constructor(
                     // Missing sidecar (404 / refused) is normal and must NEVER disrupt playback
                 } finally {
                     probeRootToken.unregister(childLink)
+                }
+            }
+        }
+        // Keyless Xunlei 60KB-CID auto-subtitle fallback when no sibling sidecars were found
+        // Supports file://, content://, smb:// (via xunleiCidResolver), and http(s)://
+        val xl = xunleiFetcher
+        if (out.isEmpty() && xl != null) {
+            coroutineContextCheck()
+            val cid = xunleiCidResolver?.invoke(videoUri, reqHeaders) ?: when (scheme) {
+                "file" -> videoUri.path?.let { XunleiCidSubtitleFetcher.computeCidFromFile(File(it)) }
+                "http", "https" -> xl.computeCidFromHttp(videoUri.toString(), reqHeaders)
+                else -> null
+            }
+            if (!cid.isNullOrBlank()) {
+                val ranked = xl.fetchCandidatesByCid(cid)
+                if (ranked.isNotEmpty()) {
+                    out.addAll(xl.toExternalSubtitleSpecs(ranked))
                 }
             }
         }

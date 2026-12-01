@@ -9,10 +9,12 @@ import com.limelight.local.library.PluginFavoriteKey
 import com.limelight.local.media.LocalVideoSource
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.media.WebDavStore
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.search.SearchHistoryStore
 import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbStore
+import com.limelight.local.usb.UsbVolumeHelper
 import com.limelight.local.wall.PluginHost
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -37,17 +39,20 @@ class ForgottenPinReset(
     private val ops: Ops,
 ) {
     interface Ops {
-        /** Wipes every stored search query: past queries can name what the protected sources held. */
+        /** Wipes every stored search query and structured filter preset in one atomic commit. */
         suspend fun clearSearchHistory()
 
-        /** Forgets the saved WebDAV / Dreama Host server and its password. */
-        suspend fun deleteWebDav()
+        /** Forgets the saved WebDAV server [sourceId] and its credentials without touching siblings. */
+        suspend fun deleteWebDav(sourceId: String)
 
         /** Deletes a plugin instance with its stored credentials, favorites and Home rows. */
         suspend fun deletePluginInstance(instanceId: String)
 
         /** Deletes a saved SMB share and its password, if there is one with [sourceId]. */
         suspend fun deleteSmb(sourceId: String)
+
+        /** Revokes any persisted SAF grant for a USB OTG source without touching physical media. */
+        suspend fun revokeUsbAccess(sourceId: String) = Unit
 
         suspend fun deleteProgress(sourceId: String)
 
@@ -79,21 +84,45 @@ class ForgottenPinReset(
         // Before the PIN goes, so no PIN-less moment still shows them
         ops.clearSearchHistory()
         val protectedIds = controller.beginForgottenPinReset()
+        val keptHiddenIds = LinkedHashSet<String>()
+        val removeLibraryIds = LinkedHashSet<String>()
         for (id in protectedIds) {
             ops.deleteProgress(id)
             when {
-                id == LocalVideoSource.ID ->
+                id == LocalVideoSource.ID -> {
+                    keptHiddenIds += id
                     controller.setFlags(id, SourcePrivacyFlags(hidden = true, locked = false))
-                id == WebDavSource.ID -> ops.deleteWebDav()
-                id.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX) ->
+                }
+                UsbVolumeHelper.isUsbSourceId(id) -> {
+                    ops.revokeUsbAccess(id)
+                    keptHiddenIds += id
+                    removeLibraryIds += id
+                    controller.setFlags(id, SourcePrivacyFlags(hidden = true, locked = false))
+                }
+                id == WebDavSource.ID || id.startsWith(WebDavStore.ID_PREFIX) -> {
+                    ops.deleteWebDav(id)
+                    removeLibraryIds += id
+                }
+                id.startsWith(PluginHost.PLUGIN_SOURCE_PREFIX) -> {
                     ops.deletePluginInstance(id.removePrefix(PluginHost.PLUGIN_SOURCE_PREFIX))
-                else -> ops.deleteSmb(id)
+                    removeLibraryIds += id
+                }
+                SmbStore.isSmbSourceId(id) || id.startsWith("smb:") -> {
+                    ops.deleteSmb(id)
+                    removeLibraryIds += id
+                }
+                else -> {
+                    // Unknown/non-deletable source kinds stay hidden rather than falling through to deleteSmb
+                    keptHiddenIds += id
+                    removeLibraryIds += id
+                    controller.setFlags(id, SourcePrivacyFlags(hidden = true, locked = false))
+                }
             }
         }
-        val removed = protectedIds - LocalVideoSource.ID
+        val removedFlags = protectedIds - keptHiddenIds
         ops.forgetInMemory(protectedIds)
-        for (id in removed) ops.removeLibrary(id)
-        for (id in removed) controller.removeSource(id)
+        for (id in removeLibraryIds) ops.removeLibrary(id)
+        for (id in removedFlags) controller.removeSource(id)
         controller.finishForgottenPinReset()
         ops.onFinished(protectedIds)
         protectedIds
@@ -121,7 +150,14 @@ internal class AppForgottenPinOps(
         each { it.onSearchHistoryCleared() }
     }
 
-    override suspend fun deleteWebDav() = withContext(Dispatchers.IO) { WebDav.clear(app) }
+    override suspend fun deleteWebDav(sourceId: String) = withContext(Dispatchers.IO) {
+        WebDav.removeServer(app, sourceId)
+    }
+
+    override suspend fun revokeUsbAccess(sourceId: String) = withContext(Dispatchers.IO) {
+        UsbVolumeHelper.revokeSafTreeForSource(app, sourceId)
+        Unit
+    }
 
     override suspend fun deletePluginInstance(instanceId: String) {
         val host = PluginHost.get(app)

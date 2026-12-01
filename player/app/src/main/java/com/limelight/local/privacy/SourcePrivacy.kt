@@ -19,6 +19,8 @@ import com.limelight.local.media.WebDavSource
 import com.limelight.local.plugin.PluginMediaSource
 import com.limelight.local.smb.SmbPaths
 import com.limelight.local.smb.SmbStore
+import com.limelight.local.usb.UsbVolumeHelper
+import java.net.URI
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +28,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -259,8 +262,7 @@ object PrivacyLaunchGate {
     fun stamp(intent: Intent): Intent = intent.putExtra(EXTRA_TOKEN, SourcePrivacy.launchToken)
 
     /**
-     * The configured sources a player intent plays from. Pure, for tests: [smbSourceIdFor] maps
-     * an `smb://` URL to its saved share's id, [webDavBase] is the saved server's base URL.
+     * The configured sources a player intent plays from (legacy single-WebDAV overload for tests).
      */
     fun candidateSourceIds(
         pluginInstanceId: String?,
@@ -268,33 +270,131 @@ object PrivacyLaunchGate {
         dataUri: String?,
         smbSourceIdFor: (String) -> String?,
         webDavBase: String?,
+    ): Set<String> = candidateSourceIds(
+        pluginInstanceId = pluginInstanceId,
+        sourceIdExtra = sourceIdExtra,
+        dataUri = dataUri,
+        smbSourceIdFor = smbSourceIdFor,
+        webDavServers = webDavBase?.let { listOf(WebDavSource.ID to it) }.orEmpty(),
+        usbSourceIdsFor = { emptySet() },
+    )
+
+    /**
+     * The configured sources a player intent or URI plays from across plugins, explicit sourceId,
+     * SMB shares, ALL configured multi-WebDAV servers (by normalized origin, effective port, and
+     * path segment), and mounted USB OTG / persisted SAF tree volumes. Overlapping matches all
+     * contribute so strict protection wins.
+     */
+    fun candidateSourceIds(
+        pluginInstanceId: String?,
+        sourceIdExtra: String?,
+        dataUri: String?,
+        smbSourceIdFor: (String) -> String?,
+        webDavServers: List<Pair<String, String>>,
+        usbSourceIdsFor: (String) -> Set<String> = { emptySet() },
     ): Set<String> {
         val out = LinkedHashSet<String>()
         pluginInstanceId?.trim()?.takeIf { it.isNotEmpty() }?.let { out += PluginMediaSource.sourceIdFor(it) }
         sourceIdExtra?.trim()?.takeIf { it.isNotEmpty() }?.let { out += it }
-        if (dataUri != null) {
+        if (!dataUri.isNullOrBlank()) {
             if (dataUri.startsWith("smb://", ignoreCase = true)) {
                 smbSourceIdFor(dataUri)?.let { out += it }
                 SmbPaths.parse(dataUri)?.sourceId?.let { out += it }
-            } else if (webDavBase != null && isUnderBase(dataUri, webDavBase)) {
-                out += WebDavSource.ID
+            } else {
+                for ((davId, davBase) in webDavServers) {
+                    if (isUnderBase(dataUri, davBase)) {
+                        out += davId
+                    }
+                }
+                out += usbSourceIdsFor(dataUri)
             }
         }
         return out
     }
 
+    /** Resolves all candidate source IDs for an app-side URI / source / plugin target. */
+    @JvmStatic
+    fun candidateSourceIdsForApp(
+        context: Context,
+        pluginInstanceId: String? = null,
+        sourceIdExtra: String? = null,
+        dataUri: String? = null,
+    ): Set<String> {
+        val app = context.applicationContext ?: context
+        val smbStore = SmbStore.of(app)
+        val davServers = WebDav.loadAll(app).map { it.id to it.base }
+        return candidateSourceIds(
+            pluginInstanceId = pluginInstanceId,
+            sourceIdExtra = sourceIdExtra,
+            dataUri = dataUri,
+            smbSourceIdFor = { url -> SmbPaths.parse(url)?.let(smbStore::resolve)?.id },
+            webDavServers = davServers,
+            usbSourceIdsFor = { uri -> UsbVolumeHelper.resolveSourceIdsForUri(app, uri) },
+        )
+    }
+
     internal fun isUnderBase(url: String, base: String): Boolean {
-        val b = base.trimEnd('/')
+        val b = base.trim().trimEnd('/')
         if (b.isEmpty()) return false
+        val parsedUrl = runCatching { URI(url.trim()) }.getOrNull()
+        val parsedBase = runCatching { URI(b) }.getOrNull()
+        if (parsedUrl != null && parsedBase != null &&
+            !parsedUrl.scheme.isNullOrEmpty() && !parsedBase.scheme.isNullOrEmpty() &&
+            !parsedUrl.host.isNullOrEmpty() && !parsedBase.host.isNullOrEmpty()
+        ) {
+            if (!parsedUrl.scheme.equals(parsedBase.scheme, ignoreCase = true)) return false
+            if (!parsedUrl.host.equals(parsedBase.host, ignoreCase = true)) return false
+            val urlPort = effectivePort(parsedUrl)
+            val basePort = effectivePort(parsedBase)
+            if (urlPort != basePort) return false
+            val basePath = (parsedBase.rawPath ?: "").trimEnd('/')
+            val urlPath = (parsedUrl.rawPath ?: "")
+            if (basePath.isEmpty()) {
+                return urlPath.isEmpty() || urlPath.startsWith("/")
+            }
+            if (!urlPath.startsWith(basePath)) return false
+            return urlPath.length == basePath.length || urlPath[basePath.length] == '/'
+        }
         if (!url.regionMatches(0, b, 0, b.length, ignoreCase = true)) return false
         return url.length == b.length || url[b.length] == '/' || url[b.length] == '?'
     }
 
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port > 0) return uri.port
+        return when (uri.scheme?.lowercase()) {
+            "http" -> 80
+            "https" -> 443
+            else -> -1
+        }
+    }
+
+    /**
+     * Checks whether playing [dataUri] / [sourceIdExtra] / [pluginInstanceId] is allowed under the
+     * current privacy state (used for DLNA cast re-verification, `onNewIntent`, and queue switches).
+     */
+    @JvmStatic
+    fun isPlaybackAllowedNow(
+        context: Context,
+        pluginInstanceId: String? = null,
+        sourceIdExtra: String? = null,
+        dataUri: String? = null,
+    ): Boolean {
+        if (!SourcePrivacy.isInitialized) return true
+        val ids = candidateSourceIdsForApp(
+            context = context,
+            pluginInstanceId = pluginInstanceId,
+            sourceIdExtra = sourceIdExtra,
+            dataUri = dataUri,
+        )
+        if (ids.isEmpty()) return true
+        return SourcePrivacy.launchVerdictBlocking(ids) == LaunchVerdict.PLAY
+    }
+
     /**
      * First thing the player does with an intent. True when the intent was not built by this
-     * app and targets a locked or hidden source: it has been handed to the wall (which asks for
-     * the PIN, or says the source is hidden) and must not be played. An intent whose extras
-     * cannot even be read is refused the same way, without the hand-over.
+     * app (or carries a LAN DLNA cast URI) and targets a locked or hidden source: it has been
+     * handed to the wall (which asks for the PIN, or says the source is hidden) and must not be
+     * played. An intent whose extras cannot even be read is refused the same way.
      */
     @JvmStatic
     fun interceptIfLocked(activity: Activity, intent: Intent?): Boolean {
@@ -302,15 +402,14 @@ object PrivacyLaunchGate {
         val pending: Bundle
         val ids: Set<String>
         try {
-            if (SourcePrivacy.isTrustedLaunch(intent.getStringExtra(EXTRA_TOKEN))) return false
+            val isDlnaCast = intent.hasExtra(LocalPlayerXR.EXTRA_CAST_ID)
+            if (!isDlnaCast && SourcePrivacy.isTrustedLaunch(intent.getStringExtra(EXTRA_TOKEN))) return false
             val app = activity.applicationContext
-            val store = SmbStore.of(app)
-            ids = candidateSourceIds(
+            ids = candidateSourceIdsForApp(
+                context = app,
                 pluginInstanceId = intent.getStringExtra(LocalPlayerXR.EXTRA_PLUGIN_INSTANCE_ID),
                 sourceIdExtra = intent.getStringExtra(LocalPlayerXR.EXTRA_SOURCE_ID),
                 dataUri = intent.dataString,
-                smbSourceIdFor = { url -> SmbPaths.parse(url)?.let(store::resolve)?.id },
-                webDavBase = WebDav.load(app)?.base,
             )
             pending = sanitize(intent)
         } catch (e: RuntimeException) {
@@ -318,7 +417,7 @@ object PrivacyLaunchGate {
             return true
         }
         if (SourcePrivacy.launchVerdictBlocking(ids) == LaunchVerdict.PLAY) return false
-        LimeLog.info("depth3d: privacy: a player intent from outside targets a locked or hidden source; handing it to the wall")
+        LimeLog.info("depth3d: privacy: a player intent targets a locked or hidden source; handing it to the wall")
         val wall = stamp(
             Intent(activity, com.limelight.local.wall.WallActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -401,16 +500,13 @@ object PrivacyLaunchGate {
     }
 
     /** The source a pending playback belongs to, for the unlock prompt and the re-check. */
-    fun pendingSourceIds(context: Context, pending: Bundle): Set<String> {
-        val store = SmbStore.of(context)
-        return candidateSourceIds(
+    fun pendingSourceIds(context: Context, pending: Bundle): Set<String> =
+        candidateSourceIdsForApp(
+            context = context,
             pluginInstanceId = pending.getString(LocalPlayerXR.EXTRA_PLUGIN_INSTANCE_ID),
             sourceIdExtra = pending.getString(LocalPlayerXR.EXTRA_SOURCE_ID),
             dataUri = pending.getString(KEY_DATA),
-            smbSourceIdFor = { url -> SmbPaths.parse(url)?.let(store::resolve)?.id },
-            webDavBase = WebDav.load(context)?.base,
         )
-    }
 
     /** The player intent for a pending playback, stamped as the app's own. */
     fun playerIntent(context: Context, pending: Bundle): Intent {
@@ -419,5 +515,45 @@ object PrivacyLaunchGate {
         for (key in LONG_EXTRAS) if (pending.containsKey(key)) intent.putExtra(key, pending.getLong(key))
         pending.getString(KEY_DATA)?.let { intent.data = android.net.Uri.parse(it) }
         return stamp(intent)
+    }
+
+    /** True when [intent]'s target source is currently allowed to play (not excluded/locked/resetting). */
+    @JvmStatic
+    fun isIntentAllowedNow(context: Context, intent: Intent?): Boolean {
+        if (intent == null) return true
+        return try {
+            val candidates = candidateSourceIdsForApp(
+                context = context,
+                pluginInstanceId = intent.getStringExtra(LocalPlayerXR.EXTRA_PLUGIN_INSTANCE_ID),
+                sourceIdExtra = intent.getStringExtra(LocalPlayerXR.EXTRA_SOURCE_ID),
+                dataUri = intent.dataString,
+            )
+            if (candidates.isEmpty()) return true
+            if (!SourcePrivacy.isInitialized) return true
+            val state = SourcePrivacy.state.value
+            if (!state.loaded || state.resetPending) return false
+            candidates.none { it in state.excludedSourceIds }
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    /** Subscribes [onChange] on Main whenever [SourcePrivacy.state] changes; close in onDestroy. */
+    @JvmStatic
+    fun watchStateOnMain(onChange: Runnable): java.io.Closeable {
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate,
+        )
+        scope.launch {
+            var first = true
+            SourcePrivacy.state.collect {
+                if (first) {
+                    first = false
+                } else {
+                    onChange.run()
+                }
+            }
+        }
+        return java.io.Closeable { scope.cancel() }
     }
 }

@@ -950,7 +950,8 @@ class SubtitleRasterizer {
     }
 
     companion object {
-        private const val DEFAULT_TEXT_COLOR_ARGB = 0xFFF3F3F1.toInt()
+        // Quest 3S Fresnel anti-glare warm-white default (~85% luminance to suppress God Rays)
+        private const val DEFAULT_TEXT_COLOR_ARGB = 0xFFE8E4DC.toInt()
         private const val STROKE_COLOR_ARGB = 0xD90E0F12.toInt() // #0E0F12 85% (§6.11)
         private const val SHADOW_COLOR_ARGB = 0x990E0F12.toInt()
         private const val BG_PILL_COLOR_ARGB = SubtitleTextPanelLayout.BG_PILL_COLOR_ARGB

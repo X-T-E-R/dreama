@@ -1,0 +1,60 @@
+{
+  "api": 1,
+  "id": "dev.dreama.stremio",
+  "name": "$t:plugin_name",
+  "version": "1.0.0",
+  "author": "Dreama",
+  "description": "$t:plugin_desc",
+  "homepage": "https://depth3d.dev/plugins/stremio",
+  "license": "GPL-3.0-or-later",
+  "minApp": "1.0.0",
+  "multiInstance": true,
+  "capabilities": [
+    "search",
+    "filters",
+    "subtitles",
+    "categories"
+  ],
+  "permissions": {
+    "hosts": [
+      "v3-cinemeta.strem.io",
+      "opensubtitles-v3.strem.io",
+      "*.strem.io"
+    ],
+    "userHosts": true,
+    "lan": true
+  },
+  "config": [
+    {
+      "key": "manifestUrl",
+      "type": "url",
+      "label": "$t:cfg_manifest_url",
+      "required": true,
+      "placeholder": "https://v3-cinemeta.strem.io/manifest.json"
+    },
+    {
+      "key": "streamAddonUrl",
+      "type": "url",
+      "label": "$t:cfg_stream_addon",
+      "placeholder": "$t:cfg_stream_addon_hint"
+    },
+    {
+      "key": "subtitleAddonUrl",
+      "type": "url",
+      "label": "$t:cfg_subtitle_addon",
+      "placeholder": "https://opensubtitles-v3.strem.io/manifest.json"
+    },
+    {
+      "key": "extraAddonUrl",
+      "type": "url",
+      "label": "$t:cfg_extra_addon",
+      "placeholder": "$t:cfg_extra_addon_hint"
+    },
+    {
+      "key": "extraAddons",
+      "type": "text",
+      "label": "$t:cfg_extra_addons_list",
+      "placeholder": "$t:cfg_extra_addons_list_hint"
+    }
+  ]
+}

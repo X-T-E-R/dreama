@@ -1,0 +1,16 @@
+{
+  "plugin_name": "Stremio 插件桥",
+  "plugin_desc": "兼容标准 Stremio v3 Addon HTTP 协议，自由组合片库（Cinemeta）、流媒体直链（Debrid / MediaFusion / Comet）与在线字幕 Addon",
+  "cfg_manifest_url": "主 Addon manifest.json 地址",
+  "cfg_stream_addon": "流媒体 Addon 地址（可选）",
+  "cfg_stream_addon_hint": "例如自建 Comet / MediaFusion / Torrentio-Debrid manifest.json",
+  "cfg_subtitle_addon": "字幕 Addon 地址（可选）",
+  "cfg_extra_addon": "扩展 Addon 地址（可选）",
+  "cfg_extra_addon_hint": "可再附加一个片库或流媒体 Addon",
+  "cfg_extra_addons_list": "更多 Addon 地址列表（可选）",
+  "cfg_extra_addons_list_hint": "逗号或换行分隔的多个 manifest.json URL",
+  "err_no_manifest": "请先填写至少一个 Stremio Addon 的 manifest.json 地址。",
+  "err_connect": "无法连接到 Stremio Addon，请检查地址与网络。",
+  "err_no_http_stream": "未找到可直接播放的 HTTP/HTTPS 视频流（暂不支持纯 P2P 磁力种子，请使用 Debrid 或直链流 Addon）。",
+  "err_not_found": "未在已配置的 Stremio Addon 中找到该条目。"
+}

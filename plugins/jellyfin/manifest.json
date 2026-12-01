@@ -54,6 +54,23 @@
         { "value": "480p", "label": "$t:q_480p" }
       ],
       "default": "direct"
+    },
+    {
+      "key": "serverType",
+      "type": "select",
+      "label": "$t:cfg_server_type",
+      "options": [
+        { "value": "auto", "label": "$t:srv_auto" },
+        { "value": "jellyfin", "label": "$t:srv_jellyfin" },
+        { "value": "emby", "label": "$t:srv_emby" }
+      ],
+      "default": "auto"
+    },
+    {
+      "key": "customUserAgent",
+      "type": "text",
+      "label": "$t:cfg_custom_ua",
+      "placeholder": "$t:cfg_custom_ua_hint"
     }
   ],
   "auth": "form"

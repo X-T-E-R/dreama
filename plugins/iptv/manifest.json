@@ -1,0 +1,49 @@
+{
+  "api": 1,
+  "id": "dev.dreama.iptv",
+  "name": "$t:plugin_name",
+  "version": "1.0.0",
+  "author": "Dreama",
+  "description": "$t:plugin_desc",
+  "homepage": "https://depth3d.dev/plugins/iptv",
+  "license": "GPL-3.0-or-later",
+  "minApp": "1.0.0",
+  "multiInstance": true,
+  "capabilities": [
+    "search",
+    "filters",
+    "live",
+    "categories"
+  ],
+  "permissions": {
+    "hosts": [],
+    "userHosts": true,
+    "lan": true
+  },
+  "config": [
+    {
+      "key": "playlistUrl",
+      "type": "url",
+      "label": "$t:cfg_playlist_url",
+      "placeholder": "https://example.com/channels.m3u8"
+    },
+    {
+      "key": "m3uText",
+      "type": "text",
+      "label": "$t:cfg_m3u_text",
+      "placeholder": "$t:cfg_m3u_text_hint"
+    },
+    {
+      "key": "userAgent",
+      "type": "text",
+      "label": "$t:cfg_ua",
+      "placeholder": "$t:cfg_ua_hint"
+    },
+    {
+      "key": "referer",
+      "type": "text",
+      "label": "$t:cfg_referer",
+      "placeholder": "$t:cfg_referer_hint"
+    }
+  ]
+}

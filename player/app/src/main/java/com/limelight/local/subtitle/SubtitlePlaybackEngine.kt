@@ -2,6 +2,7 @@ package com.limelight.local.subtitle
 
 import com.limelight.binding.video.ScreenReadout
 import kotlin.math.max
+import kotlin.math.roundToLong
 
 /**
  * Abstract playback-state sink driven by [LocalSubtitlePlaybackBridge] and implemented by
@@ -166,6 +167,9 @@ class SubtitleTimelineController(
         private set
     var loadGeneration: Long = 0L
         private set
+    /** Active Bluetooth A2DP / LE Audio latency compensation in ms (`[-500, +500]`). */
+    var btAudioLagMs: Long = 0L
+        private set
 
     private var externalIndex: SubtitleTimelineIndex? = null
     private var embeddedActive: EmbeddedCueSnapshot = EmbeddedCueSnapshot()
@@ -250,12 +254,38 @@ class SubtitleTimelineController(
             pendingDepthAnim = true
         }
         if (next.offsetMs != prev.offsetMs && mode == SubtitleActiveMode.EMBEDDED) {
-            // If offset dropped back to <= 0, flush delayed queue immediately
-            if (next.offsetMs <= 0L && delayedEmbedded.isNotEmpty()) {
+            // If effective delay dropped back to <= 0, flush delayed queue immediately
+            if (next.offsetMs + effectiveBtLagMediaMs() <= 0L && delayedEmbedded.isNotEmpty()) {
                 embeddedActive = delayedEmbedded.last().snapshot
                 delayedEmbedded.clear()
             }
         }
+    }
+
+    /**
+     * Applies Bluetooth audio output lag compensation (`[-500, +500] ms`, wall-clock) so
+     * subtitles align tightly with delayed Bluetooth audio and video release without polluting
+     * the user's manual [SubtitleSettings.offsetMs] preference.
+     */
+    fun setBluetoothAudioLagMs(lagMs: Long) {
+        val clamped = lagMs.coerceIn(-MAX_BT_AUDIO_LAG_MS, MAX_BT_AUDIO_LAG_MS)
+        if (clamped == btAudioLagMs) return
+        btAudioLagMs = clamped
+        stateDirty = true
+        if (mode == SubtitleActiveMode.EMBEDDED
+            && settings.offsetMs + effectiveBtLagMediaMs() <= 0L
+            && delayedEmbedded.isNotEmpty()
+        ) {
+            embeddedActive = delayedEmbedded.last().snapshot
+            delayedEmbedded.clear()
+        }
+    }
+
+    private fun effectiveBtLagMediaMs(): Long {
+        val lag = btAudioLagMs
+        if (lag == 0L) return 0L
+        val spd = if (playbackSpeed.isFinite()) playbackSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+        return (lag * spd).roundToLong()
     }
 
     fun updateScreenFovDeg(fovDeg: Float) {
@@ -415,7 +445,7 @@ class SubtitleTimelineController(
 
     fun onEmbeddedCues(snapshot: EmbeddedCueSnapshot) {
         if (mode != SubtitleActiveMode.EMBEDDED) return
-        val delayMs = settings.offsetMs
+        val delayMs = settings.offsetMs + effectiveBtLagMediaMs()
         if (delayMs > 0L && ready) {
             val deliverAt = currentMediaTimeMs() + delayMs
             delayedEmbedded.addLast(DelayedEmbeddedCue(deliverAt, snapshot))
@@ -519,7 +549,7 @@ class SubtitleTimelineController(
             when (mode) {
                 SubtitleActiveMode.EXTERNAL_READY -> {
                     val idx = externalIndex
-                    val queryMs = nowMedia - settings.offsetMs
+                    val queryMs = nowMedia - settings.offsetMs - effectiveBtLagMediaMs()
                     if (idx != null && queryMs >= 0L) {
                         val (combined, _) = idx.combinedCueBlockAt(queryMs, includeTopNotes = normalizeBelow)
                         lines = combined
@@ -686,5 +716,6 @@ class SubtitleTimelineController(
     companion object {
         private const val MAX_EXTRAPOLATE_MS = 1_500L
         private const val MAX_DELAYED_EMBEDDED = 32
+        const val MAX_BT_AUDIO_LAG_MS = 500L
     }
 }

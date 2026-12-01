@@ -1,0 +1,19 @@
+{
+  "plugin_name": "Plex",
+  "plugin_desc": "连接 Plex Media Server，支持 plex.tv PIN 扫码登录或手动 Token、原画直连与 HLS 转码、外挂/内嵌字幕、片头片尾跳过标记与进度同步",
+  "cfg_server": "Plex 服务器地址",
+  "cfg_token": "X-Plex-Token（可选）",
+  "cfg_token_hint": "留空则使用 plex.tv/link PIN 授权登录",
+  "cfg_quality": "默认清晰度",
+  "q_direct": "原画直连",
+  "q_1080p": "1080P（10 Mbps）",
+  "q_720p": "720P（4 Mbps）",
+  "q_480p": "480P（1.5 Mbps）",
+  "shelf_continue": "继续观看",
+  "shelf_recent": "最近添加 · {{name}}",
+  "err_no_server": "请先填写 Plex 服务器地址。",
+  "err_needs_auth": "请先通过 PIN 码登录 Plex 或填写 X-Plex-Token。",
+  "err_auth_failed": "Plex 认证失败，请重新授权或检查 Token。",
+  "err_connect": "无法连接到 Plex 服务器，请检查地址和网络。",
+  "err_not_found": "Plex 服务器上未找到该条目。"
+}

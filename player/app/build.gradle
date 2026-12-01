@@ -188,71 +188,84 @@ abstract class CopyPluginSchemas extends DefaultTask {
 
 // Deterministic .d3plugin archive builder matching tools/plugin-kit/src/pack.js
 // (manifest.json, main.js, optional icon.png, sorted locales/*.json, fixed timestamp).
+// Packages ONLY the explicit public built-in plugin allowlist into assets/builtin-plugins/<id>.d3plugin.
 abstract class PackBuiltinPlugins extends DefaultTask {
     @InputDirectory
-    abstract DirectoryProperty getJellyfinDir()
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getPluginsRootDir()
+
+    @Input
+    abstract ListProperty<String> getBuiltinPluginDirs()
 
     @OutputDirectory
     abstract DirectoryProperty getOutputDir()
 
     @TaskAction
     void pack() {
-        def srcDir = jellyfinDir.get().asFile
-        def manifestFile = new File(srcDir, 'manifest.json')
-        def mainJsFile = new File(srcDir, 'main.js')
-        if (!manifestFile.isFile()) {
-            throw new GradleException("Missing built-in plugin manifest.json in ${srcDir}")
-        }
-        if (!mainJsFile.isFile()) {
-            throw new GradleException("Missing built-in plugin main.js in ${srcDir}")
-        }
-        def parsed = new groovy.json.JsonSlurper().parse(manifestFile)
-        def pluginId = parsed?.id?.toString()?.trim()
-        if (!pluginId) {
-            throw new GradleException("Built-in plugin manifest.json missing id in ${srcDir}")
-        }
-
         def outBase = new File(outputDir.get().asFile, 'builtin-plugins')
         if (outBase.exists()) {
             outBase.deleteDir()
         }
         outBase.mkdirs()
-        def outZip = new File(outBase, "${pluginId}.d3plugin")
 
         // Fixed UTC timestamp 2026-01-01T00:00:00Z for reproducible output
         final long fixedTimeMs = 1767225600000L
-        def entries = new LinkedHashMap<String, byte[]>()
-        entries.put('manifest.json', manifestFile.bytes)
-        entries.put('main.js', mainJsFile.bytes)
-        def iconFile = new File(srcDir, 'icon.png')
-        if (iconFile.isFile()) {
-            entries.put('icon.png', iconFile.bytes)
-        }
-        def localesDir = new File(srcDir, 'locales')
-        if (localesDir.isDirectory()) {
-            def localeFiles = localesDir.listFiles({ f -> f.isFile() && f.name.endsWith('.json') } as FileFilter)
-            if (localeFiles != null) {
-                Arrays.sort(localeFiles, { a, b -> a.name <=> b.name } as Comparator<File>)
-                for (File lf : localeFiles) {
-                    entries.put("locales/${lf.name}".toString(), lf.bytes)
+        def rootDir = pluginsRootDir.get().asFile
+        def packedIds = new HashSet<String>()
+
+        for (String dirName : builtinPluginDirs.get()) {
+            def srcDir = new File(rootDir, dirName)
+            def manifestFile = new File(srcDir, 'manifest.json')
+            def mainJsFile = new File(srcDir, 'main.js')
+            if (!manifestFile.isFile()) {
+                throw new GradleException("Missing built-in plugin manifest.json in ${srcDir}")
+            }
+            if (!mainJsFile.isFile()) {
+                throw new GradleException("Missing built-in plugin main.js in ${srcDir}")
+            }
+            def parsed = new groovy.json.JsonSlurper().parse(manifestFile)
+            def pluginId = parsed?.id?.toString()?.trim()
+            if (!pluginId || !(pluginId ==~ /^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/)) {
+                throw new GradleException("Invalid built-in plugin manifest.json id '${pluginId}' in ${srcDir}")
+            }
+            if (!packedIds.add(pluginId)) {
+                throw new GradleException("Duplicate built-in plugin id '${pluginId}' in ${srcDir}")
+            }
+            def outZip = new File(outBase, "${pluginId}.d3plugin")
+
+            def entries = new LinkedHashMap<String, byte[]>()
+            entries.put('manifest.json', manifestFile.bytes)
+            entries.put('main.js', mainJsFile.bytes)
+            def iconFile = new File(srcDir, 'icon.png')
+            if (iconFile.isFile()) {
+                entries.put('icon.png', iconFile.bytes)
+            }
+            def localesDir = new File(srcDir, 'locales')
+            if (localesDir.isDirectory()) {
+                def localeFiles = localesDir.listFiles({ f -> f.isFile() && f.name.endsWith('.json') } as FileFilter)
+                if (localeFiles != null) {
+                    Arrays.sort(localeFiles, { a, b -> a.name <=> b.name } as Comparator<File>)
+                    for (File lf : localeFiles) {
+                        entries.put("locales/${lf.name}".toString(), lf.bytes)
+                    }
                 }
             }
-        }
 
-        // Write standard DEFLATED zip via ZipOutputStream (writes standard data descriptors
-        // when size/CRC are computed on the fly; both PluginPackageArchive.inspect and
-        // tools/plugin-kit inspectArchiveBuffer validate LFH + data descriptor + CD 1-to-1).
-        outZip.withOutputStream { fos ->
-            def zos = new java.util.zip.ZipOutputStream(fos)
-            zos.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
-            entries.each { name, data ->
-                def entry = new java.util.zip.ZipEntry(name)
-                entry.setTime(fixedTimeMs)
-                zos.putNextEntry(entry)
-                zos.write(data)
-                zos.closeEntry()
+            // Write standard DEFLATED zip via ZipOutputStream (writes standard data descriptors
+            // when size/CRC are computed on the fly; both PluginPackageArchive.inspect and
+            // tools/plugin-kit inspectArchiveBuffer validate LFH + data descriptor + CD 1-to-1).
+            outZip.withOutputStream { fos ->
+                def zos = new java.util.zip.ZipOutputStream(fos)
+                zos.setLevel(java.util.zip.Deflater.BEST_COMPRESSION)
+                entries.each { name, data ->
+                    def entry = new java.util.zip.ZipEntry(name)
+                    entry.setTime(fixedTimeMs)
+                    zos.putNextEntry(entry)
+                    zos.write(data)
+                    zos.closeEntry()
+                }
+                zos.finish()
             }
-            zos.finish()
         }
     }
 }
@@ -270,7 +283,8 @@ def copyPluginSchemas = tasks.register('copyPluginSchemas', CopyPluginSchemas) {
 }
 
 def packBuiltinPlugins = tasks.register('packBuiltinPlugins', PackBuiltinPlugins) {
-    jellyfinDir = rootProject.layout.projectDirectory.dir('../plugins/jellyfin')
+    pluginsRootDir = rootProject.layout.projectDirectory.dir('../plugins')
+    builtinPluginDirs.set(['jellyfin', 'plex', 'openlist', 'stremio', 'iptv'])
     outputDir = layout.buildDirectory.dir('generated/assets/builtin-plugins')
 }
 
@@ -404,9 +418,7 @@ android {
                 }
             }
 
-            minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),
-                    'proguard-rules.pro', 'proguard-rules-debug.pro'
+            minifyEnabled false
         }
         release {
             // This fork ships under its own applicationId, so the unofficial

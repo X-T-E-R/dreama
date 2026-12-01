@@ -2614,4 +2614,49 @@ class SubtitleEngineAndWiringTest {
         ctrl.selectOff()
         assertEquals(0.0f, ctrl.evaluate().reserveHeightFrac, 1e-5f)
     }
+
+    @Test
+    fun bluetoothAudioLagDelaysExternalAndEmbeddedSubtitlesWithoutMutatingUserOffset() {
+        var now = 1_000L
+        val ctrl = SubtitleTimelineController { now }
+        ctrl.onPlayerReady(0L, actuallyPlaying = true, speed = 1.0f)
+        val gen = ctrl.beginExternalLoad("sidecar|bt.srt")
+        ctrl.onExternalLoadSucceeded(
+            gen = gen,
+            trackId = "sidecar|bt.srt",
+            cues = listOf(
+                SubtitleCue(
+                    startMs = 1_000L,
+                    endMs = 2_000L,
+                    lines = listOf(StyledSubtitleLine(listOf(StyledTextSpan("蓝牙同步测试")))),
+                ),
+            ),
+        )
+        ctrl.setBluetoothAudioLagMs(200L)
+        // Must NOT overwrite user's manual subtitle offset
+        assertEquals(0L, ctrl.settings.offsetMs)
+
+        // At 1.0x speed, raw media 1100ms - 200ms BT lag = 900ms -> cue (1000..2000ms) not yet visible
+        ctrl.onPlaybackUpdate(1_100L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        assertTrue(ctrl.evaluate().lines.isEmpty())
+
+        // At raw media 1250ms - 200ms BT lag = 1050ms -> cue visible
+        ctrl.onPlaybackUpdate(1_250L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        assertEquals(1, ctrl.evaluate().lines.size)
+
+        // At 2.0x speed, 200ms wall-clock BT lag = 400ms media-time -> raw 1350ms - 400ms = 950ms (hidden)
+        ctrl.onPlaybackUpdate(1_350L, actuallyPlaying = true, buffering = false, speed = 2.0f)
+        assertTrue(ctrl.evaluate().lines.isEmpty())
+        ctrl.onPlaybackUpdate(1_450L, actuallyPlaying = true, buffering = false, speed = 2.0f)
+        assertEquals(1, ctrl.evaluate().lines.size)
+
+        // Embedded subtitle cue is held for 200ms wall-clock when BT lag = +200ms
+        ctrl.selectEmbedded("emb:bt")
+        ctrl.onPlaybackUpdate(5_000L, actuallyPlaying = true, buffering = false, speed = 1.0f)
+        ctrl.onEmbeddedCues(EmbeddedCueSnapshot(lines = listOf(StyledSubtitleLine(listOf(StyledTextSpan("内嵌字幕"))))))
+        assertTrue("Embedded cue should wait 200ms for BT audio", ctrl.evaluate().lines.isEmpty())
+        now += 200L
+        val afterWait = ctrl.evaluate()
+        assertEquals("内嵌字幕", afterWait.lines.first().spans.first().text)
+    }
 }

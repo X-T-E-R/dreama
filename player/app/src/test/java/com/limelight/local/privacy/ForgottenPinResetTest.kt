@@ -79,7 +79,8 @@ class ForgottenPinResetTest {
             record("history")
         }
 
-        override suspend fun deleteWebDav() = record("webdav")
+        override suspend fun deleteWebDav(sourceId: String) =
+            record(if (sourceId == "webdav") "webdav" else "webdav:$sourceId")
 
         override suspend fun deletePluginInstance(instanceId: String) = record("plugin:$instanceId")
 
@@ -247,7 +248,7 @@ class ForgottenPinResetTest {
         val gate = CompletableDeferred<Unit>()
         val reachedGate = CompletableDeferred<Unit>()
         val ops = object : ForgottenPinReset.Ops by RecordingOps(smbShares = mutableSetOf()) {
-            override suspend fun deleteWebDav() {
+            override suspend fun deleteWebDav(sourceId: String) {
                 reachedGate.complete(Unit)
                 gate.await() // the wall closes while the reset waits here
             }

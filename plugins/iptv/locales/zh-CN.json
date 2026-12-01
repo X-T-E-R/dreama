@@ -1,0 +1,14 @@
+{
+  "plugin_name": "IPTV 直播与 M3U / STRM",
+  "plugin_desc": "解析远程或粘贴的 M3U / M3U8 / STRM 直播与点播源，支持分组货架、台标、#EXTVLCOPT / #KODIPROP 自定义请求头、同名频道多线路备份秒切与即时搜索",
+  "cfg_playlist_url": "M3U / M3U8 / STRM 订阅地址",
+  "cfg_m3u_text": "粘贴 M3U / STRM 内容（可选）",
+  "cfg_m3u_text_hint": "可直接粘贴 #EXTM3U 播放列表或多行直链 URL",
+  "cfg_ua": "默认 User-Agent（可选）",
+  "cfg_ua_hint": "单频道未指定 #EXTVLCOPT 时生效",
+  "cfg_referer": "默认 Referer（可选）",
+  "cfg_referer_hint": "单频道未指定 Referer 时生效",
+  "default_group": "未分组频道",
+  "err_connect": "无法拉取 IPTV 播放列表，请检查订阅地址与网络。",
+  "err_not_found": "未找到该频道或条目。"
+}

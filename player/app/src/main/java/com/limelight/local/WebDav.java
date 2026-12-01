@@ -129,28 +129,330 @@ public final class WebDav {
         return false;
     }
 
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP = newOriginScopedClientBuilder(null)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .build();
 
-    private static final OkHttpClient LIBRARY_LIST_HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient LIBRARY_LIST_HTTP = newOriginScopedClientBuilder(null)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .build();
 
-    private static final OkHttpClient LIBRARY_FILE_HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient LIBRARY_FILE_HTTP = newOriginScopedClientBuilder(null)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.SECONDS)
             .build();
 
-    private static final OkHttpClient PROBE_HTTP = new OkHttpClient.Builder()
+    private static final OkHttpClient PROBE_HTTP = newOriginScopedClientBuilder(null)
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(4, TimeUnit.SECONDS)
             .callTimeout(4, TimeUnit.SECONDS)
             .build();
+
+    private static final OkHttpClient XUNLEI_HTTP = newOriginScopedClientBuilder(null)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build();
+
+    /**
+     * Builds an [OkHttpClient.Builder] enforcing origin-scoped redirect stripping
+     * (strips `Authorization` & `Cookie` across origins and HTTPS->HTTP downgrades).
+     */
+    public static OkHttpClient.Builder newOriginScopedClientBuilder(OkHttpClient base) {
+        OkHttpClient.Builder b = base != null ? base.newBuilder() : new OkHttpClient.Builder();
+        return b.followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor(new com.limelight.local.media.OriginScopedRedirectInterceptor());
+    }
+
+    /**
+     * Returns an audited [com.limelight.local.subtitle.XunleiHttpTransport] backed by
+     * [WebDav]'s origin-scoped OkHttp client (preserving the plugin network boundary).
+     */
+    public static com.limelight.local.subtitle.XunleiHttpTransport newXunleiHttpTransport() {
+        return newXunleiHttpTransport(XUNLEI_HTTP);
+    }
+
+    public static com.limelight.local.subtitle.XunleiHttpTransport newXunleiHttpTransport(OkHttpClient customClient) {
+        final OkHttpClient client = customClient != null ? customClient : XUNLEI_HTTP;
+        return new com.limelight.local.subtitle.XunleiHttpTransport() {
+            @Override
+            public String getText(String url) {
+                Request req = new Request.Builder()
+                        .url(url)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build();
+                try (Response resp = client.newCall(req).execute()) {
+                    if (!resp.isSuccessful()) return null;
+                    return resp.body().string();
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+
+            @Override
+            public byte[] getBytes(String url, int maxBytes) {
+                Request req = new Request.Builder().url(url).get().build();
+                try (Response resp = client.newCall(req).execute()) {
+                    if (!resp.isSuccessful()) {
+                        throw new RuntimeException(new IOException("HTTP " + resp.code()));
+                    }
+                    int cap = Math.max(0, maxBytes);
+                    okio.BufferedSource source = resp.body().source();
+                    if (source.request((long) cap + 1L)) {
+                        throw new RuntimeException(new IOException("Subtitle exceeds cap"));
+                    }
+                    return source.readByteArray();
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
+            @Override
+            public com.limelight.local.subtitle.XunleiRangeResponse getRange(
+                    String url, java.util.Map<String, String> headers, long start, long endInclusive, int maxReadBytes) {
+                Request.Builder b = new Request.Builder()
+                        .url(url)
+                        .header("Range", "bytes=" + start + "-" + endInclusive)
+                        .get();
+                if (headers != null) {
+                    for (java.util.Map.Entry<String, String> e : headers.entrySet()) {
+                        if (!"Range".equalsIgnoreCase(e.getKey())) {
+                            b.header(e.getKey(), e.getValue());
+                        }
+                    }
+                }
+                try (Response resp = client.newCall(b.build()).execute()) {
+                    int code = resp.code();
+                    if (code != 206 && code != 200) return null;
+                    int cap = Math.max(1, maxReadBytes);
+                    okio.BufferedSource source = resp.body().source();
+                    boolean truncated = source.request((long) cap + 1L);
+                    long available = Math.min(source.getBuffer().size(), (long) cap);
+                    byte[] outBytes = source.readByteArray(available);
+                    String contentRange = resp.header("Content-Range");
+                    Long contentLength = null;
+                    String clStr = resp.header("Content-Length");
+                    if (clStr != null) {
+                        try { contentLength = Long.parseLong(clStr.trim()); } catch (NumberFormatException ignored) { }
+                    }
+                    return new com.limelight.local.subtitle.XunleiRangeResponse(
+                            code, outBytes, contentRange, contentLength, truncated);
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+        };
+    }
+
+    /**
+     * Media3 [androidx.media3.datasource.HttpDataSource.Factory] backed by [WebDav]'s audited
+     * origin-scoped OkHttp client so cross-origin 302 redirects (OpenList / CloudDrive2 / 115 /
+     * Quark / S3) strip `Authorization` and `Cookie` headers before hitting third-party CDNs.
+     */
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    public static final class OriginScopedHttpDataSourceFactory
+            implements androidx.media3.datasource.HttpDataSource.Factory {
+        private final androidx.media3.datasource.HttpDataSource.RequestProperties defaultProps =
+                new androidx.media3.datasource.HttpDataSource.RequestProperties();
+        private final OkHttpClient client;
+        private String userAgent;
+
+        public OriginScopedHttpDataSourceFactory() {
+            this(null, null);
+        }
+
+        public OriginScopedHttpDataSourceFactory(OkHttpClient baseClient, String userAgent) {
+            this.userAgent = userAgent;
+            this.client = newOriginScopedClientBuilder(baseClient)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(30, TimeUnit.SECONDS)
+                    .build();
+        }
+
+        public OriginScopedHttpDataSourceFactory setUserAgent(String ua) {
+            this.userAgent = ua;
+            return this;
+        }
+
+        @Override
+        public OriginScopedHttpDataSourceFactory setDefaultRequestProperties(
+                java.util.Map<String, String> defaultRequestProperties) {
+            defaultProps.clearAndSet(defaultRequestProperties);
+            return this;
+        }
+
+        @Override
+        public androidx.media3.datasource.HttpDataSource createDataSource() {
+            return new OriginScopedHttpDataSourceImpl(client, userAgent, defaultProps);
+        }
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    private static final class OriginScopedHttpDataSourceImpl
+            extends androidx.media3.datasource.BaseDataSource
+            implements androidx.media3.datasource.HttpDataSource {
+        private final OkHttpClient client;
+        private final String userAgent;
+        private final RequestProperties defaultProps;
+        private final RequestProperties requestProps = new RequestProperties();
+        private androidx.media3.datasource.DataSpec dataSpec;
+        private Response response;
+        private InputStream stream;
+        private boolean opened;
+        private long bytesToRead;
+        private long bytesRead;
+
+        OriginScopedHttpDataSourceImpl(OkHttpClient client, String userAgent, RequestProperties defaultProps) {
+            super(true);
+            this.client = client;
+            this.userAgent = userAgent;
+            this.defaultProps = defaultProps;
+        }
+
+        @Override
+        public void setRequestProperty(String name, String value) {
+            requestProps.set(name, value);
+        }
+
+        @Override
+        public void clearRequestProperty(String name) {
+            requestProps.remove(name);
+        }
+
+        @Override
+        public void clearAllRequestProperties() {
+            requestProps.clear();
+        }
+
+        @Override
+        public int getResponseCode() {
+            return response != null ? response.code() : -1;
+        }
+
+        @Override
+        public java.util.Map<String, List<String>> getResponseHeaders() {
+            return response != null ? response.headers().toMultimap() : Collections.emptyMap();
+        }
+
+        @Override
+        public android.net.Uri getUri() {
+            if (response != null) {
+                return android.net.Uri.parse(response.request().url().toString());
+            }
+            return dataSpec != null ? dataSpec.uri : null;
+        }
+
+        @Override
+        public long open(androidx.media3.datasource.DataSpec spec) throws HttpDataSourceException {
+            this.dataSpec = spec;
+            bytesRead = 0L;
+            bytesToRead = 0L;
+            transferInitializing(spec);
+            okhttp3.HttpUrl parsedUrl = okhttp3.HttpUrl.parse(spec.uri.toString());
+            if (parsedUrl == null) {
+                throw new HttpDataSourceException(
+                        "Malformed URL: " + spec.uri,
+                        spec,
+                        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                        HttpDataSourceException.TYPE_OPEN);
+            }
+            Request.Builder rb = new Request.Builder().url(parsedUrl);
+            java.util.LinkedHashMap<String, String> merged = new java.util.LinkedHashMap<>();
+            merged.putAll(defaultProps.getSnapshot());
+            merged.putAll(requestProps.getSnapshot());
+            merged.putAll(spec.httpRequestHeaders);
+            boolean hasUa = false;
+            for (java.util.Map.Entry<String, String> e : merged.entrySet()) {
+                if ("User-Agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+                rb.header(e.getKey(), e.getValue());
+            }
+            if (!hasUa && userAgent != null && !userAgent.isEmpty()) {
+                rb.header("User-Agent", userAgent);
+            }
+            if (spec.position != 0L || spec.length != androidx.media3.common.C.LENGTH_UNSET) {
+                String rangeEnd = spec.length != androidx.media3.common.C.LENGTH_UNSET
+                        ? Long.toString(spec.position + spec.length - 1L) : "";
+                rb.header("Range", "bytes=" + spec.position + "-" + rangeEnd);
+            }
+            if (!spec.isFlagSet(androidx.media3.datasource.DataSpec.FLAG_ALLOW_GZIP)) {
+                rb.header("Accept-Encoding", "identity");
+            }
+            Response resp;
+            try {
+                resp = client.newCall(rb.build()).execute();
+            } catch (IOException e) {
+                throw HttpDataSourceException.createForIOException(e, spec, HttpDataSourceException.TYPE_OPEN);
+            }
+            this.response = resp;
+            if (!resp.isSuccessful()) {
+                java.util.Map<String, List<String>> hdrs = resp.headers().toMultimap();
+                byte[] errBody = new byte[0];
+                try { errBody = resp.body().bytes(); } catch (IOException ignored) { }
+                closeQuiet();
+                throw new InvalidResponseCodeException(resp.code(), resp.message(), null, hdrs, spec, errBody);
+            }
+            this.stream = resp.body().byteStream();
+            long cl = resp.body().contentLength();
+            if (spec.length != androidx.media3.common.C.LENGTH_UNSET) {
+                bytesToRead = spec.length;
+            } else if (cl >= 0L) {
+                bytesToRead = cl;
+            } else {
+                bytesToRead = androidx.media3.common.C.LENGTH_UNSET;
+            }
+            opened = true;
+            transferStarted(spec);
+            return bytesToRead;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws HttpDataSourceException {
+            if (length == 0) return 0;
+            if (bytesToRead != androidx.media3.common.C.LENGTH_UNSET) {
+                long rem = bytesToRead - bytesRead;
+                if (rem <= 0L) return androidx.media3.common.C.RESULT_END_OF_INPUT;
+                length = (int) Math.min(length, rem);
+            }
+            if (stream == null) return androidx.media3.common.C.RESULT_END_OF_INPUT;
+            int n;
+            try {
+                n = stream.read(buffer, offset, length);
+            } catch (IOException e) {
+                throw HttpDataSourceException.createForIOException(e, dataSpec, HttpDataSourceException.TYPE_READ);
+            }
+            if (n == -1) return androidx.media3.common.C.RESULT_END_OF_INPUT;
+            bytesRead += n;
+            bytesTransferred(n);
+            return n;
+        }
+
+        @Override
+        public void close() {
+            if (opened) {
+                opened = false;
+                transferEnded();
+            }
+            closeQuiet();
+            dataSpec = null;
+        }
+
+        private void closeQuiet() {
+            if (stream != null) {
+                try { stream.close(); } catch (IOException ignored) { }
+                stream = null;
+            }
+            if (response != null) {
+                response.close();
+                response = null;
+            }
+        }
+    }
 
     private static final MediaType XML = MediaType.get("application/xml; charset=utf-8");
 
@@ -161,39 +463,76 @@ public final class WebDav {
             + "<d:getlastmodified/><d:getetag/>"
             + "</d:prop></d:propfind>";
 
+    private static final String KEY_AUTO_CONFIG_SUPPRESSED = "auto_config_suppressed";
+
+    /**
+     * Loads strictly the canonical {@link com.limelight.local.media.WebDavSource#ID} slot
+     * (used by Dreama Host auto-configuration so sibling user WebDAV shares do not suppress it).
+     */
     public static Server load(Context c) {
-        SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String base = p.getString("base", null);
-        return base == null ? null
-                : new Server(base, p.getString("user", "depth3d"), p.getString("pass", ""),
-                        p.getString("name", null));
+        com.limelight.local.media.WebDavStore store = com.limelight.local.media.WebDavStore.of(c);
+        com.limelight.local.media.WebDavServerConfig canonical =
+                store.get(com.limelight.local.media.WebDavSource.ID);
+        return canonical != null ? canonical.toWebDavServer() : null;
+    }
+
+    /** Loads the canonical WebDAV share or, if absent, the first configured sibling share. */
+    public static Server loadPrimary(Context c) {
+        com.limelight.local.media.WebDavStore store = com.limelight.local.media.WebDavStore.of(c);
+        com.limelight.local.media.WebDavServerConfig primary =
+                store.get(com.limelight.local.media.WebDavSource.ID);
+        if (primary == null) {
+            primary = store.primary();
+        }
+        return primary != null ? primary.toWebDavServer() : null;
     }
 
     public static void save(Context c, Server s) {
+        com.limelight.local.media.WebDavStore store = com.limelight.local.media.WebDavStore.of(c);
+        String id = com.limelight.local.media.WebDavSource.ID;
+        com.limelight.local.media.WebDavPreset preset =
+                com.limelight.local.media.WebDavStore.detectPreset(s.base, s.name);
+        String label = s.name != null ? s.name : preset.getLabel();
+        store.save(new com.limelight.local.media.WebDavServerConfig(
+                id, label, s.base, s.user, s.pass, preset, preset.getAllowBackgroundSpider()));
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString("base", s.base).putString("user", s.user).putString("pass", s.pass)
-                .putString("name", s.name)
                 .remove(KEY_AUTO_CONFIG_SUPPRESSED)
                 .apply();
     }
 
-    private static final String KEY_AUTO_CONFIG_SUPPRESSED = "auto_config_suppressed";
-
     /**
-     * Forgets the saved server and its account (忘记隐私密码 removes a protected WebDAV source
-     * this way). A paired Mac host would otherwise hand the same share straight back, so its
-     * automatic setup stays off until the user saves a server or pairs again.
+     * Forgets the legacy/auto-configured WebDAV slot (`webdav`) without touching sibling
+     * multi-WebDAV entries (`webdav-*`), and suppresses host auto-reconfiguration until the
+     * user saves a server explicitly or re-pairs.
      */
     public static void clear(Context c) {
+        com.limelight.local.media.WebDavStore.of(c).remove(com.limelight.local.media.WebDavSource.ID);
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .remove("base").remove("user").remove("pass").remove("name")
                 .putBoolean(KEY_AUTO_CONFIG_SUPPRESSED, true)
                 .commit();
     }
 
-    /** True after {@link #clear} until the next {@link #save}: a host must not set this source up by itself. */
+    /**
+     * Removes one configured WebDAV server by [sourceId] without touching sibling instances.
+     * Removing the legacy auto-configured slot (`webdav`) also suppresses host auto-reconfiguration.
+     */
+    public static void removeServer(Context c, String sourceId) {
+        if (com.limelight.local.media.WebDavSource.ID.equals(sourceId)) {
+            clear(c);
+            return;
+        }
+        com.limelight.local.media.WebDavStore.of(c).remove(sourceId);
+    }
+
+    /** True after {@link #clear} until the next {@link #save}: a host must not auto-reconfigure it. */
     public static boolean isAutoConfigSuppressed(Context c) {
-        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CONFIG_SUPPRESSED, false);
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_CONFIG_SUPPRESSED, false);
+    }
+
+    public static List<com.limelight.local.media.WebDavServerConfig> loadAll(Context c) {
+        return com.limelight.local.media.WebDavStore.of(c).all();
     }
 
     /** Typed WebDAV error so UI layers render localized Chinese copy without raw codes/exceptions. */
@@ -300,13 +639,13 @@ public final class WebDav {
         public LibrarySession(OkHttpClient baseClient, long folderTimeoutMs, long fileTimeoutMs) {
             long listConnect = Math.min(5_000L, folderTimeoutMs);
             long fileConnect = Math.min(5_000L, fileTimeoutMs);
-            this.listClient = (baseClient != null ? baseClient.newBuilder() : new OkHttpClient.Builder())
+            this.listClient = newOriginScopedClientBuilder(baseClient)
                     .dispatcher(listDispatcher)
                     .connectTimeout(listConnect, TimeUnit.MILLISECONDS)
                     .readTimeout(folderTimeoutMs, TimeUnit.MILLISECONDS)
                     .callTimeout(folderTimeoutMs, TimeUnit.MILLISECONDS)
                     .build();
-            this.fileClient = (baseClient != null ? baseClient.newBuilder() : new OkHttpClient.Builder())
+            this.fileClient = newOriginScopedClientBuilder(baseClient)
                     .dispatcher(fileDispatcher)
                     .connectTimeout(fileConnect, TimeUnit.MILLISECONDS)
                     .readTimeout(fileTimeoutMs, TimeUnit.MILLISECONDS)
@@ -561,6 +900,7 @@ public final class WebDav {
                         continue;
                     }
                     boolean keep = dir || isVideo(name, size)
+                            || com.limelight.local.strm.StrmResolver.isStrmFile(name)
                             || (includeSidecars && (isNfo(name) || isSidecarImage(name)));
                     if (keep) {
                         out.add(new Item(path, name, dir, size, modifiedAt, etag));
@@ -669,8 +1009,6 @@ public final class WebDav {
             ServiceInfo[] found = dns.list("_webdav._tcp.local.", timeoutMs);
             ServiceInfo best = null;
             for (ServiceInfo si : found) {
-                // scripts/serve-gdrive.sh names its share "Dreama <Mac>"; Macs
-                // still running an older copy announce "depth3d <Mac>"
                 if (best == null || isOwnShareName(si.getName())) {
                     best = si;
                 }

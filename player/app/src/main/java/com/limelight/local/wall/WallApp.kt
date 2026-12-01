@@ -953,7 +953,8 @@ class WallNav(
 
     fun editWebDav(suggested: String? = null) {
         // The saved server, account and password are the protected source's own
-        val gate = if (model.savedWebDav() != null) listOf(WebDavSource.ID) else emptyList()
+        val savedIds = model.savedWebDavConfigs().map { it.id }
+        val gate = if (savedIds.isNotEmpty()) savedIds else if (model.savedWebDav() != null) listOf(WebDavSource.ID) else emptyList()
         requireUnlock(gate) {
             webDavSheet = suggested ?: model.savedWebDav()?.base ?: "http://"
         }

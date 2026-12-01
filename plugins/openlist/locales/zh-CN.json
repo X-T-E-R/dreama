@@ -1,0 +1,20 @@
+{
+  "plugin_name": "OpenList / AList 网盘",
+  "plugin_desc": "直连 OpenList / AList v3 REST API，原生透传 115 / 夸克 / 百度 / 阿里云盘 / PikPak 直链与防 403 请求头，自动挂载同目录外挂字幕并识别 3D 标签",
+  "cfg_server": "OpenList / AList 地址",
+  "cfg_username": "用户名",
+  "cfg_username_hint": "留空则使用静态 Token 或游客访问",
+  "cfg_password": "密码",
+  "cfg_token": "静态 Token（可选）",
+  "cfg_token_hint": "与账号密码二选一；均留空时尝试游客访问",
+  "cfg_root_path": "根目录路径",
+  "cfg_folder_password": "目录访问密码（可选）",
+  "shelf_recent": "最近观看",
+  "shelf_roots": "网盘挂载目录",
+  "shelf_videos": "根目录影片",
+  "err_no_server": "请先填写 OpenList / AList 服务器地址。",
+  "err_needs_auth": "OpenList 登录状态已失效，请重新登录。",
+  "err_auth_failed": "用户名、密码或 Token 不正确。",
+  "err_connect": "无法连接到 OpenList / AList 服务器，请检查地址和网络。",
+  "err_not_found": "网盘上找不到该文件或目录。"
+}

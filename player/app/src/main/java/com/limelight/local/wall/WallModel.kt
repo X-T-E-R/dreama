@@ -75,7 +75,10 @@ import com.limelight.local.media.SourceKind
 import com.limelight.local.media.WallDatabase
 import com.limelight.local.media.WatchProgress
 import com.limelight.local.media.SmbSource
+import com.limelight.local.media.WebDavServerConfig
 import com.limelight.local.media.WebDavSource
+import com.limelight.local.usb.UsbVideoSource
+import com.limelight.local.usb.UsbVolumeHelper
 import com.limelight.local.smb.SmbClientPool
 import com.limelight.local.smb.SmbConnector
 import com.limelight.local.smb.SmbServerConfig
@@ -161,7 +164,12 @@ data class LibraryTitleBundle(
 @OptIn(ExperimentalCoroutinesApi::class)
 class WallModel(app: Application) : AndroidViewModel(app) {
     private val local = LocalVideoSource(app)
-    private val webdav = MutableStateFlow(WebDav.load(app)?.let(::WebDavSource))
+    private val webdavSources = MutableStateFlow<List<MediaSource>>(
+        WebDav.loadAll(app).map(::WebDavSource),
+    )
+    private val usbSources = MutableStateFlow<List<MediaSource>>(
+        UsbVolumeHelper.enumerateRemovableVolumes(app).map { UsbVideoSource(it, app) },
+    )
     private val smbStore = SmbStore.of(app)
     private val smbSources = MutableStateFlow<List<MediaSource>>(smbStore.all().map(::SmbSource))
     val pluginHost: PluginHost = PluginHost.get(app)
@@ -191,14 +199,24 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      * left out by privacy are not open at all (see [WallPluginSourceManager.reconcile]), so they
      * are listed there from [pluginInstances] instead.
      */
-    val configuredSources: StateFlow<List<MediaSource>> = combine(webdav, smbSources, pluginSources) { wd, smb, plugins ->
+    val configuredSources: StateFlow<List<MediaSource>> = combine(
+        webdavSources,
+        usbSources,
+        smbSources,
+        pluginSources,
+    ) { wds, usbs, smb, plugins ->
         buildList {
             add(local)
-            if (wd != null) add(wd)
+            addAll(usbs)
+            addAll(wds)
             addAll(smb)
             addAll(plugins)
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, listOfNotNull(local, webdav.value) + smbSources.value)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.Eagerly,
+        listOf(local) + usbSources.value + webdavSources.value + smbSources.value,
+    )
 
     /**
      * The sources the wall shows: [configuredSources] without the hidden ones and, while the
@@ -589,7 +607,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
     val lastLibraryTab: StateFlow<LibraryTab?> get() = _lastLibraryTab
 
     @Volatile
-    private var lastKnownWebDavName: String? = webdav.value?.source?.name
+    private var lastKnownWebDavName: String? = webdavSources.value.firstOrNull()?.source?.name
 
     /** Live per-source scan metadata from Room (`library_sources`). */
     val librarySourcesMeta: StateFlow<Map<String, LibrarySourceEntity>> =
@@ -834,7 +852,7 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                 progress.filterKeys { !privacy.isExcluded(it) }
             }.collect { _libraryScanProgress.value = it }
         }
-        if (webdav.value == null) {
+        if (webdavSources.value.isEmpty()) {
             viewModelScope.launch(Dispatchers.IO) {
                 discovered.value = WebDav.discover(app, 4000)
                 LimeLog.info("depth3d: webdav discovery -> ${discovered.value}")
@@ -938,7 +956,8 @@ class WallModel(app: Application) : AndroidViewModel(app) {
                     searchAggregator.invalidateSourceCache(id)
                 }
                 reloadSmbSources()
-                if (WebDavSource.ID in sourceIds) reloadSavedWebDav()
+                if (sourceIds.any { it == WebDavSource.ID || it.startsWith("webdav") }) reloadSavedWebDav()
+                if (sourceIds.any { it.startsWith(UsbVolumeHelper.SOURCE_ID_PREFIX) }) reloadUsbSources()
                 searchAggregator.resetToIdle()
             }
             pluginHost.notifyChanged()
@@ -959,26 +978,51 @@ class WallModel(app: Application) : AndroidViewModel(app) {
         SourcePrivacy.addResetListener(forgottenPinListener)
     }
 
+    fun reloadUsbSources() {
+        val app = getApplication<Application>()
+        val next = UsbVolumeHelper.enumerateRemovableVolumes(app).map { UsbVideoSource(it, app) }
+        usbSources.value = next
+        next.forEach {
+            if (!SourcePrivacy.state.value.isExcluded(it.source.id)) {
+                refresh(it.source.id)
+            }
+        }
+    }
+
     fun reloadSavedWebDav() {
-        val loaded = WebDav.load(getApplication())
-        val nextSource = loaded?.let(::WebDavSource)
-        if (nextSource != null) {
-            lastKnownWebDavName = nextSource.source.name
-        }
-        webdav.value = nextSource
-        if (loaded != null) {
+        val configs = WebDav.loadAll(getApplication())
+        val nextSources = configs.map(::WebDavSource)
+        nextSources.firstOrNull()?.let { lastKnownWebDavName = it.source.name }
+        val prevById = webdavSources.value.associateBy { it.source.id }
+        val nextIds = nextSources.map { it.source.id }.toSet()
+        webdavSources.value = nextSources
+        bumpAppliedSourceVersions(prevById.keys + nextIds)
+        if (configs.isNotEmpty()) {
             discovered.value = null
-            refresh(WebDavSource.ID)
-            libraryMutationQueue.enqueue {
-                LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(loaded))
-            }
-        } else {
-            pluginManager.cancelSource(WebDavSource.ID)
-            shelves.remove(WebDavSource.ID)
-            libraryMutationQueue.enqueue {
-                LibraryScanner.get(getApplication()).removeSource(WebDavSource.ID)
+            for (cfg in configs) {
+                pluginManager.cancelSource(cfg.id)
+                shelves.remove(cfg.id)
+                searchAggregator.invalidateSourceCache(cfg.id)
+                if (!SourcePrivacy.state.value.isExcluded(cfg.id)) {
+                    refresh(cfg.id)
+                }
+                if (cfg.allowBackgroundScan) {
+                    libraryMutationQueue.enqueue {
+                        LibraryScanner.get(getApplication())
+                            .scanSource(WebDavLibraryDriver(cfg.toWebDavServer(), cfg.id))
+                    }
+                }
             }
         }
+        for (removedId in prevById.keys - nextIds) {
+            pluginManager.cancelSource(removedId)
+            shelves.remove(removedId)
+            searchAggregator.invalidateSourceCache(removedId)
+            libraryMutationQueue.enqueue {
+                LibraryScanner.get(getApplication()).removeSource(removedId)
+            }
+        }
+        homeLibraryFeed.requestImmediateRefresh()
     }
 
     /**
@@ -993,8 +1037,10 @@ class WallModel(app: Application) : AndroidViewModel(app) {
             if (LocalVideoSource.hasPermission(app)) {
                 scanner.scanIfStale(LocalVideoSource.ID) { MediaStoreLocalLibraryDriver(app) }
             }
-            WebDav.load(app)?.let { server ->
-                scanner.scanIfStale(WebDavSource.ID) { WebDavLibraryDriver(server) }
+            for (cfg in WebDav.loadAll(app)) {
+                if (cfg.allowBackgroundScan) {
+                    scanner.scanIfStale(cfg.id) { WebDavLibraryDriver(cfg.toWebDavServer(), cfg.id) }
+                }
             }
             for (cfg in smbStore.all()) {
                 scanner.scanIfStale(cfg.id) { SmbLibraryDriver(cfg) }
@@ -1710,23 +1756,18 @@ class WallModel(app: Application) : AndroidViewModel(app) {
      * Saves a WebDAV server after checking that it answers, so a wrong
      * password shows up here and not as a broken row on the wall.
      */
-    suspend fun connectWebDav(base: String, user: String, pass: String) {
-        val server = WebDav.Server(base, user, pass)
+    suspend fun connectWebDav(base: String, user: String, pass: String, name: String? = null) {
+        val server = WebDav.Server(base, user, pass, name)
         withContext(Dispatchers.IO) {
             WebDav.list(server, "/")
             WebDav.save(getApplication(), server)
         }
-        val ws = WebDavSource(server)
-        lastKnownWebDavName = ws.source.name
-        webdav.value = ws
-        discovered.value = null
-        refresh(WebDavSource.ID)
-        libraryMutationQueue.enqueue {
-            LibraryScanner.get(getApplication()).scanSource(WebDavLibraryDriver(server))
-        }
+        reloadSavedWebDav()
     }
 
     fun savedWebDav(): WebDav.Server? = WebDav.load(getApplication())
+
+    fun savedWebDavConfigs(): List<WebDavServerConfig> = WebDav.loadAll(getApplication())
 
     /** Saved SMB shares, newest last; includes the password for the edit form. */
     fun smbConfigs(): List<SmbServerConfig> = smbStore.all()
